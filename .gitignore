@@ -1,0 +1,21 @@
+# DSAI-OS .gitignore
+# 用户数据（绝对禁止进git）
+.dsai/
+*.key
+*.secret
+*.enc
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+venv/
+.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
