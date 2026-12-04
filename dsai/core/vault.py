@@ -3,6 +3,7 @@
 DSAI-OS 种子期 — 加密数据保险箱
 """
 
+import os
 import json
 import hashlib
 import secrets
@@ -35,6 +36,7 @@ class DataVault:
         self.master_key = master_key
 
         self.raw_dir.mkdir(exist_ok=True)
+        self.meta_dir.mkdir(exist_ok=True)
         self._init_index()
 
     def _init_index(self):
@@ -90,7 +92,7 @@ class DataVault:
             INSERT OR REPLACE INTO items
             (ref, schema, size, classification, created, tags)
             VALUES (?, ?, ?, ?, datetime('now'), ?)
-        """, (ref, schema, len(encrypted), classification, json.dumps(tags)))
+        """, (ref, schema, len(raw_data), classification, json.dumps(tags)))
         conn.commit()
         conn.close()
 
@@ -199,24 +201,24 @@ class DataVault:
         }
 
     def _encrypt(self, data: bytes) -> bytes:
-        """使用主密钥派生的数据密钥加密"""
+        """使用主密钥派生的数据密钥加密。
+
+        数据密钥 = SHA256(master_key + nonce)，nonce 随密文保存，
+        解密时可用相同 nonce 重现密钥（见 SECURITY.md 密钥层级 L3）。
+        """
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        data_key = hashlib.sha256(self.master_key + secrets.token_bytes(16)).digest()
-        aesgcm = AESGCM(data_key)
         nonce = secrets.token_bytes(12)
+        data_key = hashlib.sha256(self.master_key + nonce).digest()
+        aesgcm = AESGCM(data_key)
         return nonce + aesgcm.encrypt(nonce, data, None)
 
     def _decrypt(self, data: bytes) -> bytes:
-        """解密"""
+        """解密：用密文中的 nonce 重现数据密钥。"""
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
         nonce, ciphertext = data[:12], data[12:]
-        aesgcm = AESGCM(self.master_key)
-        try:
-            return aesgcm.decrypt(nonce, ciphertext, None)
-        except Exception:
-            data_key = hashlib.sha256(self.master_key + nonce).digest()
-            aesgcm = AESGCM(data_key)
-            return aesgcm.decrypt(nonce, ciphertext, None)
+        data_key = hashlib.sha256(self.master_key + nonce).digest()
+        aesgcm = AESGCM(data_key)
+        return aesgcm.decrypt(nonce, ciphertext, None)
 
     def _update_access(self, ref: str):
         """更新访问计数"""

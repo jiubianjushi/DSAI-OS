@@ -81,23 +81,23 @@ dsai-os/
 │   │   ├── vault.py         # 加密保险箱
 │   │   └── udi.py           # 统一数据接口
 │   ├── storage/             # 存储适配
-│   │   ├── local.py         # SQLite 本地存储
-│   │   └── sync.py          # 同步（预留）
+│   │   └── local.py         # SQLite 本地存储
 │   ├── ai/                  # AI 模块
 │   │   └── classifier.py    # 基础分类器
+│   ├── cli.py               # 命令行入口
 │   └── __init__.py
 ├── tests/                   # 测试
-│   ├── test_identity.py
-│   ├── test_vault.py
-│   ├── test_udi.py
-│   └── test_crypto.py       # 密码学测试（最重要）
-├── docs/                    # 文档
-├── scripts/                 # 工具脚本
-├── dsai.py                  # 入口
+│   ├── test_crypto.py       # 密码学 + 身份测试
+│   ├── test_vault.py        # 保险箱测试
+│   ├── test_udi.py          # 统一接口测试
+│   └── test_cli.py          # 命令行入口测试
+├── dsai.py                  # 兼容入口（python dsai.py）
 ├── setup.py
 ├── README.md
 ├── CONTRIBUTING.md           # 本文件
 └── SECURITY.md             # 安全政策
+
+> `storage/sync.py`、`docs/`、`scripts/` 为根系期预留，尚未落地。
 ```
 
 #### 代码规范

@@ -4,6 +4,7 @@ DSAI-OS 种子期 — 统一数据接口 (UDI)
 所有数据操作的唯一入口
 """
 
+import json
 from enum import Enum
 from typing import Optional, Iterator, List, Callable
 from dataclasses import dataclass, field

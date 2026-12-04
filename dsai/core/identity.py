@@ -9,7 +9,7 @@ import json
 import hashlib
 import secrets
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -57,16 +57,15 @@ class SovereignIdentity:
             "nonce": nonce.hex(),
             "encrypted_key": encrypted_master.hex(),
             "hint": hint,
-            "created": datetime.utcnow().isoformat(),
+            "created": datetime.now(timezone.utc).isoformat(),
         }
 
         with open(self.keys_dir / "identity.json", "w") as f:
             json.dump(key_file, f, indent=2)
 
-        self._init_vault(master_key)
-
         self._master_key = master_key
         self.did = did
+        self._init_vault(master_key)
 
         return {
             "did": did,
@@ -108,7 +107,7 @@ class SovereignIdentity:
         """初始化数据保险箱"""
         vault_meta = {
             "did": self.did,
-            "created": datetime.utcnow().isoformat(),
+            "created": datetime.now(timezone.utc).isoformat(),
             "data_schema_version": 1,
             "classification_rules": self._default_rules(),
         }

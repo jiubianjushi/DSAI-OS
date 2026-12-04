@@ -6,9 +6,9 @@
 ┌─────────────────────────────────────────┐
 │  版本：v0.1.0-seed                      │
 │  状态：最小可用产品 (MVP)                 │
-│  代码量：~2,000 行 Python               │
+│  代码量：~1,300 行 Python（含测试）       │
 │  依赖：Python 3.8+ + cryptography        │
-│  存储：SQLite (本地加密)                 │
+│  存储：AES-256-GCM 加密 + SQLite 索引     │
 │  网络：可选 (离线优先)                    │
 └─────────────────────────────────────────┘
 ```
@@ -101,8 +101,8 @@ dsai> put 今日笔记.txt note
 # 统一读取
 dsai> get <数据引用>
 
-# 语义搜索（种子期：关键词匹配）
-dsai> search "张总"
+# 搜索（种子期：按标签/分类关键词匹配）
+dsai> search "person"
 
 # 查看全部
 dsai> ls
@@ -134,7 +134,7 @@ dsai> ls --sensitive  # 仅看敏感数据
   rm <引用>               安全删除（3次覆写）
 
 搜索与AI
-  search <关键词>         搜索数据
+  search <关键词>         搜索（按标签/分类）
   classify <文本>         测试 AI 分类能力
   stats                   数据资产统计
 
@@ -157,7 +157,7 @@ dsai> ls --sensitive  # 仅看敏感数据
 │   └── identity.json        # 加密身份文件（DID + 加密主密钥）
 ├── .meta/
 │   ├── vault.enc            # 保险箱元数据（加密）
-│   └── index.db             # SQLite 索引（加密）
+│   └── index.db             # SQLite 索引（明文元数据，仅 ref/分类/标签）
 ├── .rules/
 │   └── classification.json  # 用户自定义分类规则
 └── raw/                     # 原始数据（全部加密）

@@ -1,0 +1,16 @@
+# 统一换行符与文本属性
+
+# 默认自动识别文本/二进制
+* text=auto
+
+# 源码与文档统一 LF
+*.py  text eol=lf
+*.md  text eol=lf
+*.json text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+
+# Windows 批处理保持 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf

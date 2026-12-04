@@ -193,7 +193,7 @@
 # 运行全部安全测试
 pytest tests/test_crypto.py -v --security
 
-# 模糊测试（需要 afl 或 libfuzzer）
+# 模糊测试（需要 afl 或 libfuzzer；脚本预留，尚未提供）
 python scripts/fuzz_crypto.py --rounds 1000000
 
 # 静态分析
