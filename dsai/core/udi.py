@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""
+DSAI-OS 种子期 — 统一数据接口 (UDI)
+所有数据操作的唯一入口
+"""
+
+from enum import Enum
+from typing import Optional, Iterator, List, Callable
+from dataclasses import dataclass, field
+
+
+class DataSchema(Enum):
+    """标准数据模式"""
+    CONTACT = "contact"
+    MESSAGE = "message"
+    FILE = "file"
+    NOTE = "note"
+    HEALTH = "health"
+    LOCATION = "location"
+    PHOTO = "photo"
+    CUSTOM = "custom"
+
+
+class Classification(Enum):
+    """数据分类"""
+    CRITICAL = "critical"
+    SENSITIVE = "sensitive"
+    PERSONAL = "personal"
+    PUBLIC = "public"
+
+
+@dataclass
+class UDIPacket:
+    """统一数据包"""
+    schema: str
+    payload: bytes
+    classification: str = "personal"
+    tags: List[str] = field(default_factory=list)
+    source: str = "user"
+
+    def __post_init__(self):
+        if self.tags is None:
+            self.tags = []
+
+
+class UDI:
+    """统一数据接口"""
+
+    def __init__(self, vault):
+        self.vault = vault
+        self._handlers = {}
+        self._hooks = []
+        self._register_handlers()
+
+    def _register_handlers(self):
+        """注册数据模式处理器"""
+        self._handlers = {
+            "contact": self._handle_contact,
+            "message": self._handle_message,
+            "file": self._handle_file,
+            "note": self._handle_note,
+            "health": self._handle_health,
+            "location": self._handle_location,
+            "photo": self._handle_photo,
+        }
+
+    def create(self, packet: UDIPacket) -> str:
+        """创建数据"""
+        if not self._validate(packet):
+            raise ValueError("Invalid packet")
+
+        handler = self._handlers.get(packet.schema, self._handle_generic)
+        processed = handler(packet)
+
+        for hook in self._hooks:
+            hook("before_create", processed)
+
+        ref = self.vault.put(
+            schema=processed.schema,
+            raw_data=processed.payload,
+            classification=processed.classification,
+            tags=processed.tags
+        )
+
+        for hook in self._hooks:
+            hook("after_create", ref, processed)
+
+        return ref
+
+    def read(self, ref: str) -> Optional[bytes]:
+        """读取数据"""
+        return self.vault.get(ref)
+
+    def update(self, ref: str, packet: UDIPacket) -> str:
+        """更新数据（不可变：创建新版本）"""
+        old_data = self.read(ref)
+        if old_data is None:
+            raise KeyError(f"Data not found: {ref}")
+
+        new_ref = self.create(packet)
+        self._mark_deprecated(ref, new_ref)
+        return new_ref
+
+    def delete(self, ref: str, reason: str = "") -> bool:
+        """删除数据"""
+        return self.vault.delete(ref, reason)
+
+    def find(self, schema: str = None,
+             classification: str = None,
+             tag: str = None) -> Iterator[dict]:
+        """发现数据（仅元数据）"""
+        return self.vault.query(schema, classification, tag)
+
+    def search(self, query: str) -> Iterator[dict]:
+        """语义搜索（种子期：简单关键词）"""
+        return self.vault.query(tag=query)
+
+    def on(self, event: str, callback: Callable):
+        """注册生命周期钩子"""
+        def wrapper(evt, *args):
+            if evt == event:
+                callback(*args)
+        self._hooks.append(wrapper)
+
+    def _handle_contact(self, packet: UDIPacket) -> UDIPacket:
+        packet.tags.append("person")
+        packet.classification = "personal"
+        return packet
+
+    def _handle_message(self, packet: UDIPacket) -> UDIPacket:
+        packet.tags.append("communication")
+        packet.classification = "personal"
+        return packet
+
+    def _handle_file(self, packet: UDIPacket) -> UDIPacket:
+        packet.tags.append("document")
+        return packet
+
+    def _handle_note(self, packet: UDIPacket) -> UDIPacket:
+        packet.tags.append("knowledge")
+        packet.classification = "personal"
+        return packet
+
+    def _handle_health(self, packet: UDIPacket) -> UDIPacket:
+        packet.classification = "sensitive"
+        packet.tags.extend(["health", "protected"])
+        return packet
+
+    def _handle_location(self, packet: UDIPacket) -> UDIPacket:
+        packet.classification = "sensitive"
+        packet.tags.extend(["location", "privacy"])
+        return packet
+
+    def _handle_photo(self, packet: UDIPacket) -> UDIPacket:
+        packet.tags.append("media")
+        packet.classification = "personal"
+        return packet
+
+    def _handle_generic(self, packet: UDIPacket) -> UDIPacket:
+        return packet
+
+    def _validate(self, packet: UDIPacket) -> bool:
+        if not packet.schema or not packet.payload:
+            return False
+        if len(packet.payload) > 100 * 1024 * 1024:
+            return False
+        return True
+
+    def _mark_deprecated(self, old_ref: str, new_ref: str):
+        """标记旧版本"""
+        import sqlite3
+        conn = sqlite3.connect(str(self.vault.db_path))
+        conn.execute("""
+            UPDATE items SET tags = ? WHERE ref = ?
+        """, (json.dumps({"deprecated": True, "replaced_by": new_ref}), old_ref))
+        conn.commit()
+        conn.close()

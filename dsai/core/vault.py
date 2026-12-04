@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""
+DSAI-OS 种子期 — 加密数据保险箱
+"""
+
+import json
+import hashlib
+import secrets
+import sqlite3
+from pathlib import Path
+from typing import Optional, Iterator, List
+from dataclasses import dataclass
+
+
+@dataclass
+class DataItem:
+    """统一数据项"""
+    ref: str
+    schema: str
+    payload: bytes
+    meta: dict
+
+    @property
+    def size(self) -> int:
+        return len(self.payload)
+
+
+class DataVault:
+    """最小数据保险箱 — 所有数据加密存储，通过内容寻址"""
+
+    def __init__(self, data_dir: Path, master_key: bytes):
+        self.data_dir = data_dir
+        self.raw_dir = data_dir / "raw"
+        self.meta_dir = data_dir / ".meta"
+        self.master_key = master_key
+
+        self.raw_dir.mkdir(exist_ok=True)
+        self._init_index()
+
+    def _init_index(self):
+        """初始化 SQLite 索引"""
+        self.db_path = self.meta_dir / "index.db"
+        conn = sqlite3.connect(str(self.db_path))
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS items (
+                ref TEXT PRIMARY KEY,
+                schema TEXT,
+                size INTEGER,
+                classification TEXT,
+                created TEXT,
+                tags TEXT,
+                access_count INTEGER DEFAULT 0,
+                last_access TEXT
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS access_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ref TEXT,
+                action TEXT,
+                timestamp TEXT,
+                details TEXT
+            )
+        """)
+
+        conn.commit()
+        conn.close()
+
+    def put(self, schema: str, raw_data: bytes,
+            classification: str = "personal",
+            tags: List[str] = None) -> str:
+        """存入数据：分类 → 加密 → 哈希寻址 → 索引"""
+        if tags is None:
+            tags = []
+
+        encrypted = self._encrypt(raw_data)
+        ref = hashlib.sha256(encrypted).hexdigest()
+
+        subdir = self.raw_dir / ref[:2]
+        subdir.mkdir(exist_ok=True)
+
+        file_path = subdir / ref[2:]
+        with open(file_path, "wb") as f:
+            f.write(encrypted)
+
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute("""
+            INSERT OR REPLACE INTO items
+            (ref, schema, size, classification, created, tags)
+            VALUES (?, ?, ?, ?, datetime('now'), ?)
+        """, (ref, schema, len(encrypted), classification, json.dumps(tags)))
+        conn.commit()
+        conn.close()
+
+        self._log_access(ref, "CREATE", f"schema={schema}")
+        return ref
+
+    def get(self, ref: str) -> Optional[bytes]:
+        """读取数据"""
+        file_path = self.raw_dir / ref[:2] / ref[2:]
+        if not file_path.exists():
+            return None
+
+        with open(file_path, "rb") as f:
+            encrypted = f.read()
+
+        data = self._decrypt(encrypted)
+        self._update_access(ref)
+        self._log_access(ref, "READ")
+        return data
+
+    def delete(self, ref: str, reason: str = "") -> bool:
+        """删除数据（密码学销毁）"""
+        file_path = self.raw_dir / ref[:2] / ref[2:]
+        if not file_path.exists():
+            return False
+
+        size = file_path.stat().st_size
+        with open(file_path, "r+b") as f:
+            for _ in range(3):
+                f.seek(0)
+                f.write(secrets.token_bytes(size))
+                f.flush()
+                os.fsync(f.fileno())
+
+        file_path.unlink()
+
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute("DELETE FROM items WHERE ref = ?", (ref,))
+        conn.commit()
+        conn.close()
+
+        self._log_access(ref, "DELETE", reason)
+        return True
+
+    def query(self, schema: str = None,
+              classification: str = None,
+              tag: str = None) -> Iterator[dict]:
+        """查询数据（仅返回元数据）"""
+        conn = sqlite3.connect(str(self.db_path))
+
+        conditions = []
+        params = []
+
+        if schema:
+            conditions.append("schema = ?")
+            params.append(schema)
+        if classification:
+            conditions.append("classification = ?")
+            params.append(classification)
+        if tag:
+            conditions.append("tags LIKE ?")
+            params.append(f"%{tag}%")
+
+        where = " AND ".join(conditions) if conditions else "1=1"
+
+        cursor = conn.execute(
+            f"SELECT ref, schema, size, classification, created, tags "
+            f"FROM items WHERE {where} ORDER BY created DESC",
+            params
+        )
+
+        for row in cursor:
+            yield {
+                "ref": row[0],
+                "schema": row[1],
+                "size": row[2],
+                "classification": row[3],
+                "created": row[4],
+                "tags": json.loads(row[5]),
+            }
+
+        conn.close()
+
+    def stats(self) -> dict:
+        """数据统计"""
+        conn = sqlite3.connect(str(self.db_path))
+
+        total = conn.execute(
+            "SELECT COUNT(*), SUM(size) FROM items"
+        ).fetchone()
+
+        by_class = conn.execute(
+            "SELECT classification, COUNT(*), SUM(size) "
+            "FROM items GROUP BY classification"
+        ).fetchall()
+
+        conn.close()
+
+        return {
+            "total_items": total[0] or 0,
+            "total_size": total[1] or 0,
+            "by_classification": {
+                row[0]: {"count": row[1], "size": row[2]}
+                for row in by_class
+            }
+        }
+
+    def _encrypt(self, data: bytes) -> bytes:
+        """使用主密钥派生的数据密钥加密"""
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        data_key = hashlib.sha256(self.master_key + secrets.token_bytes(16)).digest()
+        aesgcm = AESGCM(data_key)
+        nonce = secrets.token_bytes(12)
+        return nonce + aesgcm.encrypt(nonce, data, None)
+
+    def _decrypt(self, data: bytes) -> bytes:
+        """解密"""
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        nonce, ciphertext = data[:12], data[12:]
+        aesgcm = AESGCM(self.master_key)
+        try:
+            return aesgcm.decrypt(nonce, ciphertext, None)
+        except Exception:
+            data_key = hashlib.sha256(self.master_key + nonce).digest()
+            aesgcm = AESGCM(data_key)
+            return aesgcm.decrypt(nonce, ciphertext, None)
+
+    def _update_access(self, ref: str):
+        """更新访问计数"""
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute("""
+            UPDATE items
+            SET access_count = access_count + 1,
+                last_access = datetime('now')
+            WHERE ref = ?
+        """, (ref,))
+        conn.commit()
+        conn.close()
+
+    def _log_access(self, ref: str, action: str, details: str = ""):
+        """记录访问日志"""
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute("""
+            INSERT INTO access_log (ref, action, timestamp, details)
+            VALUES (?, ?, datetime('now'), ?)
+        """, (ref, action, details))
+        conn.commit()
+        conn.close()

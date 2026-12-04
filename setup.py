@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""
+DSAI-OS 种子期 — 安装脚本
+"""
+
+from setuptools import setup, find_packages
+
+with open("README.md", "r", encoding="utf-8") as fh:
+    long_description = fh.read()
+
+setup(
+    name="dsai-os-seed",
+    version="0.1.0",
+    author="DSAI-OS Team",
+    author_email="hello@dsai-os.org",
+    description="数据主权 AI 操作系统 — 种子期",
+    long_description=long_description,
+    long_description_content_type="text/markdown",
+    url="https://github.com/dsai-os/seed",
+    packages=find_packages(),
+    classifiers=[
+        "Development Status :: 3 - Alpha",
+        "Intended Audience :: End Users/Desktop",
+        "Topic :: Security :: Cryptography",
+        "License :: OSI Approved :: MIT License",
+        "Programming Language :: Python :: 3",
+        "Programming Language :: Python :: 3.8",
+        "Programming Language :: Python :: 3.9",
+        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+    ],
+    python_requires=">=3.8",
+    install_requires=[
+        "cryptography>=3.4.8",
+    ],
+    extras_require={
+        "dev": [
+            "pytest>=7.0",
+            "pytest-cov>=4.0",
+            "bandit>=1.7",
+        ],
+    },
+    entry_points={
+        "console_scripts": [
+            "dsai=dsai:main",
+        ],
+    },
+)

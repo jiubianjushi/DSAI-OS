@@ -1,5 +1,5 @@
 # DSAI-OS .gitignore
-# �û����ݣ����Խ�ֹ��git��
+# 用户数据（绝对禁止进git）
 .dsai/
 *.key
 *.secret
@@ -19,3 +19,7 @@ venv/
 .vscode/
 .idea/
 *.swp
+
+# 测试数据（可能含敏感信息）
+tests/data/
+tests/fixtures/
