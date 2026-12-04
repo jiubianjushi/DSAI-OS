@@ -335,8 +335,26 @@ class DSAIOS:
 
 def main():
     """命令行入口"""
+    _configure_console()
     app = DSAIOS()
     app.start()
+
+
+def _configure_console():
+    """在 Windows 控制台启用 UTF-8，避免 emoji 等字符按 GBK 编码报错。"""
+    import sys
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            ctypes.windll.kernel32.SetConsoleCP(65001)
+        except Exception:
+            pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
