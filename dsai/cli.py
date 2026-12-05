@@ -122,6 +122,14 @@ class DSAIOS:
                     self._cmd_search(cmd)
                 elif action == "classify":
                     self._cmd_classify(cmd)
+                elif action == "audit":
+                    self._cmd_audit(cmd)
+                elif action == "monitor":
+                    self._cmd_monitor()
+                elif action == "dedup":
+                    self._cmd_dedup()
+                elif action == "summarize":
+                    self._cmd_summarize(cmd)
                 elif action == "export":
                     self._cmd_export(cmd)
                 elif action == "debug":
@@ -137,17 +145,21 @@ class DSAIOS:
     def _show_help(self):
         print("""
 命令：
-  put <file> [schema]     存入文件（自动分类）
+  put <file> [schema]     存入文件（自动分类 + 摘要）
   get <引用>               读取数据
   ls [schema]             列出数据（--sensitive 仅看敏感）
   rm <引用>               删除数据
   search <关键词>          搜索（按标签/分类）
   classify <文本>          AI分类测试
-  stats                   数据统计
+  summarize <引用>         查看某条数据的摘要
+  audit [条数]             查看访问审计日志
+  monitor                  数据监控报告（规模/访问/敏感/重复）
+  dedup                    检测疑似重复数据
+  stats                    数据统计
   export <引用> [路径]      导出数据
   debug --system-info     系统信息
-  help                    显示帮助
-  quit                    退出
+  help                     显示帮助
+  quit                     退出
         """)
 
     def _cmd_put(self, cmd):
@@ -177,18 +189,22 @@ class DSAIOS:
                 print(f"   - {finding['type']} @ 位置 {finding['start']}-{finding['end']}")
 
         tags = self.ai.suggest_tags(text_preview)
+        summary = self.ai.summarize(text_preview)
 
         packet = UDIPacket(
             schema=schema,
             payload=data,
             classification=detected_class,
-            tags=tags
+            tags=tags,
+            summary=summary,
         )
 
         ref = self.udi.create(packet)
         print(f"✅ 已存储: {ref[:16]}...")
         print(f"   分类: {detected_class}")
         print(f"   标签: {', '.join(tags)}")
+        if summary and summary != text_preview.strip():
+            print(f"   摘要: {summary[:80]}")
         print(f"   大小: {len(data)} bytes")
 
     def _cmd_get(self, cmd):
@@ -260,6 +276,79 @@ class DSAIOS:
         for cls, info in stats.get('by_classification', {}).items():
             print(f"   {cls:<12} {info['count']:>4} 条  "
                   f"{self._format_size(info['size']):>10}")
+
+    def _cmd_summarize(self, cmd):
+        """查看某条数据的摘要"""
+        if len(cmd) < 2:
+            print("用法: summarize <引用>")
+            return
+
+        ref = cmd[1]
+        for item in self.udi.find():
+            if item['ref'].startswith(ref):
+                summary = item.get('summary', '')
+                print(f"\n引用: {item['ref'][:16]}... [{item['schema']}]")
+                print(f"分类: {item['classification']}")
+                print(f"标签: {', '.join(item.get('tags', []))}")
+                print(f"摘要: {summary or '(无摘要)'}")
+                return
+        print("❌ 数据不存在或无摘要")
+
+    def _cmd_audit(self, cmd):
+        """查看访问审计日志"""
+        limit = 20
+        if len(cmd) > 1 and cmd[1].isdigit():
+            limit = int(cmd[1])
+
+        rows = self.vault.audit_log(limit=limit)
+        if not rows:
+            print("暂无访问记录")
+            return
+
+        print(f"\n🔍 访问审计日志（最近 {len(rows)} 条）")
+        print(f"{'ID':<5} {'动作':<16} {'引用':<18} {'时间'} {'详情'}")
+        print("-" * 80)
+        for r in rows:
+            print(f"{r['id']:<5} {r['action']:<16} {r['ref'][:16]:<18} "
+                  f"{r['timestamp']} {r['details']}")
+
+    def _cmd_monitor(self):
+        """数据监控报告"""
+        report = self.vault.monitor_report()
+
+        print("\n📈 数据监控报告（成长期守卫视图）")
+        print(f"   总条目: {report['total_items']}")
+        print(f"   总大小: {self._format_size(report['total_size'])}")
+        print(f"   敏感数据: {report['sensitive_count']} 条")
+        print(f"   疑似重复: {report['suspected_duplicates']} 组")
+        print(f"   访问总量: {report['access']['total']}")
+
+        by_action = report['access'].get('by_action', {})
+        if by_action:
+            print("\n访问模式:")
+            for action, count in sorted(by_action.items()):
+                print(f"   {action:<18} {count}")
+
+        by_class = report.get('by_classification', {})
+        if by_class:
+            print("\n按分类:")
+            for cls, info in by_class.items():
+                print(f"   {cls:<12} {info['count']:>4} 条  "
+                      f"{self._format_size(info['size']):>10}")
+
+    def _cmd_dedup(self):
+        """检测疑似重复数据"""
+        dups = self.vault.find_duplicates()
+        if not dups:
+            print("✅ 未发现疑似重复数据")
+            return
+
+        print(f"\n⚠️  发现 {len(dups)} 组疑似重复（按类型+大小）:")
+        for d in dups:
+            print(f"   [{d['schema']}] {self._format_size(d['size'])} "
+                  f"× {d['count']} 条")
+            for r in d['refs']:
+                print(f"      - {r[:16]}...")
 
     def _cmd_search(self, cmd):
         """搜索"""

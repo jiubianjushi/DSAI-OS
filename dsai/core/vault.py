@@ -52,10 +52,16 @@ class DataVault:
                 classification TEXT,
                 created TEXT,
                 tags TEXT,
+                summary TEXT,
                 access_count INTEGER DEFAULT 0,
                 last_access TEXT
             )
         """)
+
+        # 迁移：为旧库补 summary 列（成长期新增）
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(items)")]
+        if "summary" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN summary TEXT")
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS access_log (
@@ -72,7 +78,8 @@ class DataVault:
 
     def put(self, schema: str, raw_data: bytes,
             classification: str = "personal",
-            tags: List[str] = None) -> str:
+            tags: List[str] = None,
+            summary: str = "") -> str:
         """存入数据：分类 → 加密 → 哈希寻址 → 索引"""
         if tags is None:
             tags = []
@@ -90,9 +97,9 @@ class DataVault:
         conn = sqlite3.connect(str(self.db_path))
         conn.execute("""
             INSERT OR REPLACE INTO items
-            (ref, schema, size, classification, created, tags)
-            VALUES (?, ?, ?, ?, datetime('now'), ?)
-        """, (ref, schema, len(raw_data), classification, json.dumps(tags)))
+            (ref, schema, size, classification, created, tags, summary)
+            VALUES (?, ?, ?, ?, datetime('now'), ?, ?)
+        """, (ref, schema, len(raw_data), classification, json.dumps(tags), summary))
         conn.commit()
         conn.close()
 
@@ -159,7 +166,7 @@ class DataVault:
         where = " AND ".join(conditions) if conditions else "1=1"
 
         cursor = conn.execute(
-            f"SELECT ref, schema, size, classification, created, tags "
+            f"SELECT ref, schema, size, classification, created, tags, summary "
             f"FROM items WHERE {where} ORDER BY created DESC",
             params
         )
@@ -172,6 +179,7 @@ class DataVault:
                 "classification": row[3],
                 "created": row[4],
                 "tags": json.loads(row[5]),
+                "summary": row[6] or "",
             }
 
         conn.close()
@@ -199,6 +207,112 @@ class DataVault:
                 for row in by_class
             }
         }
+
+    def audit_log(self, limit: int = 50, action: str = None) -> list:
+        """访问审计：返回访问日志（最近 N 条，可按 action 过滤）。
+
+        action 可选：CREATE / READ / DELETE / CREDENTIAL_READ。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        if action:
+            cursor = conn.execute(
+                "SELECT id, ref, action, timestamp, details FROM access_log "
+                "WHERE action = ? ORDER BY id DESC LIMIT ?",
+                (action, limit),
+            )
+        else:
+            cursor = conn.execute(
+                "SELECT id, ref, action, timestamp, details FROM access_log "
+                "ORDER BY id DESC LIMIT ?",
+                (limit,),
+            )
+        rows = [
+            {
+                "id": r[0],
+                "ref": r[1],
+                "action": r[2],
+                "timestamp": r[3],
+                "details": r[4],
+            }
+            for r in cursor
+        ]
+        conn.close()
+        return rows
+
+    def monitor_report(self) -> dict:
+        """数据监控报告：规模 + 分类 + 访问模式 + 敏感 + 疑似重复。
+
+        成长期起常态化的「守卫」视图，供用户掌握数据健康度。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+
+        total = conn.execute(
+            "SELECT COUNT(*), SUM(size) FROM items"
+        ).fetchone()
+
+        by_class = conn.execute(
+            "SELECT classification, COUNT(*), SUM(size) "
+            "FROM items GROUP BY classification"
+        ).fetchall()
+
+        access_counts = dict(conn.execute(
+            "SELECT action, COUNT(*) FROM access_log GROUP BY action"
+        ).fetchall())
+
+        sensitive = conn.execute(
+            "SELECT COUNT(*) FROM items "
+            "WHERE classification IN ('critical','sensitive')"
+        ).fetchone()[0]
+
+        dup_count = conn.execute("""
+            SELECT COUNT(*) FROM (
+                SELECT schema, size, COUNT(*) AS c
+                FROM items WHERE size > 0
+                GROUP BY schema, size HAVING c > 1
+            )
+        """).fetchone()[0]
+
+        conn.close()
+
+        return {
+            "total_items": total[0] or 0,
+            "total_size": total[1] or 0,
+            "by_classification": {
+                row[0]: {"count": row[1], "size": row[2]}
+                for row in by_class
+            },
+            "access": {
+                "total": sum(access_counts.values()),
+                "by_action": access_counts,
+            },
+            "sensitive_count": sensitive,
+            "suspected_duplicates": dup_count,
+        }
+
+    def find_duplicates(self) -> list:
+        """冗余检测：按 (schema, size) 分组的疑似重复数据。
+
+        种子期/成长期的简化启发式：内容寻址已天然去重（相同内容同 ref），
+        此处检测「大小相同但内容不同」的疑似语义重复，供用户甄别清理。
+        完整语义去重（embedding 相似度）留待成熟期接入本地 AI。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        cursor = conn.execute("""
+            SELECT schema, size, GROUP_CONCAT(ref) AS refs, COUNT(*) AS c
+            FROM items WHERE size > 0
+            GROUP BY schema, size HAVING c > 1
+        """)
+        rows = [
+            {
+                "schema": r[0],
+                "size": r[1],
+                "refs": r[2].split(","),
+                "count": r[3],
+            }
+            for r in cursor
+        ]
+        conn.close()
+        return rows
 
     def _encrypt(self, data: bytes) -> bytes:
         """使用主密钥派生的数据密钥加密。
