@@ -81,7 +81,10 @@ class TestFindDuplicates:
     def test_no_duplicates(self, vault):
         vault.put("note", b"a")
         vault.put("note", b"bbbb")
-        assert vault.find_duplicates() == {"exact": [], "suspected": []}
+        dups = vault.find_duplicates()
+        assert dups["exact"] == []
+        assert dups["suspected"] == []
+        assert dups["semantic"] == []
 
     def test_exact_across_schemas(self, vault):
         # 相同内容不同 schema → 仍为精确重复（fingerprint 全局唯一）

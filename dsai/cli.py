@@ -13,13 +13,23 @@ from dsai.core.identity import SovereignIdentity
 from dsai.core.vault import DataVault
 from dsai.core.udi import UDI, UDIPacket
 from dsai.core.acl import LocalACL
+from dsai.core.security_assess import SecurityAssessor
+from dsai.core.shamir import (
+    split_secret,
+    recover_secret,
+    share_to_file,
+    share_from_file,
+)
+from dsai.core.qrshare import share_to_qr_png, share_to_qr_svg
+from dsai.core.sync import NetworkSync, FilesystemRemoteStore
 from dsai.core.capability import (
     Capability,
     CredentialVerifier,
     RevocationRegistry,
     UsageTracker,
 )
-from dsai.ai.classifier import SeedClassifier
+from dsai.ai.llm import LocalLLM
+from dsai.ai.embedding import LocalEmbedder
 
 
 class DSAIOS:
@@ -33,7 +43,9 @@ class DSAIOS:
         self.revocations = None
         self.usage = None
         self.verifier = None
-        self.ai = SeedClassifier()
+        self.security = None
+        self.ai = LocalLLM()
+        self.embedder = LocalEmbedder()
         self._prompt = "dsai> "
 
     def start(self):
@@ -98,7 +110,8 @@ class DSAIOS:
                     revocation_registry=self.revocations,
                     usage_tracker=self.usage,
                 )
-                self.udi = UDI(self.vault, acl=self.acl)
+                self.security = SecurityAssessor(self.vault)
+                self.udi = UDI(self.vault, acl=self.acl, embedder=self.embedder)
                 return
             else:
                 print(f"❌ 密码错误（还剩 {2 - attempt} 次）")
@@ -120,7 +133,8 @@ class DSAIOS:
             revocation_registry=self.revocations,
             usage_tracker=self.usage,
         )
-        self.udi = UDI(self.vault, acl=self.acl)
+        self.security = SecurityAssessor(self.vault)
+        self.udi = UDI(self.vault, acl=self.acl, embedder=self.embedder)
 
     def _repl(self):
         """交互式命令行"""
@@ -157,6 +171,8 @@ class DSAIOS:
                     self._cmd_audit(cmd)
                 elif action == "monitor":
                     self._cmd_monitor()
+                elif action == "sec":
+                    self._cmd_sec(cmd)
                 elif action == "dedup":
                     self._cmd_dedup()
                 elif action == "summarize":
@@ -167,6 +183,10 @@ class DSAIOS:
                     self._cmd_acl(cmd)
                 elif action == "cap":
                     self._cmd_cap(cmd)
+                elif action == "key":
+                    self._cmd_key(cmd)
+                elif action == "sync":
+                    self._cmd_sync(cmd)
                 elif action == "export":
                     self._cmd_export(cmd)
                 elif action == "debug":
@@ -192,9 +212,12 @@ class DSAIOS:
   mask <引用> [输出路径]    脱敏导出（身份证/手机号/银行卡等打码）
   audit [条数]             查看访问审计日志
   monitor                  数据监控报告（规模/访问/敏感/重复）
+  sec write/daily/weekly   安全评估（写入时/每日异常/每周报告）
   dedup                    检测疑似重复数据
   acl grant/revoke/list/check  权限分级管理（谁可读/可写）
   cap issue/verify/revoke      授权凭证（签发/校验/撤销，共享不失去主权）
+  key split/recover            主密钥分片（2/3 门限，口令保护，文件+二维码）
+  sync push/pull/status        网络双活（密文托管，增量同步，多设备迁移）
   stats                    数据统计
   export <引用> [路径]      导出数据
   debug --system-info     系统信息
@@ -254,6 +277,13 @@ class DSAIOS:
         print(f"   大小: {len(data)} bytes")
         if pii_types:
             print(f"   PII: {', '.join(pii_types)}")
+
+        # 写入时敏感扫描（安全评估常态化，决策 #4）
+        if self.security:
+            assess = self.security.assess_on_write(ref)
+            if assess["findings"]:
+                print(f"   🛡️  风险等级: {self._risk_label(assess['level'])}"
+                      f"（{'; '.join(assess['findings'])}）")
 
         # 一键脱敏副本：检测到 PII 且用户要求 --mask
         if want_mask and sensitive:
@@ -455,13 +485,89 @@ class DSAIOS:
                 print(f"   {cls:<12} {info['count']:>4} 条  "
                       f"{self._format_size(info['size']):>10}")
 
+    def _cmd_sec(self, cmd):
+        """安全评估入口（成熟期：安全评估常态化）"""
+        if not self.security:
+            print("❌ 安全评估器未初始化")
+            return
+        sub = cmd[1].lower() if len(cmd) > 1 else ""
+        if sub == "write" and len(cmd) > 2:
+            self._sec_write(cmd[2])
+        elif sub == "daily":
+            self._sec_daily()
+        elif sub == "weekly":
+            self._sec_weekly()
+        else:
+            print("""
+sec 用法（安全评估常态化 — 写入时 + 每日 + 每周）：
+  sec write <引用>    写入时敏感扫描：检查某条数据的 PII + 分类风险
+  sec daily           每日异常访问：越权尝试 + 高频凭证主体
+  sec weekly          每周全面报告：规模/PII/重复/异常 + 处置清单
+            """)
+
+    def _sec_write(self, ref):
+        result = self.security.assess_on_write(ref)
+        level = result["level"]
+        print(f"\n🛡️  写入时敏感扫描 — 风险等级：{self._risk_label(level)}")
+        if not result["findings"]:
+            print("   ✅ 未发现风险")
+            return
+        for f in result["findings"]:
+            print(f"   ⚠️  {f}")
+        for s in result["suggestions"]:
+            print(f"   💡  {s}")
+
+    def _sec_daily(self):
+        result = self.security.assess_daily()
+        print(f"\n🔍 每日异常访问 — 风险等级：{self._risk_label(result['level'])}")
+        if not result["anomalies"]:
+            print("   ✅ 未发现异常访问")
+            return
+        for a in result["anomalies"]:
+            icon = {"high": "🔴", "medium": "🟡", "low": "🟢", "critical": "⛔"}.get(
+                a["severity"], "⚪"
+            )
+            print(f"   {icon} [{a['severity']}] {a['detail']}")
+        for s in result["suggestions"]:
+            print(f"   💡  {s}")
+
+    def _sec_weekly(self):
+        result = self.security.assess_weekly()
+        s = result["summary"]
+        print(f"\n📋 每周全面安全报告 — 风险等级：{self._risk_label(result['level'])}")
+        print(f"   总条目: {s['total_items']}   敏感数据: {s['sensitive_count']} 条")
+        print(f"   含 PII: {s['pii_items']} 条")
+        dup = s['exact_duplicates'] + s['suspected_duplicates'] + s['semantic_duplicates']
+        print(f"   重复数据: {dup} 组（精确 {s['exact_duplicates']} / 疑似 "
+              f"{s['suspected_duplicates']} / 语义 {s['semantic_duplicates']}）")
+        if result["anomalies"]:
+            print(f"\n   异常访问: {len(result['anomalies'])} 项")
+            for a in result["anomalies"]:
+                print(f"      [{a['severity']}] {a['detail']}")
+        if result["suggestions"]:
+            print("\n   处置清单:")
+            for i, s in enumerate(result["suggestions"], 1):
+                print(f"      {i}. {s}")
+        else:
+            print("\n   ✅ 数据健康，无需处置")
+
+    @staticmethod
+    def _risk_label(level: str) -> str:
+        return {
+            "low": "低",
+            "medium": "中",
+            "high": "高",
+            "critical": "严重",
+        }.get(level, level)
+
     def _cmd_dedup(self):
-        """检测重复数据（精确 + 疑似）"""
+        """检测重复数据（精确 + 疑似 + 语义）"""
         dups = self.vault.find_duplicates()
         exact = dups["exact"]
         suspected = dups["suspected"]
+        semantic = dups["semantic"]
 
-        if not exact and not suspected:
+        if not exact and not suspected and not semantic:
             print("✅ 未发现重复数据")
             return
 
@@ -480,6 +586,15 @@ class DSAIOS:
                       f"× {d['count']} 条")
                 for r in d["refs"]:
                     print(f"      - {r[:16]}...")
+
+        if semantic:
+            print(f"\n🔵 语义近重复（相似度 ≥ 0.90，仅建议不自动删）：{len(semantic)} 组")
+            for d in semantic:
+                schemas = "/".join(d["schemas"])
+                print(f"   [{schemas}] 相似度 {d['similarity']} × {d['count']} 条")
+                for r in d["refs"]:
+                    print(f"      - {r[:16]}...")
+            print("\n   ℹ️  语义去重仅提示，删除须你确认（遵循「代理+授权」原则）")
 
     def _cmd_acl(self, cmd):
         """权限分级 ACL 管理入口"""
@@ -717,6 +832,205 @@ cap 用法（授权凭证 — 共享不失去主权）：
         except Exception as e:
             print(f"❌ 无法解析凭证: {e}")
             return None
+
+    def _cmd_key(self, cmd):
+        """主密钥分片管理（成熟期：2/3 门限，口令保护，文件 + 二维码载体）"""
+        if len(cmd) < 2:
+            self._key_help()
+            return
+        sub = cmd[1].lower()
+        if sub == "split":
+            self._key_split(cmd[2:])
+        elif sub == "recover":
+            self._key_recover(cmd[2:])
+        else:
+            self._key_help()
+
+    def _key_help(self):
+        print("""
+key 用法（主密钥分片 — 2/3 门限，防单点丢失）：
+  key split [--out 目录]    把主密钥拆为 3 份（任意 2 份可恢复），
+                            每份受口令保护，输出 .share 文件 + PNG/SVG 二维码
+  key recover <分片1> <分片2>
+                            用任意 2 份分片恢复主密钥并重建身份
+注意：分片应分散存放（不同设备/亲友/纸质），网络存储方永不接触分片。
+    """)
+
+    def _key_split(self, args):
+        out_dir = None
+        i = 0
+        while i < len(args):
+            if args[i] == "--out" and i + 1 < len(args):
+                out_dir = Path(args[i + 1]); i += 2
+            else:
+                print(f"未知参数: {args[i]}"); return
+        if out_dir is None:
+            out_dir = self.identity.data_dir / "key-shares"
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            master_key = self.identity.get_master_key()
+        except RuntimeError as e:
+            print(f"❌ {e}")
+            return
+
+        pw = getpass.getpass("设置分片恢复口令（解密分片所需，勿与主密码混淆）: ")
+        if not pw:
+            print("❌ 口令不能为空")
+            return
+        if pw != getpass.getpass("确认口令: "):
+            print("❌ 口令不匹配")
+            return
+
+        shares = split_secret(master_key, 2, 3, self.identity.did)
+        print("\n🔑 主密钥已拆分为 3 份分片（任意 2 份可恢复，口令保护）")
+        print("=" * 60)
+        for s in shares:
+            base = out_dir / f"share-{s.index}-of-{s.total}"
+            share_to_file(s, pw, str(base) + ".share")
+            share_to_qr_png(s, pw, str(base) + ".png")
+            share_to_qr_svg(s, pw, str(base) + ".svg")
+            print(f"  ✅ 分片 {s.index}/3 → {base.name}.share / .png / .svg")
+        print("=" * 60)
+        print("⚠️  请把 3 份分片分散存放在不同位置（不同设备/亲友/纸质打印）")
+        print("   任意单一位置泄露 1 份分片不危及主密钥（需 2 份 + 口令）")
+        print("   网络存储方永不接触分片——请勿上传分片到任何云端！")
+
+    def _key_recover(self, args):
+        if len(args) < 2:
+            print("用法: key recover <分片1> <分片2>")
+            return
+        paths = [Path(p) for p in args[:2]]
+        for p in paths:
+            if not p.is_file():
+                print(f"❌ 分片文件不存在: {p}")
+                return
+
+        pw = getpass.getpass("分片恢复口令: ")
+        try:
+            shares = [share_from_file(p, pw) for p in paths]
+        except ValueError as e:
+            print(f"❌ {e}")
+            return
+
+        try:
+            master_key = recover_secret(shares)
+        except ValueError as e:
+            print(f"❌ 恢复失败: {e}")
+            return
+
+        new_pw = getpass.getpass("设置新主密码（至少 8 位）: ")
+        if len(new_pw) < 8:
+            print("❌ 密码至少 8 位")
+            return
+        if new_pw != getpass.getpass("确认新主密码: "):
+            print("❌ 密码不匹配")
+            return
+
+        result = self.identity.restore(master_key, new_pw)
+        self._rewire()
+        print("✅ 主密钥已恢复，身份重建成功")
+        print(f"   DID: {result['did']}")
+        print("   提示：可用 sync pull 拉取远端密文数据")
+
+    def _rewire(self):
+        """按当前身份（可能已 restore）重建运行时对象。"""
+        mk = self.identity.get_master_key()
+        self.vault = DataVault(self.identity.data_dir, mk)
+        self.acl = LocalACL(self.identity.data_dir / ".meta" / "acl.json", self.identity.did)
+        self.revocations = RevocationRegistry(
+            self.identity.data_dir / ".meta" / "revocations.json"
+        )
+        self.usage = UsageTracker(self.identity.data_dir / ".meta" / "usage.json")
+        self.verifier = CredentialVerifier(
+            revocation_registry=self.revocations,
+            usage_tracker=self.usage,
+        )
+        self.security = SecurityAssessor(self.vault)
+        self.udi = UDI(self.vault, acl=self.acl, embedder=self.embedder)
+
+    def _cmd_sync(self, cmd):
+        """网络双活（成熟期：密文托管，增量同步，多设备迁移）"""
+        if len(cmd) < 2:
+            self._sync_help()
+            return
+        sub = cmd[1].lower()
+        if sub == "push":
+            self._sync_push(cmd[2:])
+        elif sub == "pull":
+            self._sync_pull(cmd[2:])
+        elif sub == "status":
+            self._sync_status(cmd[2:])
+        else:
+            self._sync_help()
+
+    def _sync_help(self):
+        print("""
+sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地）：
+  sync push [--remote 路径]   增量上传密文 + 加密清单（仅上传远端缺失的）
+  sync pull [--remote 路径]   从远端下载密文并重建保险箱（新设备迁移）
+  sync status [--remote 路径] 对比本地与远端（ahead/behind）
+默认远端：~/.dsai-remote（本地目录模拟，可换对象存储/WebDAV 实现）
+    """)
+
+    def _remote_store(self, args):
+        remote = None
+        i = 0
+        while i < len(args):
+            if args[i] == "--remote" and i + 1 < len(args):
+                remote = args[i + 1]; i += 2
+            else:
+                print(f"未知参数: {args[i]}")
+                return None
+        if remote is None:
+            remote = Path.home() / ".dsai-remote"
+        return FilesystemRemoteStore(remote)
+
+    def _sync_push(self, args):
+        remote = self._remote_store(args)
+        if remote is None:
+            return
+        sync = NetworkSync(self.vault, remote, self.identity.get_master_key())
+        try:
+            r = sync.push()
+        except Exception as e:
+            print(f"❌ 同步失败: {e}")
+            return
+        print("\n☁️  已同步到远端（仅密文 + 加密清单）")
+        print(f"   上传: {len(r['uploaded'])} 条   删除: {len(r['deleted'])} 条")
+        print(f"   未变: {len(r['unchanged'])} 条   总计: {r['total']} 条")
+
+    def _sync_status(self, args):
+        remote = self._remote_store(args)
+        if remote is None:
+            return
+        sync = NetworkSync(self.vault, remote, self.identity.get_master_key())
+        try:
+            s = sync.status()
+        except Exception as e:
+            print(f"❌ {e}")
+            return
+        print("\n📊 网络双活状态")
+        print(f"   本地: {s['local_count']} 条   远端: {s['remote_count']} 条")
+        print(f"   待上传(ahead): {len(s['ahead'])} 条   待拉取(behind): {len(s['behind'])} 条")
+        print(f"   已同步: {len(s['synced'])} 条")
+
+    def _sync_pull(self, args):
+        remote = self._remote_store(args)
+        if remote is None:
+            return
+        sync = NetworkSync(self.vault, remote, self.identity.get_master_key())
+        try:
+            new_vault = sync.pull(self.identity.data_dir)
+        except Exception as e:
+            print(f"❌ 拉取失败: {e}")
+            return
+        self.vault = new_vault
+        self.security = SecurityAssessor(self.vault)
+        self.udi = UDI(self.vault, acl=self.acl, embedder=self.embedder)
+        print("\n✅ 已从远端拉取并重建保险箱")
+        print(f"   条目数: {self.vault.stats()['total_items']}")
 
     def _cmd_search(self, cmd):
         """搜索"""

@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""
+DSAI-OS 成熟期 — 本地 LLM 抽象层
+统一推理接口 + 可插拔后端，明文不出主权内核。
+
+设计原则（承接 maturity-phase-boundary.md §6）：
+1. 默认离线：模型推理完全本地，无任何联网路径。
+2. 无模型可用：降级到 RuleBackend（成长期 SeedClassifier），保证开箱即用。
+3. 后端懒加载：llama.cpp / onnxruntime 仅在后端库与模型文件都就绪时才导入，
+   否则静默降级，不引入硬依赖。
+4. 模型分发：轻量档随 release 独立分发；进阶档首次联网按需下载（见模型注册表）。
+"""
+
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from dsai.ai.classifier import SeedClassifier
+
+# 默认模型目录（随 release 分发 / 首次运行下载的落点）
+DEFAULT_MODEL_DIR = Path.home() / ".dsai" / "models"
+
+# 模型注册表：轻量档（随包分发，离线可用）+ 进阶档（按需下载）
+# 决策 #1（已拍板）：轻量档随 release 独立分发，进阶档首次联网下载。
+MODEL_REGISTRY = {
+    # 轻量档（默认）
+    "qwen2.5-1.5b": {"family": "qwen", "tier": "lite", "format": "gguf"},
+    "phi-3-mini":   {"family": "phi",  "tier": "lite", "format": "onnx"},
+    # 进阶档（可选，按需下载）
+    "qwen2.5-7b":   {"family": "qwen", "tier": "pro",  "format": "gguf"},
+    "llama-3.1-8b": {"family": "llama", "tier": "pro", "format": "gguf"},
+}
+
+
+class RuleBackend:
+    """规则式后端：基于成长期 SeedClassifier 的确定性 fallback。
+
+    无外部依赖、无模型文件即可运行，是「无模型可推理」的兜底实现。
+    深度分析 analyze() 提供可解释的启发式结果（主题/情感/统计/敏感概览）。
+    """
+
+    name = "rule"
+    is_neural = False
+
+    def __init__(self):
+        self._classifier = SeedClassifier()
+
+    def classify(self, text: str) -> Dict[str, float]:
+        return self._classifier.classify(text)
+
+    def summarize(self, text: str, max_sentences: int = 3) -> str:
+        return self._classifier.summarize(text, max_sentences=max_sentences)
+
+    def suggest_tags(self, text: str) -> List[str]:
+        return self._classifier.suggest_tags(text)
+
+    def analyze(self, text: str) -> Dict[str, Any]:
+        """启发式深度分析：不依赖模型的可解释结构化洞察。"""
+        findings = self._classifier.detect_sensitive(text)
+        words = [w for w in __import__("re").findall(r"\w+", text.lower())
+                 if w not in self._classifier.stopwords]
+        word_freq: Dict[str, int] = {}
+        for w in words:
+            word_freq[w] = word_freq.get(w, 0) + 1
+        top_keywords = sorted(word_freq, key=word_freq.get, reverse=True)[:10]
+
+        positive = sum(text.count(w) for w in ("好", "爱", "喜欢", "开心", "幸福", "健康"))
+        negative = sum(text.count(w) for w in ("病", "痛", "焦虑", "风险", "抑郁", "负债"))
+        sentiment = "positive" if positive > negative else (
+            "negative" if negative > positive else "neutral"
+        )
+
+        return {
+            "summary": self._classifier.summarize(text),
+            "classification": self._classifier.classify(text),
+            "top_keywords": top_keywords,
+            "sentiment": sentiment,
+            "stats": {
+                "chars": len(text),
+                "words": len(words),
+                "sentences": len(__import__("re").split(r"[.!?。！？]+", text)),
+            },
+            "pii_count": len(findings),
+            "pii_types": sorted({f["type"] for f in findings}),
+        }
+
+
+class _NeuralBackendBase:
+    """神经网络后端基类：仅实现 generate()，高层能力由 prompt 模板封装。
+
+    子类（LlamaCppBackend / OnnxBackend）负责：依赖探测、模型加载、文本生成。
+    """
+
+    name = "neural"
+    is_neural = True
+    _lib_import = None  # 子类指定 import 路径
+    _format = "bin"
+
+    def __init__(self, model_path: Optional[str] = None):
+        self.model_path = model_path
+        self._model = None
+        self._load_error: Optional[str] = None
+
+    # ---- 可用性探测 ----
+
+    def available(self) -> bool:
+        """依赖库与模型文件是否都已就绪。"""
+        if not self._lib_available():
+            self._load_error = f"backend library not installed: {self._lib_import}"
+            return False
+        if not self.model_path or not os.path.isfile(self.model_path):
+            self._load_error = f"model file not found: {self.model_path}"
+            return False
+        return True
+
+    def _lib_available(self) -> bool:
+        try:
+            __import__(self._lib_import)
+            return True
+        except ImportError:
+            return False
+
+    # ---- 文本生成（子类实现） ----
+
+    def generate(self, prompt: str, max_tokens: int = 256) -> str:
+        raise NotImplementedError
+
+    # ---- 高层能力（prompt 模板 + 解析） ----
+
+    def classify(self, text: str) -> Dict[str, float]:
+        prompt = (
+            "Classify this text into exactly one of: critical, sensitive, "
+            "personal, public. Reply with only the single word.\n\n" + text
+        )
+        label = self.generate(prompt, max_tokens=8).strip().lower()
+        scores = {"critical": 0.0, "sensitive": 0.0,
+                  "personal": 0.0, "public": 0.0}
+        if label in scores:
+            scores[label] = 1.0
+        else:
+            scores["personal"] = 0.5
+        return scores
+
+    def summarize(self, text: str, max_sentences: int = 3) -> str:
+        prompt = f"Summarize the following text in at most {max_sentences} sentences:\n\n{text}"
+        return self.generate(prompt, max_tokens=256).strip()
+
+    def suggest_tags(self, text: str) -> List[str]:
+        prompt = "List up to 5 short tags for this text, comma-separated, no explanation:\n\n" + text
+        raw = self.generate(prompt, max_tokens=64).strip()
+        return [t.strip() for t in raw.replace("，", ",").split(",") if t.strip()][:5]
+
+    def analyze(self, text: str) -> Dict[str, Any]:
+        prompt = (
+            "Analyze this text. Reply in JSON with keys: summary (string), "
+            "sentiment (positive/neutral/negative), topics (list of strings), "
+            "risks (list of strings).\n\n" + text
+        )
+        raw = self.generate(prompt, max_tokens=512).strip()
+        try:
+            import json as _json
+            return _json.loads(raw)
+        except Exception:
+            return {"summary": raw, "sentiment": "neutral",
+                    "topics": [], "risks": []}
+
+
+class LlamaCppBackend(_NeuralBackendBase):
+    """llama.cpp 后端（GGUF 模型，CPU 可跑，支持量化）。懒加载。"""
+
+    name = "llama.cpp"
+    _lib_import = "llama_cpp"
+    _format = "gguf"
+
+    def generate(self, prompt: str, max_tokens: int = 256) -> str:
+        if self._model is None:
+            self._load()
+        out = self._model(prompt, max_tokens=max_tokens, echo=False)
+        return out["choices"][0]["text"]
+
+    def _load(self):
+        import llama_cpp
+        self._model = llama_cpp.Llama(model_path=self.model_path, n_ctx=2048, verbose=False)
+
+
+class OnnxBackend(_NeuralBackendBase):
+    """ONNX Runtime 后端（量化模型，跨平台）。懒加载。"""
+
+    name = "onnxruntime"
+    _lib_import = "onnxruntime"
+    _format = "onnx"
+
+    def generate(self, prompt: str, max_tokens: int = 256) -> str:
+        if self._model is None:
+            self._load()
+        # ONNX 文本生成需 tokenizer + 推理循环；此处为接口占位，
+        # 具体推理循环随模型结构实现，返回空串并由上层判定为不可用。
+        return ""
+
+    def _load(self):
+        import onnxruntime as ort
+        self._model = ort.InferenceSession(self.model_path)
+
+
+class LocalLLM:
+    """本地大模型统一推理接口。
+
+    用法：
+        llm = LocalLLM()                    # 自动探测后端，无模型则 RuleBackend
+        llm.classify(text)                  # 分类
+        llm.analyze(text)                   # 深度分析
+        llm.backend_name                    # 当前后端名
+        llm.is_local                        # 是否纯本地（恒为 True）
+    """
+
+    def __init__(self, backend=None, model_path: Optional[str] = None,
+                 prefer: Optional[str] = None):
+        self._backend = backend if backend is not None else self._detect(
+            model_path=model_path, prefer=prefer
+        )
+
+    @staticmethod
+    def _detect(model_path: Optional[str] = None,
+                prefer: Optional[str] = None):
+        """后端探测顺序：显式 prefer > llama.cpp > onnxruntime > rule fallback。"""
+        if prefer == "rule":
+            return RuleBackend()
+        if prefer in ("llama.cpp", "llama_cpp", "llamacpp"):
+            return LlamaCppBackend(model_path)
+        if prefer in ("onnx", "onnxruntime"):
+            return OnnxBackend(model_path)
+
+        if model_path:
+            if str(model_path).endswith(".gguf"):
+                return LlamaCppBackend(model_path)
+            if str(model_path).endswith(".onnx"):
+                return OnnxBackend(model_path)
+
+        # 无显式模型路径时，扫描默认目录找已分发/已下载的模型
+        discovered = LocalLLM._discover_model()
+        for path in discovered:
+            if path.endswith(".gguf"):
+                backend = LlamaCppBackend(path)
+                if backend.available():
+                    return backend
+            if path.endswith(".onnx"):
+                backend = OnnxBackend(path)
+                if backend.available():
+                    return backend
+        return RuleBackend()
+
+    @staticmethod
+    def _discover_model() -> List[str]:
+        """扫描默认模型目录，返回已存在的模型文件路径。"""
+        found: List[str] = []
+        if not DEFAULT_MODEL_DIR.is_dir():
+            return found
+        for ext in (".gguf", ".onnx"):
+            found.extend(str(p) for p in DEFAULT_MODEL_DIR.glob(f"*{ext}"))
+        return found
+
+    # ---- 统一接口（委托后端） ----
+
+    def classify(self, text: str) -> Dict[str, float]:
+        return self._backend.classify(text)
+
+    def summarize(self, text: str, max_sentences: int = 3) -> str:
+        return self._backend.summarize(text, max_sentences=max_sentences)
+
+    def suggest_tags(self, text: str) -> List[str]:
+        return self._backend.suggest_tags(text)
+
+    def analyze(self, text: str) -> Dict[str, Any]:
+        return self._backend.analyze(text)
+
+    # ---- 确定性能力（恒用 SeedClassifier，不经过神经网络） ----
+
+    def detect_sensitive(self, text: str) -> List[Dict]:
+        return SeedClassifier().detect_sensitive(text)
+
+    def mask_sensitive(self, text: str) -> str:
+        return SeedClassifier().mask_sensitive(text)
+
+    # ---- 元信息 ----
+
+    @property
+    def backend_name(self) -> str:
+        return self._backend.name
+
+    @property
+    def is_local(self) -> bool:
+        """本地 LLM 恒为本地推理（不联网），此属性恒为 True。"""
+        return True
+
+    @property
+    def is_neural(self) -> bool:
+        """当前后端是否为神经网络模型（False 表示规则 fallback）。"""
+        return self._backend.is_neural

@@ -1,9 +1,9 @@
 """
-DSAI-OS 成长期
+DSAI-OS 成熟期
 数据主权 AI 操作系统
 """
 
-__version__ = "0.2.0-growth"
+__version__ = "0.3.0-maturity"
 __author__ = "DSAI-OS Team"
 
 

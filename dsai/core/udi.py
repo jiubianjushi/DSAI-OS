@@ -51,9 +51,10 @@ class UDIPacket:
 class UDI:
     """统一数据接口"""
 
-    def __init__(self, vault, acl=None):
+    def __init__(self, vault, acl=None, embedder=None):
         self.vault = vault
         self.acl = acl
+        self.embedder = embedder
         self._handlers = {}
         self._hooks = []
         self._register_handlers()
@@ -90,6 +91,15 @@ class UDI:
             pii=processed.pii,
         )
 
+        # 语义向量：若启用 embedder，则随写入存储向量（供语义搜索/去重）
+        if self.embedder is not None:
+            try:
+                text = processed.payload.decode("utf-8", errors="ignore")
+                vector = self.embedder.embed(text)
+                self.vault.set_embedding(ref, vector)
+            except Exception:
+                pass
+
         for hook in self._hooks:
             hook("after_create", ref, processed)
 
@@ -106,12 +116,13 @@ class UDI:
         读取 → 审计联动 → 消耗额度。任何一步失败即抛 PermissionError
         （默认拒绝，显式授权）。
         """
+        subject = getattr(credential, "aud", "unknown")
         if not verifier.verify(credential):
-            raise PermissionError("Credential verification failed")
+            self._deny(ref, subject, "credential verification failed")
         if not self._credential_matches(credential, ref):
-            raise PermissionError("Credential not authorized for this resource")
+            self._deny(ref, subject, "credential not authorized for this resource")
         if not self._acl_allows(credential, ref, "read"):
-            raise PermissionError("ACL denied read for this subject")
+            self._deny(ref, subject, "ACL denied read")
 
         data = self.read(ref)
         if data is not None:
@@ -133,15 +144,16 @@ class UDI:
         本地 ACL 写分级 → 写入（不可变，产出新版本并标记旧版 deprecated）。
         任何一步失败即抛 PermissionError（默认拒绝，显式授权）。
         """
+        subject = getattr(credential, "aud", "unknown")
         if not verifier.verify(credential):
-            raise PermissionError("Credential verification failed")
+            self._deny(ref, subject, "credential verification failed")
         caps = set(getattr(credential, "cap", []) or [])
         if "mutate" not in caps:
-            raise PermissionError("Credential lacks mutate capability")
+            self._deny(ref, subject, "credential lacks mutate capability")
         if not self._credential_matches(credential, ref):
-            raise PermissionError("Credential not authorized for this resource")
+            self._deny(ref, subject, "credential not authorized for this resource")
         if not self._acl_allows(credential, ref, "write"):
-            raise PermissionError("ACL denied write for this subject")
+            self._deny(ref, subject, "ACL denied write")
         return self.update(ref, packet)
 
     def check_access(self, subject: str, action: str, ref: str = None,
@@ -152,6 +164,15 @@ class UDI:
         return self.acl.check(
             subject, action, ref=ref, schema=schema, classification=classification
         )
+
+    def _deny(self, ref: str, subject: str, reason: str):
+        """记录一次被拒绝的访问尝试，并抛出 PermissionError。
+
+        越权尝试留痕是「每日异常访问」安全评估的数据基础——
+        默认拒绝的原则下，被拒的访问本身即是有价值的信号。
+        """
+        self.vault._log_access(ref, "ACCESS_DENIED", f"subject={subject} reason={reason}")
+        raise PermissionError(reason)
 
     def _acl_allows(self, credential, ref: str, action: str) -> bool:
         """本地 ACL 分级检查（凭证之外的本地策略层）。
@@ -209,9 +230,40 @@ class UDI:
         """发现数据（仅元数据）"""
         return self.vault.query(schema, classification, tag)
 
-    def search(self, query: str) -> Iterator[dict]:
-        """语义搜索（成长期：简单关键词）"""
-        return self.vault.query(tag=query)
+    def search(self, query: str, top_k: int = 10) -> Iterator[dict]:
+        """搜索：启用 embedder 时语义检索，否则关键词匹配（向后兼容）。"""
+        if self.embedder is not None:
+            yield from self.semantic_search(query, top_k=top_k)
+        else:
+            yield from self.vault.query(tag=query)
+
+    def semantic_search(self, query: str, top_k: int = 10) -> Iterator[dict]:
+        """语义搜索：向量化查询 → 与全库向量余弦相似度比对 → 降序返回。
+
+        返回条目含 ``score``（相似度 0~1）。无向量存储或未启用 embedder
+        时，退回关键词匹配。
+        """
+        if self.embedder is None:
+            yield from self.vault.query(tag=query)
+            return
+
+        from dsai.core.vector import cosine_similarity
+        qvec = self.embedder.embed(query)
+
+        scored = []
+        for ref, vec in self.vault.all_embeddings():
+            score = cosine_similarity(qvec, vec)
+            if score > 0:
+                scored.append((ref, score))
+
+        scored.sort(key=lambda x: x[1], reverse=True)
+
+        for ref, score in scored[:top_k]:
+            meta = self.vault.get_meta(ref)
+            if meta is None:
+                continue
+            meta["score"] = round(score, 4)
+            yield meta
 
     def on(self, event: str, callback: Callable):
         """注册生命周期钩子"""

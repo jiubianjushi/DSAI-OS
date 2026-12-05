@@ -84,6 +84,14 @@ class DataVault:
             )
         """)
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS embeddings (
+                ref TEXT PRIMARY KEY,
+                vector TEXT,
+                dim INTEGER
+            )
+        """)
+
         conn.commit()
         conn.close()
 
@@ -174,6 +182,43 @@ class DataVault:
             "pii": json.loads(row[7]) if row[7] else [],
         }
 
+    def set_embedding(self, ref: str, vector: List[float]) -> None:
+        """存储语义向量（供语义搜索/去重）。
+
+        向量为明文衍生元数据（不含原文），存 SQLite embeddings 表，
+        由 UDI 在 create 时调用。core 层只负责存取，相似度计算在 ai 层。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute(
+            "INSERT OR REPLACE INTO embeddings (ref, vector, dim) VALUES (?, ?, ?)",
+            (ref, json.dumps(vector), len(vector)),
+        )
+        conn.commit()
+        conn.close()
+
+    def get_embedding(self, ref: str) -> Optional[List[float]]:
+        """读取单条数据的语义向量。"""
+        conn = sqlite3.connect(str(self.db_path))
+        row = conn.execute(
+            "SELECT vector FROM embeddings WHERE ref = ?", (ref,),
+        ).fetchone()
+        conn.close()
+        if not row or not row[0]:
+            return None
+        return json.loads(row[0])
+
+    def all_embeddings(self) -> Iterator:
+        """遍历所有 (ref, vector)，供语义搜索逐条比对。"""
+        conn = sqlite3.connect(str(self.db_path))
+        cursor = conn.execute("SELECT ref, vector FROM embeddings")
+        for ref, raw in cursor:
+            if raw:
+                try:
+                    yield ref, json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+        conn.close()
+
     def delete(self, ref: str, reason: str = "") -> bool:
         """删除数据（密码学销毁）"""
         file_path = self.raw_dir / ref[:2] / ref[2:]
@@ -192,6 +237,7 @@ class DataVault:
 
         conn = sqlite3.connect(str(self.db_path))
         conn.execute("DELETE FROM items WHERE ref = ?", (ref,))
+        conn.execute("DELETE FROM embeddings WHERE ref = ?", (ref,))
         conn.commit()
         conn.close()
 
@@ -220,8 +266,8 @@ class DataVault:
         where = " AND ".join(conditions) if conditions else "1=1"
 
         cursor = conn.execute(
-            f"SELECT ref, schema, size, classification, created, tags, summary, pii "
-            f"FROM items WHERE {where} ORDER BY created DESC",
+            f"SELECT ref, schema, size, classification, created, tags, summary, pii, "
+            f"fingerprint FROM items WHERE {where} ORDER BY created DESC",
             params
         )
 
@@ -235,6 +281,7 @@ class DataVault:
                 "tags": json.loads(row[5]),
                 "summary": row[6] or "",
                 "pii": json.loads(row[7]) if row[7] else [],
+                "fingerprint": row[8],
             }
 
         conn.close()
@@ -262,6 +309,25 @@ class DataVault:
                 for row in by_class
             }
         }
+
+    def access_hotspots(self, limit: int = 10) -> list:
+        """访问热点：按访问次数降序返回条目（含 schema/classification/access_count）。
+
+        供安全评估识别「哪些数据被频繁访问」，尤其敏感数据。
+        仅返回 access_count > 0 的条目。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT ref, schema, classification, access_count FROM items "
+            "WHERE access_count > 0 ORDER BY access_count DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        conn.close()
+        return [
+            {"ref": r[0], "schema": r[1], "classification": r[2],
+             "access_count": r[3]}
+            for r in rows
+        ]
 
     def audit_log(self, limit: int = 50, action: str = None) -> list:
         """访问审计：返回访问日志（最近 N 条，可按 action 过滤）。
@@ -351,19 +417,21 @@ class DataVault:
             "sensitive_count": sensitive,
             "exact_duplicates": len(dups["exact"]),
             "suspected_duplicates": len(dups["suspected"]),
+            "semantic_duplicates": len(dups["semantic"]),
             "pii_items": len(pii_rows),
             "pii_by_type": pii_by_type,
         }
 
-    def find_duplicates(self) -> dict:
-        """冗余检测：精确重复 + 疑似重复。
+    def find_duplicates(self, semantic_threshold: float = 0.90) -> dict:
+        """冗余检测：精确重复 + 疑似重复 + 语义去重（成熟期第三档）。
 
         - exact：fingerprint 相同 → 内容完全一致（与随机加密产生的 ref 无关）
         - suspected：同 schema + 同 size 但 fingerprint 不同 → 大小碰巧相同，可能误报
+        - semantic：embedding 余弦相似度 ≥ 阈值 → 「改几个字」的近重复
+          （阈值默认 0.90，决策 #5 已拍板；仅建议不自动删）
 
-        返回 ``{"exact": [...], "suspected": [...]}``。精确重复由 HMAC 密钥化
-        内容指纹判定（见 ``_content_fingerprint``），完整语义去重（embedding
-        相似度）留待成熟期接入本地 AI。
+        返回 ``{"exact": [...], "suspected": [...], "semantic": [...]}``。
+        语义去重仅在存在向量（启用 embedder 写入）时生效，无向量返回空列表。
         """
         conn = sqlite3.connect(str(self.db_path))
 
@@ -408,7 +476,79 @@ class DataVault:
                 "count": count,
             })
 
-        return {"exact": exact, "suspected": suspected}
+        semantic = self._find_semantic_duplicates(semantic_threshold)
+
+        return {"exact": exact, "suspected": suspected, "semantic": semantic}
+
+    def _find_semantic_duplicates(self, threshold: float) -> list:
+        """语义去重：对已存向量两两计算余弦相似度，≥ 阈值归为一组。
+
+        仅建议不自动删（返回候选 + 相似度 + 差异元数据），删除由用户决策。
+        无向量或向量少于 2 条时返回空列表。
+        """
+        from dsai.core.vector import cosine_similarity
+
+        vecs = list(self.all_embeddings())
+        if len(vecs) < 2:
+            return []
+
+        # 两两比对，相似度 ≥ 阈值视为近重复
+        pairs = []
+        for i in range(len(vecs)):
+            for j in range(i + 1, len(vecs)):
+                ref_i, vec_i = vecs[i]
+                ref_j, vec_j = vecs[j]
+                score = cosine_similarity(vec_i, vec_j)
+                if score >= threshold:
+                    pairs.append((ref_i, ref_j, score))
+
+        # 按连通分量合并（传递聚类）
+        groups = []
+        group_by_ref = {}
+        for ref_i, ref_j, score in pairs:
+            gi = group_by_ref.get(ref_i)
+            gj = group_by_ref.get(ref_j)
+            if gi is None and gj is None:
+                idx = len(groups)
+                groups.append({"refs": [ref_i, ref_j], "scores": [score]})
+                group_by_ref[ref_i] = idx
+                group_by_ref[ref_j] = idx
+            elif gi is None:
+                groups[gj]["refs"].append(ref_i)
+                groups[gj]["scores"].append(score)
+                group_by_ref[ref_i] = gj
+            elif gj is None:
+                groups[gi]["refs"].append(ref_j)
+                groups[gi]["scores"].append(score)
+                group_by_ref[ref_j] = gi
+            elif gi != gj:
+                # 合并两组
+                groups[gi]["refs"].extend(groups[gj]["refs"])
+                groups[gi]["scores"].extend(groups[gj]["scores"])
+                for r in groups[gj]["refs"]:
+                    group_by_ref[r] = gi
+                groups[gj] = None
+
+        result = []
+        for g in groups:
+            if g is None:
+                continue
+            refs = sorted(set(g["refs"]))
+            if len(refs) < 2:
+                continue
+            result.append({
+                "refs": refs,
+                "count": len(refs),
+                "similarity": round(max(g["scores"]), 4),
+                "schemas": sorted({
+                    (self.get_meta(r) or {}).get("schema", "")
+                    for r in refs
+                }),
+            })
+
+        # 相似度降序
+        result.sort(key=lambda x: x["similarity"], reverse=True)
+        return result
 
     def _encrypt(self, data: bytes) -> bytes:
         """使用主密钥派生的数据密钥加密。

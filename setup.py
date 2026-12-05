@@ -32,6 +32,7 @@ setup(
     python_requires=">=3.10",
     install_requires=[
         "cryptography>=3.4.8",
+        "qrcode>=7.4",
     ],
     extras_require={
         "dev": [

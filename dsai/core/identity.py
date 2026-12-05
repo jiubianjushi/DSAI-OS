@@ -18,7 +18,6 @@ from dsai.core.did import (
     did_from_public_key,
     base58_encode,
     derive_ed25519_seed,
-    private_key_bytes,
     public_key_bytes,
 )
 
@@ -56,16 +55,13 @@ class SovereignIdentity:
         nonce = secrets.token_bytes(12)
         encrypted_master = aesgcm.encrypt(nonce, master_key, None)
 
-        # Ed25519 非对称密钥对：DID = 公钥指纹，私钥用 master_key 加密存储
-        signing_key = Ed25519PrivateKey.generate()
+        # Ed25519 签名密钥由主密钥确定性派生：主密钥成为唯一根秘密，
+        # 使 Shamir 分片（2/3）成为完整备份——恢复主密钥即可同时恢复 DID 与签名能力。
+        signing_key = Ed25519PrivateKey.from_private_bytes(
+            derive_ed25519_seed(master_key)
+        )
         pub_raw = public_key_bytes(signing_key.public_key())
         did = did_from_public_key(pub_raw)
-
-        priv_nonce = secrets.token_bytes(12)
-        priv_aesgcm = AESGCM(master_key)
-        encrypted_private = priv_aesgcm.encrypt(
-            priv_nonce, private_key_bytes(signing_key), None
-        )
 
         key_file = {
             "version": 2,
@@ -75,8 +71,7 @@ class SovereignIdentity:
             "encrypted_key": encrypted_master.hex(),
             "signing": {
                 "public": base58_encode(pub_raw),
-                "nonce": priv_nonce.hex(),
-                "encrypted_private": encrypted_private.hex(),
+                "derived": True,
             },
             "hint": hint,
             "created": datetime.now(timezone.utc).isoformat(),
@@ -94,6 +89,58 @@ class SovereignIdentity:
             "did": did,
             "data_dir": str(self.data_dir),
             "status": "registered"
+        }
+
+    def restore(self, master_key: bytes, password: str, hint: str = "") -> dict:
+        """从恢复出的主密钥重建身份（新设备迁移 / 分片恢复后调用）。
+
+        主密钥是唯一根秘密：签名密钥确定性派生、DID 随之还原，数据可解密。
+        恢复出的身份与原设备 DID 一致（当且仅当原身份也使用派生签名密钥，
+        即 v2 derived 或 v1 身份）。
+        """
+        salt = secrets.token_bytes(16)
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            iterations=500000,
+        )
+        enc_key = kdf.derive(password.encode())
+
+        aesgcm = AESGCM(enc_key)
+        nonce = secrets.token_bytes(12)
+        encrypted_master = aesgcm.encrypt(nonce, master_key, None)
+
+        signing_key = Ed25519PrivateKey.from_private_bytes(
+            derive_ed25519_seed(master_key)
+        )
+        pub_raw = public_key_bytes(signing_key.public_key())
+        did = did_from_public_key(pub_raw)
+
+        key_file = {
+            "version": 2,
+            "did": did,
+            "salt": salt.hex(),
+            "nonce": nonce.hex(),
+            "encrypted_key": encrypted_master.hex(),
+            "signing": {
+                "public": base58_encode(pub_raw),
+                "derived": True,
+            },
+            "hint": hint,
+            "created": datetime.now(timezone.utc).isoformat(),
+        }
+
+        with open(self.keys_dir / "identity.json", "w") as f:
+            json.dump(key_file, f, indent=2)
+
+        self._master_key = master_key
+        self._signing_key = signing_key
+        self.did = did
+        return {
+            "did": did,
+            "data_dir": str(self.data_dir),
+            "status": "restored",
         }
 
     def unlock(self, password: str) -> bool:
@@ -129,9 +176,17 @@ class SovereignIdentity:
         return True
 
     def _restore_signing_key(self, key_file: dict, master_key: bytes):
-        """恢复 Ed25519 签名密钥（v2 解密存储私钥；v1 派生确定性种子）"""
-        if key_file.get("version", 1) >= 2 and "signing" in key_file:
-            signing = key_file["signing"]
+        """恢复 Ed25519 签名密钥。
+
+        优先级：v2 派生密钥（``signing.derived``）→ v2 存储随机私钥（旧格式解密）
+        → v1（从 master_key 确定性派生）。
+        """
+        signing = key_file.get("signing") or {}
+        if signing.get("derived"):
+            self._signing_key = Ed25519PrivateKey.from_private_bytes(
+                derive_ed25519_seed(master_key)
+            )
+        elif key_file.get("version", 1) >= 2 and "encrypted_private" in signing:
             priv_nonce = bytes.fromhex(signing["nonce"])
             enc_priv = bytes.fromhex(signing["encrypted_private"])
             priv_aesgcm = AESGCM(master_key)

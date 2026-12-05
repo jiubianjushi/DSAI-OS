@@ -1,15 +1,15 @@
-# 🌿 DSAI-OS 成长期 (Growth Phase)
+# 🌿 DSAI-OS 成熟期 (Maturity Phase)
 
 > **数据主权 AI 操作系统 —— 你的数据，你的 AI，你的主权**
 
 ```
 ┌─────────────────────────────────────────┐
 │  版本：v0.2.0-growth                    │
-│  状态：成长期可交付产品                   │
-│  代码量：~2,000 行 Python（含测试）       │
-│  依赖：Python 3.10+ + cryptography       │
+│  状态：成熟期可交付产品                   │
+│  代码量：~7,000 行 Python（含测试）       │
+│  依赖：Python 3.10+ + cryptography + qrcode │
 │  存储：AES-256-GCM 加密 + SQLite 索引     │
-│  网络：本地优先（增量同步预留）           │
+│  网络：本地 + 网络双活（密文托管 + 密钥分片）│
 │  交付：跨平台自带运行时（Win/macOS/Linux） │
 └─────────────────────────────────────────┘
 ```
@@ -18,7 +18,7 @@
 
 ## 一句话介绍
 
-**DSAI-OS 成长期** 是数据主权操作系统的第二阶段。数据开始快速增长，AI 的能力随之增强：自动摘要与打标签、冗余去重、访问审计、数据监控。你的数据始终加密存储在本地，AI 是帮你管理数据的「代理人」，而不是「决策者」——没有云账号，没有平台锁定，**你就是数据的唯一主人**。
+**DSAI-OS 成熟期** 是数据主权操作系统的第三阶段。数据稳定高价值，AI 从「规则式」升级为「本地 LLM + embedding」：语义搜索、语义去重、安全评估常态化、深度分析。数据始终加密存储，新增「本地 + 网络双活」——密文托管、增量同步、多设备可迁移，配合 2/3 密钥分片防单点丢失。没有云账号，没有平台锁定，**你就是数据的唯一主人**。
 
 ---
 
@@ -84,17 +84,17 @@ dsai> help
 │  一个密码 = 一个 DID = 一个数据保险箱      │
 │                                         │
 │  • DID（去中心化身份）：did:dsai:<公钥指纹> │
-│  • 双密钥体系：主密钥（AES-256-GCM 加密数据）│
-│                 + Ed25519 签名密钥（签发凭证）│
+│  • 密钥体系：主密钥（AES-256-GCM 加密数据）  │
+│               + Ed25519 签名密钥（由主密钥派生）│
 │  • 主密钥派生：PBKDF2 50 万次迭代          │
-│  • 恢复：密码提示 + 本地文件（无云端依赖）   │
+│  • 恢复：主密码 + Shamir 2/3 密钥分片（口令保护）│
 │                                         │
 │  你的 DID 就是你的数字护照，               │
 │  不依赖任何平台，永不丢失。                 │
 └─────────────────────────────────────────┘
 ```
 
-成长期的关键升级：DID 从「主密钥哈希」升级为 **Ed25519 公钥指纹**，使身份不仅能加密，还能**数字签名**——这是授权凭证体系（capability）的根基。私钥用主密钥加密存储在本地，解锁后恢复。
+成长期的关键升级：DID 从「主密钥哈希」升级为 **Ed25519 公钥指纹**，使身份不仅能加密，还能**数字签名**——这是授权凭证体系（capability）的根基。成熟期进一步统一为「主密钥唯一根秘密」：签名密钥由主密钥确定性派生，因此恢复主密钥（经 2/3 密钥分片）即可完整恢复身份与 DID。
 
 ### 2. 加密保险箱 (Encrypted Vault)
 
@@ -121,8 +121,10 @@ dsai> put 今日笔记.txt note
 # 统一读取
 dsai> get <数据引用>
 
-# 搜索（成长期：按标签/分类关键词匹配）
-dsai> search "person"
+# 搜索（成熟期：启用本地 embedding 后为语义检索，否则关键词匹配）
+dsai> search "血压"
+# 语义检索返回结果附 score（相似度），相关条目排前
+dsai> search "血压偏高"
 
 # 查看全部
 dsai> ls
@@ -142,9 +144,79 @@ dsai> ls --sensitive  # 仅看敏感数据
 | **一键脱敏存储** | `dsai> put <文件> <模式> --mask` 检测到 PII 时同时存一份 `public` 脱敏副本 |
 | **标签建议** | 从文本提取关键词，自动打标签 |
 | **自动摘要** | 长文本提取核心内容，随数据存储 |
-| **冗余去重** | `dsai> dedup` 区分「精确重复」与「疑似重复」 |
+| **冗余去重** | `dsai> dedup` 三档：精确重复（HMAC 指纹）/ 疑似重复（同类型+大小）/ 语义近重复（embedding 相似度 ≥0.90，仅建议） |
 | **访问审计** | `dsai> audit` 查看谁在何时读了什么 |
 | **数据监控** | `dsai> monitor` 一屏掌握数据健康度 |
+
+### 4.1 成熟期 AI (本地 LLM)
+
+成熟期引入本地大模型抽象层（`dsai/ai/llm.py`），AI 从规则式升级为可插拔的本地推理：
+
+| 能力 | 说明 |
+|------|------|
+| **本地推理** | 明文不出主权内核，`is_local` 恒为 True，默认离线（决策 #6） |
+| **可插拔后端** | 规则 fallback（`RuleBackend`）/ llama.cpp（GGUF）/ ONNX Runtime，按需懒加载 |
+| **无模型可跑** | 未部署模型时自动降级到规则后端，开箱即用 |
+| **深度分析** | `analyze()` 产出可解释结构化洞察（主题/情感/统计/敏感概览） |
+| **模型分发** | 轻量档随 release 独立分发，进阶档首次联网下载（决策 #1） |
+
+```python
+from dsai.ai.llm import LocalLLM
+llm = LocalLLM()          # 自动探测后端，无模型 → rule
+llm.backend_name          # 'rule' | 'llama.cpp' | 'onnxruntime'
+llm.analyze(text)         # 深度分析（结构化洞察）
+```
+
+### 4.2 语义搜索（本地 embedding）
+
+成熟期引入语义向量化（`dsai/ai/embedding.py`），搜索从标签匹配升级为语义相似度检索：
+
+| 能力 | 说明 |
+|------|------|
+| **向量化** | 文本 → 向量，存入 SQLite `embeddings` 表（明文衍生元数据，不含原文） |
+| **语义检索** | 查询向量与全库余弦相似度比对，相关条目排前，结果附 `score` |
+| **选型** | MiniLM 多语言均衡（`all-MiniLM-L6-v2`，决策 #2） |
+| **无模型可跑** | 无 sentence-transformers 时降级为词袋 + 字符 bigram 哈希向量（256 维，纯 Python） |
+| **纯 Python 相似度** | 余弦相似度零依赖，不引入 numpy |
+
+```python
+from dsai.ai.embedding import LocalEmbedder
+emb = LocalEmbedder()     # 自动探测：minilm → hash fallback
+emb.embed(text)           # 向量
+emb.similarity(a, b)      # 余弦相似度
+```
+
+### 4.3 语义去重（embedding 相似度）
+
+成熟期 `find_duplicates` 增加第三档，复用语义向量能力：
+
+| 档位 | 判定 | 处置 |
+|------|------|------|
+| 精确重复 | HMAC 内容指纹相同 | 完全一致 |
+| 疑似重复 | 同类型 + 同大小 | 可能误报 |
+| **语义近重复** | embedding 相似度 ≥ 0.90（决策 #5） | **仅建议，删除须用户确认** |
+
+语义去重遵循「代理 + 授权」原则：只列出候选 + 相似度，绝不自动删除。
+
+### 4.4 安全评估常态化
+
+成熟期将「审计 + 监控」从被动记录升级为主动评估（决策 #4：写入时 + 每日 + 每周全自动）：
+
+| 评估 | 频率 | 动作 | 风险信号 |
+|------|------|------|---------|
+| `sec write` | 每次写入 | PII + 分类扫描 | critical/sensitive 分类、含 PII、public 却含 PII |
+| `sec daily` | 每日 | 异常访问检测 | 越权尝试（ACCESS_DENIED）、高频凭证主体 |
+| `sec weekly` | 每周 | 全面报告 + 处置清单 | 汇总规模/PII/重复/异常，产出可执行建议 |
+
+实现见 `dsai/core/security_assess.py`（`SecurityAssessor`）。它复用成长期的
+`audit_log`（访问审计）、`monitor_report`（数据监控）、`items.pii`（PII 元数据），
+不另起炉灶；越权尝试由 UDI 拒绝时自动留痕（`ACCESS_DENIED`），是每日异常检测的数据基础。
+
+```bash
+dsai> sec write <引用>     # 写入时敏感扫描（风险分级 + 处置建议）
+dsai> sec daily            # 每日异常访问（越权 + 高频主体）
+dsai> sec weekly           # 每周全面报告（处置清单）
+```
 
 ### 5. 授权凭证体系 (Capability)
 
@@ -206,6 +278,39 @@ dsai> acl check <did> <引用>              # 检查某 DID 对某数据的权�
 
 不依赖任何单一 OS 的「应用」形态——通过 PyInstaller 产出 Windows / macOS / Linux 三平台**自带运行时**的二进制，用户零 Python 依赖、开箱即用，符合「操作系统、而非某个 OS 的应用」的定位。
 
+### 8. 网络双活与密钥分片 (Network Dual-active & Key Sharding)
+
+成熟期补上「本地 + 网络」的双活能力，核心不变式：**主密钥与明文永不离开本地，网络存储方只见密文**。
+
+| 能力 | 说明 |
+|------|------|
+| **2/3 密钥分片** | Shamir 秘密分片把主密钥拆 3 份、任意 2 份可恢复，防单点丢失 |
+| **口令保护分片** | 每份分片经 PBKDF2 + AES-GCM 加密，即使 2 份泄露、无口令也无法恢复 |
+| **离线载体** | 分片输出 `.share` 文件 + PNG/SVG 二维码，可分散存放（多设备/亲友/纸质） |
+| **加密托管** | 只上传密文 + 主密钥加密的清单，网络存储方永不接触主密钥或分片 |
+| **增量同步** | `sync push` 只传远端缺失的密文，删除远端多出的条目 |
+| **可迁移** | `sync pull` 在新设备重建保险箱，多设备数据一致 |
+
+实现见 `dsai/core/shamir.py`（分片）、`dsai/core/qrshare.py`（二维码）、
+`dsai/core/sync.py`（同步）。签名密钥由主密钥确定性派生，因此「恢复主密钥 =
+完整恢复身份与 DID」。
+
+```bash
+# 主密钥分片（3 份，任意 2 份可恢复，口令保护，输出文件 + 二维码）
+dsai> key split --out ~/key-shares
+
+# 新设备迁移：用任意 2 份分片恢复主密钥，重建身份
+dsai> key recover ~/key-shares/share-1-of-3.share ~/key-shares/share-3-of-3.share
+
+# 网络双活：密文托管 + 增量同步 + 多设备迁移
+dsai> sync push --remote /mnt/network-drive/dsai
+dsai> sync status --remote /mnt/network-drive/dsai
+dsai> sync pull --remote /mnt/network-drive/dsai
+```
+
+> `--remote` 默认 `~/.dsai-remote`（本地目录模拟远端）；生产可对接对象存储 /
+> WebDAV / 自建服务（实现 `RemoteStore` 接口即可）。审计日志为设备本地数据，不参与同步。
+
 ---
 
 ## 命令参考
@@ -227,6 +332,7 @@ dsai> acl check <did> <引用>              # 检查某 DID 对某数据的权�
 成长期管理
   audit [条数]            查看访问审计日志（谁在何时读了什么）
   monitor                 数据监控报告（规模/访问/敏感/重复）
+  sec write/daily/weekly  安全评估（写入时/每日异常/每周报告）
   dedup                   检测疑似重复数据
   acl grant/revoke/list/check  权限分级管理（谁可读/可写）
 
@@ -235,6 +341,13 @@ dsai> acl check <did> <引用>              # 检查某 DID 对某数据的权�
   cap verify <json|文件>        校验凭证
   cap revoke <凭证id>           撤销凭证（整链失效）
   cap list-revoked              列出已撤销凭证
+
+网络双活与密钥分片
+  key split [--out 目录]        主密钥分片（2/3 门限，口令保护，文件+二维码）
+  key recover <分片1> <分片2>   用任意 2 份分片恢复主密钥并重建身份
+  sync push [--remote 路径]     增量上传密文 + 加密清单
+  sync pull [--remote 路径]     从远端重建保险箱（新设备迁移）
+  sync status [--remote 路径]   对比本地与远端
 
 系统
   export <引用> [路径]    导出数据
