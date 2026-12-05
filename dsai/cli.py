@@ -191,6 +191,8 @@ class DSAIOS:
                     self._cmd_sync(cmd)
                 elif action == "model":
                     self._cmd_model(cmd)
+                elif action == "llm":
+                    self._cmd_llm(cmd)
                 elif action == "analyze":
                     self._cmd_analyze()
                 elif action == "insights":
@@ -226,7 +228,8 @@ class DSAIOS:
   cap issue/verify/revoke      授权凭证（签发/校验/撤销，共享不失去主权）
   key split/recover            主密钥分片（2/3 门限，口令保护，文件+二维码）
   sync push/pull/status        网络双活（密文托管，增量同步，多设备迁移）
-  model pull/status/list       本地模型权重下载（MiniLM/LLM，镜像回退）
+  model pull/status/list       本地模型权重下载（bge/LLM，镜像回退）
+  llm status                   本地 LLM 后端状态（神经/规则兜底）
   analyze                      深度分析（跨条目关联，可解释报告，含血缘）
   insights                     个性化洞察（主动建议，可回源）
   stats                    数据统计
@@ -1126,6 +1129,19 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         if not res["failed"]:
             st = store.status(name)
             print(f"模型 {name} 就绪: {'✅ 是' if st['ready'] else '❌ 否'}")
+
+    def _cmd_llm(self, cmd):
+        """本地 LLM 后端状态：llm status"""
+        if len(cmd) >= 2 and cmd[1] == "status":
+            ai = self.ai or LocalLLM()
+            print(f"\nLLM 后端: {ai.backend_name}")
+            print(f"  神经模型: {'✅ 是' if ai.is_neural else '❌ 否（规则兜底）'}")
+            print(f"  纯本地:   {'✅ 是' if ai.is_local else '❌ 否'}")
+            store = ModelStore()
+            st = store.status("qwen2.5-0.5b")
+            print(f"  Qwen2.5-0.5B 权重: {'✅ 就绪' if st['ready'] else '❌ 未就绪（model pull qwen2.5-0.5b）'}")
+            return
+        print("用法: llm status")
 
     def _cmd_analyze(self):
         """深度分析：跨条目关联，产出可解释报告"""

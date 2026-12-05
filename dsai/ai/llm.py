@@ -23,7 +23,9 @@ DEFAULT_MODEL_DIR = Path.home() / ".dsai" / "models"
 # 模型注册表：轻量档（随包分发，离线可用）+ 进阶档（按需下载）
 # 决策 #1（已拍板）：轻量档随 release 独立分发，进阶档首次联网下载。
 MODEL_REGISTRY = {
-    # 轻量档（默认）
+    # 轻量档（默认）：纯 NumPy 推理（零原生运行时，本机唯一可跑路径）
+    "qwen2.5-0.5b": {"family": "qwen", "tier": "lite", "format": "numpy",
+                     "backend": "numpy-decoder"},
     "qwen2.5-1.5b": {"family": "qwen", "tier": "lite", "format": "gguf"},
     "phi-3-mini":   {"family": "phi",  "tier": "lite", "format": "onnx"},
     # 进阶档（可选，按需下载）
@@ -202,6 +204,98 @@ class OnnxBackend(_NeuralBackendBase):
         self._model = ort.InferenceSession(self.model_path)
 
 
+class NumPyDecoderBackend(_NeuralBackendBase):
+    """纯 NumPy decoder 后端（safetensors，零原生运行时）。
+
+    加载本地 Qwen2.5 模型目录（model.safetensors + config.json + vocab.json +
+    merges.txt），走 dsai.ai.numpy_decoder 的纯 NumPy 推理。本机默认档
+    （qwen2.5-0.5b）。
+
+    高层能力用**中文 prompt + chat 模板**（适配中文场景），覆盖基类英文版。
+    """
+
+    name = "numpy-decoder"
+    is_neural = True
+    _format = "safetensors"
+
+    def __init__(self, model_dir: Optional[str] = None):
+        super().__init__(model_dir)
+        self.model_dir = model_dir or self._default_dir()
+        self._gen = None
+
+    @staticmethod
+    def _default_dir() -> str:
+        try:
+            from dsai.ai.model_store import DEFAULT_MODEL_DIR
+            return str(Path(DEFAULT_MODEL_DIR) / "qwen2.5-0.5b")
+        except Exception:
+            return str(Path.home() / ".dsai" / "models" / "qwen2.5-0.5b")
+
+    def available(self) -> bool:
+        try:
+            from dsai.ai.numpy_decoder import NumPyDecoderGenerator
+            if not NumPyDecoderGenerator.available(self.model_dir):
+                self._load_error = f"model files incomplete in {self.model_dir}"
+                return False
+            return True
+        except Exception as e:  # noqa: BLE001 — 降级判定，捕获所有异常
+            self._load_error = str(e)
+            return False
+
+    def _load(self):
+        from dsai.ai.numpy_decoder import NumPyDecoderGenerator
+        self._gen = NumPyDecoderGenerator(self.model_dir)
+
+    def generate(self, prompt: str, max_tokens: int = 256) -> str:
+        if self._gen is None:
+            self._load()
+        return self._gen.chat(
+            [{"role": "user", "content": prompt}], max_new_tokens=max_tokens
+        )
+
+    # ---- 高层能力（中文 prompt + chat 模板） ----
+
+    def summarize(self, text: str, max_sentences: int = 3) -> str:
+        prompt = f"请用不超过 {max_sentences} 句话概括以下内容，直接输出概括结果：\n\n{text}"
+        return self.generate(prompt, max_tokens=256)
+
+    def suggest_tags(self, text: str) -> List[str]:
+        prompt = f"请为以下内容列出最多 5 个简短标签，用逗号分隔，不要解释：\n\n{text}"
+        raw = self.generate(prompt, max_tokens=64)
+        return [t.strip() for t in raw.replace("，", ",").split(",") if t.strip()][:5]
+
+    def analyze(self, text: str) -> Dict[str, Any]:
+        prompt = (
+            "请分析以下内容，仅回复一个 JSON 对象，键为 summary(字符串)、"
+            "sentiment(positive/neutral/negative)、topics(字符串列表)、"
+            "risks(字符串列表)，不要输出 JSON 以外的内容：\n\n" + text
+        )
+        raw = self.generate(prompt, max_tokens=512)
+        try:
+            import json as _json
+            start, end = raw.find("{"), raw.rfind("}")
+            if start >= 0 and end > start:
+                return _json.loads(raw[start:end + 1])
+        except Exception:
+            pass
+        return {"summary": raw, "sentiment": "neutral", "topics": [], "risks": []}
+
+    def classify(self, text: str) -> Dict[str, float]:
+        prompt = (
+            "请将以下内容分类到 critical/sensitive/personal/public 之一，"
+            "仅回复一个单词：\n\n" + text
+        )
+        label = self.generate(prompt, max_tokens=8).strip().lower()
+        scores = {"critical": 0.0, "sensitive": 0.0,
+                  "personal": 0.0, "public": 0.0}
+        for key in scores:
+            if key in label:
+                scores[key] = 1.0
+                return scores
+        scores["personal"] = 0.5
+        return scores
+
+
 class LocalLLM:
     """本地大模型统一推理接口。
 
@@ -222,13 +316,21 @@ class LocalLLM:
     @staticmethod
     def _detect(model_path: Optional[str] = None,
                 prefer: Optional[str] = None):
-        """后端探测顺序：显式 prefer > llama.cpp > onnxruntime > rule fallback。"""
+        """后端探测顺序：显式 prefer > numpy-decoder > llama.cpp > onnxruntime > rule。"""
         if prefer == "rule":
             return RuleBackend()
         if prefer in ("llama.cpp", "llama_cpp", "llamacpp"):
             return LlamaCppBackend(model_path)
         if prefer in ("onnx", "onnxruntime"):
             return OnnxBackend(model_path)
+        if prefer in ("numpy-decoder", "numpy", "decoder", "numpydecoder",
+                      "qwen2-numpy", "qwen2.5"):
+            return NumPyDecoderBackend(model_path)
+
+        # 优先探测纯 NumPy 档（零原生运行时，本机唯一开箱可跑路径）
+        np_backend = NumPyDecoderBackend(model_path)
+        if np_backend.available():
+            return np_backend
 
         if model_path:
             if str(model_path).endswith(".gguf"):

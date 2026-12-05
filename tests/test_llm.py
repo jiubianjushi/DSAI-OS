@@ -10,8 +10,13 @@ from dsai.ai.llm import (
 class TestBackendDetection:
     """后端探测与降级。"""
 
-    def test_default_detects_rule_when_no_model(self):
+    def test_default_detects_rule_when_no_model(self, monkeypatch):
         """无模型环境：默认降级到规则后端。"""
+        # 隔离本机模型目录，强制 numpy-decoder 探测失败
+        monkeypatch.setattr(
+            "dsai.ai.llm.NumPyDecoderBackend._default_dir",
+            staticmethod(lambda: "/nonexistent/qwen"),
+        )
         llm = LocalLLM()
         assert llm.backend_name == "rule"
         assert llm.is_neural is False
@@ -114,4 +119,5 @@ class TestCLIIntegration:
         app = DSAIOS()
         from dsai.ai.llm import LocalLLM
         assert isinstance(app.ai, LocalLLM)
-        assert app.ai.backend_name == "rule"
+        # 后端名取决于环境（有无 qwen 模型），此处只验证已接线 LocalLLM
+        assert app.ai.backend_name in ("rule", "numpy-decoder", "llama.cpp", "onnxruntime")

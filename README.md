@@ -53,6 +53,8 @@ python dsai.py
 
 # 可选：启动后在交互式命令行输入 `model pull bge-small-zh`
 # 下载中文语义向量权重（约 96MB，镜像回退，自动识别）
+# 可选：`model pull qwen2.5-0.5b` 下载本地 LLM 权重（约 988MB，纯 NumPy 推理）
+# 下载后深度分析/摘要自动升级为神经质量（`llm status` 查看后端）
 ```
 
 ### 首次使用
@@ -158,17 +160,21 @@ dsai> ls --sensitive  # 仅看敏感数据
 | 能力 | 说明 |
 |------|------|
 | **本地推理** | 明文不出主权内核，`is_local` 恒为 True，默认离线（决策 #6） |
-| **可插拔后端** | 规则 fallback（`RuleBackend`）/ llama.cpp（GGUF）/ ONNX Runtime，按需懒加载 |
+| **可插拔后端** | 规则 fallback（`RuleBackend`）/ 纯 NumPy decoder（`NumPyDecoderBackend`）/ llama.cpp（GGUF）/ ONNX Runtime，按需懒加载 |
+| **纯 NumPy LLM** | Qwen2.5-0.5B 走纯 NumPy 推理（`dsai/ai/numpy_decoder.py`），零原生运行时，仅依赖 numpy（与 embedding 同路径） |
 | **无模型可跑** | 未部署模型时自动降级到规则后端，开箱即用 |
 | **深度分析** | `analyze()` 产出可解释结构化洞察（主题/情感/统计/敏感概览） |
 | **模型分发** | 轻量档随 release 独立分发，进阶档首次联网下载（决策 #1） |
 
 ```python
 from dsai.ai.llm import LocalLLM
-llm = LocalLLM()          # 自动探测后端，无模型 → rule
-llm.backend_name          # 'rule' | 'llama.cpp' | 'onnxruntime'
+llm = LocalLLM()          # 自动探测后端：numpy-decoder → llama.cpp → onnx → rule
+llm.backend_name          # 'numpy-decoder' | 'rule' | 'llama.cpp' | 'onnxruntime'
 llm.analyze(text)         # 深度分析（结构化洞察）
 ```
+
+> **选型**：本地 LLM 默认档为 **Qwen2.5-0.5B-Instruct**（safetensors，bf16，约 988MB），
+> 用 `model pull qwen2.5-0.5b` 下载后自动启用；中文 prompt + chat 模板适配中文场景。
 
 ### 4.2 语义搜索（本地 embedding）
 
@@ -348,7 +354,8 @@ dsai> sync pull --remote /mnt/network-drive/dsai
   mask <引用> [输出路径]   脱敏导出（身份证/手机号/银行卡等打码）
   analyze                 深度分析（跨条目关联，可解释报告，含血缘）
   insights                个性化洞察（主动建议，可回源）
-  model pull/status/list  本地模型权重下载（bge-small-zh 默认，镜像回退）
+  model pull/status/list  本地模型权重下载（bge/LLM，镜像回退）
+  llm status              本地 LLM 后端状态（神经/规则兜底）
   stats                   数据资产统计
 
 成长期管理

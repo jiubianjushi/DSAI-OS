@@ -71,6 +71,22 @@ MODEL_REGISTRY: Dict[str, dict] = {
     },
     # LLM 档位：下载器只负责取回权重文件；运行推理还需单独安装 llama.cpp 运行时
     # （llama-cpp-python）。文件名以官方 GGUF 仓库为准，未做端到端校验。
+    # qwen2.5-0.5b 为纯 NumPy 推理（safetensors，零原生运行时），本机默认档。
+    "qwen2.5-0.5b": {
+        "kind": "llm",
+        "description": "Qwen2.5-0.5B-Instruct safetensors（bf16，约 988MB，纯 NumPy 推理，零原生运行时）",
+        "files": [
+            {"remote": "model.safetensors", "local": "model.safetensors", "size": 988097824},
+            {"remote": "config.json", "local": "config.json", "size": 659},
+            {"remote": "vocab.json", "local": "vocab.json", "size": 2776833},
+            {"remote": "merges.txt", "local": "merges.txt", "size": 1671839},
+        ],
+        "mirrors": {
+            "huggingface": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/main",
+            "hf-mirror": "https://hf-mirror.com/Qwen/Qwen2.5-0.5B-Instruct/resolve/main",
+            "modelscope": "https://www.modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct/resolve/master",
+        },
+    },
     "qwen2.5-1.5b": {
         "kind": "llm",
         "description": "Qwen2.5-1.5B-Instruct GGUF（Q4_K_M，CPU 可跑，约 1.1GB）",

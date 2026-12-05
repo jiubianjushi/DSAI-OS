@@ -27,17 +27,23 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-# safetensors dtype 映射
+# safetensors dtype 映射（BF16 需特殊处理：先读 uint16 再左移 16 位转 float32）
 _DTYPE_MAP = {
     "F32": np.float32,
     "F16": np.float16,
-    "BF16": np.float16,  # 近似：无原生 bf16 时以 fp16 兜底
+    "BF16": "bf16",
     "I64": np.int64,
     "I32": np.int32,
     "I8": np.int8,
     "U8": np.uint8,
     "BOOL": np.bool_,
 }
+
+
+def _bf16_to_f32(raw: bytes, shape: list) -> np.ndarray:
+    """BF16 字节 → float32。BF16 是 float32 的高 16 位，故左移 16 位 view 成 f32。"""
+    u16 = np.frombuffer(raw, dtype=np.uint16)
+    return (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape)
 
 
 # --------------------------------------------------------------------------
@@ -63,11 +69,15 @@ def load_safetensors(path) -> Dict[str, np.ndarray]:
     for name, meta in header.items():
         if name == "__metadata__":
             continue
-        dtype = _DTYPE_MAP[meta["dtype"]]
+        dtype_key = meta["dtype"]
         shape = list(meta["shape"])
         start, end = meta["data_offsets"]
         raw = buf[data_start + start: data_start + end]
-        arr = np.frombuffer(raw, dtype=dtype).reshape(shape).astype(np.float32)
+        if dtype_key == "BF16":
+            arr = _bf16_to_f32(raw, shape)
+        else:
+            dtype = _DTYPE_MAP[dtype_key]
+            arr = np.frombuffer(raw, dtype=dtype).reshape(shape).astype(np.float32)
         tensors[name] = arr
     return tensors
 
