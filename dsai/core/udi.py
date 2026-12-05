@@ -92,6 +92,37 @@ class UDI:
         """读取数据"""
         return self.vault.get(ref)
 
+    def read_with(self, ref: str, credential, verifier) -> bytes:
+        """带授权凭证读取数据（凭证校验入口）。
+
+        校验顺序：验签 → 查撤销 → 查过期 → 查资源匹配 → 读取 → 审计联动 → 消耗额度。
+        任何一步失败即抛 PermissionError（默认拒绝，显式授权）。
+        """
+        if not verifier.verify(credential):
+            raise PermissionError("Credential verification failed")
+        if not self._credential_matches(credential, ref):
+            raise PermissionError("Credential not authorized for this resource")
+
+        data = self.read(ref)
+        if data is not None:
+            # 审计联动：记录「用哪张凭证、何时、访问了什么」
+            self.vault._log_access(
+                ref,
+                "CREDENTIAL_READ",
+                f"iss={credential.iss} aud={credential.aud} cap={','.join(credential.cap)}",
+            )
+            # 消耗一次额度（lease 的 limit 用完即撤）
+            if hasattr(verifier, "consume"):
+                verifier.consume(credential)
+        return data
+
+    def _credential_matches(self, credential, ref: str) -> bool:
+        """资源匹配（Phase 1：res_type=single 精确匹配 ref）"""
+        if getattr(credential, "res_type", "single") == "single":
+            return credential.res == ref
+        # collection / schema / classification 匹配留待 Phase 2
+        return False
+
     def update(self, ref: str, packet: UDIPacket) -> str:
         """更新数据（不可变：创建新版本）"""
         old_data = self.read(ref)

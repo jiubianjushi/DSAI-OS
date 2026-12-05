@@ -13,6 +13,14 @@ from datetime import datetime, timezone
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from dsai.core.did import (
+    did_from_public_key,
+    base58_encode,
+    derive_ed25519_seed,
+    private_key_bytes,
+    public_key_bytes,
+)
 
 
 class SovereignIdentity:
@@ -28,6 +36,7 @@ class SovereignIdentity:
             d.mkdir(parents=True, exist_ok=True)
 
         self._master_key = None
+        self._signing_key = None
         self.did = None
 
     def register(self, password: str, hint: str = "") -> dict:
@@ -47,15 +56,28 @@ class SovereignIdentity:
         nonce = secrets.token_bytes(12)
         encrypted_master = aesgcm.encrypt(nonce, master_key, None)
 
-        public_key = hashlib.sha256(master_key).hexdigest()[:32]
-        did = f"did:dsai:{public_key}"
+        # Ed25519 非对称密钥对：DID = 公钥指纹，私钥用 master_key 加密存储
+        signing_key = Ed25519PrivateKey.generate()
+        pub_raw = public_key_bytes(signing_key.public_key())
+        did = did_from_public_key(pub_raw)
+
+        priv_nonce = secrets.token_bytes(12)
+        priv_aesgcm = AESGCM(master_key)
+        encrypted_private = priv_aesgcm.encrypt(
+            priv_nonce, private_key_bytes(signing_key), None
+        )
 
         key_file = {
-            "version": 1,
+            "version": 2,
             "did": did,
             "salt": salt.hex(),
             "nonce": nonce.hex(),
             "encrypted_key": encrypted_master.hex(),
+            "signing": {
+                "public": base58_encode(pub_raw),
+                "nonce": priv_nonce.hex(),
+                "encrypted_private": encrypted_private.hex(),
+            },
             "hint": hint,
             "created": datetime.now(timezone.utc).isoformat(),
         }
@@ -64,6 +86,7 @@ class SovereignIdentity:
             json.dump(key_file, f, indent=2)
 
         self._master_key = master_key
+        self._signing_key = signing_key
         self.did = did
         self._init_vault(master_key)
 
@@ -97,11 +120,28 @@ class SovereignIdentity:
         try:
             aesgcm = AESGCM(enc_key)
             master_key = aesgcm.decrypt(nonce, encrypted, None)
-            self._master_key = master_key
-            self.did = key_file["did"]
-            return True
         except Exception:
             return False
+
+        self._master_key = master_key
+        self.did = key_file["did"]
+        self._restore_signing_key(key_file, master_key)
+        return True
+
+    def _restore_signing_key(self, key_file: dict, master_key: bytes):
+        """恢复 Ed25519 签名密钥（v2 解密存储私钥；v1 派生确定性种子）"""
+        if key_file.get("version", 1) >= 2 and "signing" in key_file:
+            signing = key_file["signing"]
+            priv_nonce = bytes.fromhex(signing["nonce"])
+            enc_priv = bytes.fromhex(signing["encrypted_private"])
+            priv_aesgcm = AESGCM(master_key)
+            priv_raw = priv_aesgcm.decrypt(priv_nonce, enc_priv, None)
+            self._signing_key = Ed25519PrivateKey.from_private_bytes(priv_raw)
+        else:
+            # v1 旧身份：无存储非对称密钥，从 master_key 确定性派生
+            self._signing_key = Ed25519PrivateKey.from_private_bytes(
+                derive_ed25519_seed(master_key)
+            )
 
     def _init_vault(self, master_key: bytes):
         """初始化数据保险箱"""
@@ -150,3 +190,15 @@ class SovereignIdentity:
         if not self.is_unlocked:
             raise RuntimeError("Identity not unlocked")
         return self._master_key
+
+    def sign(self, message: bytes) -> bytes:
+        """Ed25519 签名（用于签发授权凭证，仅在解锁状态下）"""
+        if self._signing_key is None:
+            raise RuntimeError("Identity not unlocked")
+        return self._signing_key.sign(message)
+
+    def public_key_bytes(self) -> bytes:
+        """返回 Ed25519 原始公钥（32 字节）"""
+        if self._signing_key is None:
+            raise RuntimeError("Identity not unlocked")
+        return public_key_bytes(self._signing_key.public_key())
