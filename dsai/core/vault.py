@@ -55,6 +55,7 @@ class DataVault:
                 tags TEXT,
                 summary TEXT,
                 fingerprint TEXT,
+                pii TEXT,
                 access_count INTEGER DEFAULT 0,
                 last_access TEXT
             )
@@ -70,6 +71,8 @@ class DataVault:
                 "CREATE INDEX IF NOT EXISTS idx_items_fingerprint "
                 "ON items(fingerprint)"
             )
+        if "pii" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN pii TEXT")
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS access_log (
@@ -87,10 +90,13 @@ class DataVault:
     def put(self, schema: str, raw_data: bytes,
             classification: str = "personal",
             tags: List[str] = None,
-            summary: str = "") -> str:
+            summary: str = "",
+            pii: List[str] = None) -> str:
         """存入数据：分类 → 加密 → 哈希寻址 → 索引"""
         if tags is None:
             tags = []
+        if pii is None:
+            pii = []
 
         encrypted = self._encrypt(raw_data)
         ref = hashlib.sha256(encrypted).hexdigest()
@@ -106,10 +112,10 @@ class DataVault:
         conn = sqlite3.connect(str(self.db_path))
         conn.execute("""
             INSERT OR REPLACE INTO items
-            (ref, schema, size, classification, created, tags, summary, fingerprint)
-            VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?)
+            (ref, schema, size, classification, created, tags, summary, fingerprint, pii)
+            VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?)
         """, (ref, schema, len(raw_data), classification, json.dumps(tags),
-              summary, fingerprint))
+              summary, fingerprint, json.dumps(pii)))
         conn.commit()
         conn.close()
 
@@ -150,7 +156,7 @@ class DataVault:
         """
         conn = sqlite3.connect(str(self.db_path))
         row = conn.execute(
-            "SELECT ref, schema, size, classification, created, tags, summary "
+            "SELECT ref, schema, size, classification, created, tags, summary, pii "
             "FROM items WHERE ref = ?", (ref,),
         ).fetchone()
         conn.close()
@@ -165,6 +171,7 @@ class DataVault:
             "created": row[4],
             "tags": json.loads(row[5]) if row[5] else [],
             "summary": row[6] or "",
+            "pii": json.loads(row[7]) if row[7] else [],
         }
 
     def delete(self, ref: str, reason: str = "") -> bool:
@@ -213,7 +220,7 @@ class DataVault:
         where = " AND ".join(conditions) if conditions else "1=1"
 
         cursor = conn.execute(
-            f"SELECT ref, schema, size, classification, created, tags, summary "
+            f"SELECT ref, schema, size, classification, created, tags, summary, pii "
             f"FROM items WHERE {where} ORDER BY created DESC",
             params
         )
@@ -227,6 +234,7 @@ class DataVault:
                 "created": row[4],
                 "tags": json.loads(row[5]),
                 "summary": row[6] or "",
+                "pii": json.loads(row[7]) if row[7] else [],
             }
 
         conn.close()
@@ -311,9 +319,23 @@ class DataVault:
             "WHERE classification IN ('critical','sensitive')"
         ).fetchone()[0]
 
+        pii_rows = conn.execute(
+            "SELECT pii FROM items WHERE pii IS NOT NULL AND pii != '[]' AND pii != ''"
+        ).fetchall()
+
         conn.close()
 
         dups = self.find_duplicates()
+
+        # PII 统计：含 PII 的条目数 + 各类型出现次数
+        pii_by_type = {}
+        for (raw,) in pii_rows:
+            try:
+                types = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            for t in types:
+                pii_by_type[t] = pii_by_type.get(t, 0) + 1
 
         return {
             "total_items": total[0] or 0,
@@ -329,6 +351,8 @@ class DataVault:
             "sensitive_count": sensitive,
             "exact_duplicates": len(dups["exact"]),
             "suspected_duplicates": len(dups["suspected"]),
+            "pii_items": len(pii_rows),
+            "pii_by_type": pii_by_type,
         }
 
     def find_duplicates(self) -> dict:

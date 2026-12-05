@@ -39,10 +39,13 @@ class UDIPacket:
     tags: List[str] = field(default_factory=list)
     source: str = "user"
     summary: str = ""
+    pii: List[str] = field(default_factory=list)
 
     def __post_init__(self):
         if self.tags is None:
             self.tags = []
+        if self.pii is None:
+            self.pii = []
 
 
 class UDI:
@@ -84,6 +87,7 @@ class UDI:
             classification=processed.classification,
             tags=processed.tags,
             summary=processed.summary,
+            pii=processed.pii,
         )
 
         for hook in self._hooks:

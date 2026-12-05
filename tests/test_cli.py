@@ -1,4 +1,4 @@
-"""DSAI-OS 种子期 — 命令行入口测试"""
+"""DSAI-OS 成长期 — 命令行入口测试"""
 
 from dsai.cli import DSAIOS, main
 

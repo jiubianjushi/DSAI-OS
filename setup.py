@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DSAI-OS 种子期 — 安装脚本
+DSAI-OS 成长期 — 安装脚本
 """
 
 from setuptools import setup, find_packages
@@ -16,7 +16,7 @@ setup(
     description="数据主权 AI 操作系统 — 成长期",
     long_description=long_description,
     long_description_content_type="text/markdown",
-    url="https://github.com/dsai-os/seed",
+    url="https://github.com/jiubianjushi/dsai-os-seed",
     packages=find_packages(),
     classifiers=[
         "Development Status :: 3 - Alpha",

@@ -180,6 +180,10 @@ class RevocationRegistry:
     def is_revoked(self, credential_id: str) -> bool:
         return credential_id in self._revoked
 
+    def list_revoked(self) -> List[str]:
+        """返回已撤销凭证 id 列表（排序，供 CLI 查询）。"""
+        return sorted(self._revoked)
+
     def _load(self):
         try:
             with open(self._path, "r", encoding="utf-8") as f:

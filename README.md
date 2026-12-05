@@ -137,7 +137,9 @@ dsai> ls --sensitive  # 仅看敏感数据
 | 功能 | 示例 |
 |------|------|
 | **自动分类** | 检测到"血压120/80" → 标记为 `health` + `sensitive` |
-| **敏感扫描** | 发现身份证号 → 告警 + 建议加密存储 |
+| **敏感扫描** | 中文 PII：身份证号（校验位）、手机号、银行卡（Luhn）、统一社会信用代码、车牌；英文：SSN/信用卡/邮箱 |
+| **脱敏导出** | `dsai> mask <引用>` 将身份证/手机号/银行卡等打码后导出，共享时泄露最小化 |
+| **一键脱敏存储** | `dsai> put <文件> <模式> --mask` 检测到 PII 时同时存一份 `public` 脱敏副本 |
 | **标签建议** | 从文本提取关键词，自动打标签 |
 | **自动摘要** | 长文本提取核心内容，随数据存储 |
 | **冗余去重** | `dsai> dedup` 区分「精确重复」与「疑似重复」 |
@@ -158,6 +160,27 @@ dsai> ls --sensitive  # 仅看敏感数据
 | **次数上限** | `lease` 类凭证用完即撤，支持「限次访问」 |
 
 > 该体系由 `dsai/core/capability.py` 与 `did.py` 实现，规范见 `docs/capability-spec.md`。
+
+```bash
+dsai> cap issue did:dsai:xxx <引用>              # 签发「读这条数据」的凭证
+dsai> cap verify <凭证JSON>                      # 验签 + 查撤销 + 查过期
+dsai> cap revoke <凭证id>                        # 撤销，依赖它的委托链整链失效
+```
+
+完整示例（限次 + 限时 + 指定能力）：
+
+```bash
+# 给协作方 did:dsai:yyy 签发一张凭证：
+#   只能读 health 类型数据，有效期 30 天，最多用 3 次，隐私分级 2
+dsai> cap issue did:dsai:yyy health --type schema --cap read --exp 30 --limit 3 --privacy 2
+
+# 持证方校验这张凭证
+dsai> cap verify <凭证JSON>
+
+# 撤销后，依赖它的整条委托链立即失效
+dsai> cap revoke <凭证id>
+dsai> cap list-revoked
+```
 
 ### 6. 权限分级 ACL (Local ACL)
 
@@ -189,7 +212,7 @@ dsai> acl check <did> <引用>              # 检查某 DID 对某数据的权�
 
 ```
 基础操作
-  put <文件> [schema]     存入文件（自动分类 + 摘要 + 标签）
+  put <文件> [schema]     存入文件（自动分类 + 摘要 + 标签，--mask 存脱敏副本）
   get <引用>              读取解密数据
   ls [schema]             列出数据（--sensitive 仅看敏感）
   rm <引用>               安全删除（3次覆写）
@@ -198,6 +221,7 @@ dsai> acl check <did> <引用>              # 检查某 DID 对某数据的权�
   search <关键词>         搜索（按标签/分类）
   classify <文本>         测试 AI 分类能力
   summarize <引用>        查看某条数据的摘要
+  mask <引用> [输出路径]   脱敏导出（身份证/手机号/银行卡等打码）
   stats                   数据资产统计
 
 成长期管理
@@ -205,6 +229,12 @@ dsai> acl check <did> <引用>              # 检查某 DID 对某数据的权�
   monitor                 数据监控报告（规模/访问/敏感/重复）
   dedup                   检测疑似重复数据
   acl grant/revoke/list/check  权限分级管理（谁可读/可写）
+
+授权与共享
+  cap issue <did> <res> [选项]  签发授权凭证（共享不失去主权）
+  cap verify <json|文件>        校验凭证
+  cap revoke <凭证id>           撤销凭证（整链失效）
+  cap list-revoked              列出已撤销凭证
 
 系统
   export <引用> [路径]    导出数据
@@ -223,8 +253,10 @@ dsai> acl check <did> <引用>              # 检查某 DID 对某数据的权�
 │   └── identity.json        # 加密身份（DID + Ed25519 私钥加密存储）
 ├── .meta/
 │   ├── vault.enc            # 保险箱元数据（加密）
-│   ├── index.db             # SQLite 索引（明文元数据：ref/分类/标签/摘要/访问计数）
-│   └── acl.json             # 本地权限分级 ACL（所有者私有策略）
+│   ├── index.db             # SQLite 索引（明文元数据：ref/分类/标签/摘要/访问计数/PII 类型）
+│   ├── acl.json             # 本地权限分级 ACL（所有者私有策略）
+│   ├── revocations.json     # 已撤销凭证注册表
+│   └── usage.json           # 凭证使用次数计数（lease 限次）
 ├── .rules/
 │   └── classification.json  # 用户自定义分类规则
 └── raw/                     # 原始数据（全部加密）
@@ -265,7 +297,7 @@ dsai> acl check <did> <引用>              # 检查某 DID 对某数据的权�
 
 | 档位 | 功能 |
 |------|------|
-| **已实现** | 摘要/标签、精确内容去重（HMAC 密钥化指纹）、冗余去重（启发式兜底）、访问审计、数据监控、授权凭证体系（签发/校验/委托链/撤销/次数上限）、权限分级 ACL、跨平台自带运行时 |
+| **已实现** | 摘要/标签、精确内容去重（HMAC 密钥化指纹）、冗余去重（启发式兜底）、中文 PII 检测与脱敏（身份证/手机号/银行卡/统一社会信用代码/车牌，含校验位，结果持久化并接入监控）、访问审计、数据监控、授权凭证体系（签发/校验/委托链/撤销/次数上限）、权限分级 ACL、跨平台自带运行时 |
 | **边界内可选** | 本地+网络增量同步 |
 | **边界外（后续阶段）** | 本地 LLM、语义搜索、安全评估常态化 → 成熟期；数据市场协议、隐私计算 → 交易期；冷数据遗忘 → 消亡期 |
 

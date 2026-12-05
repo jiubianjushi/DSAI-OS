@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DSAI-OS 种子期 — 密码学测试
+DSAI-OS 成长期 — 密码学测试
 """
 
 import os

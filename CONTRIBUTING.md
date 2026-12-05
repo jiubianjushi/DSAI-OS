@@ -1,4 +1,4 @@
-# 贡献指南 — DSAI-OS 种子期
+# 贡献指南 — DSAI-OS 成长期
 
 > **贡献代码之前，请先理解数据主权的含义**
 
@@ -43,13 +43,14 @@ dsai> debug --system-info
 
 ### 💡 功能建议
 
-种子期功能冻结。新功能建议将进入根系期/枝叶期 backlog。
+成长期聚焦「数据增长驱动」的规则式能力（摘要、去重、审计、监控、授权凭证、权限分级 ACL）。新功能建议将进入成熟期 / 交易期 / 消亡期 backlog。
 
-例外（种子期接受）：
+例外（成长期接受）：
 - 安全修复
 - 性能优化（不引入新依赖）
 - 文档改进
 - 测试覆盖
+- 本地权限分级 ACL / 授权凭证的完善
 
 ### 🔧 代码贡献
 
@@ -77,27 +78,32 @@ pytest tests/ -v --cov=dsai --cov-report=term-missing
 dsai-os/
 ├── dsai/                    # 核心包
 │   ├── core/                # 核心模块
-│   │   ├── identity.py      # 身份管理
-│   │   ├── vault.py         # 加密保险箱
-│   │   └── udi.py           # 统一数据接口
-│   ├── storage/             # 存储适配
-│   │   └── local.py         # SQLite 本地存储
+│   │   ├── identity.py      # 身份管理（DID + Ed25519）
+│   │   ├── did.py           # DID 与密钥工具
+│   │   ├── vault.py         # 加密保险箱（含审计/监控/去重）
+│   │   ├── udi.py           # 统一数据接口（含凭证/ACL 校验）
+│   │   ├── capability.py    # 授权凭证（签发/验签/撤销/委托链）
+│   │   └── acl.py           # 本地权限分级 ACL
 │   ├── ai/                  # AI 模块
-│   │   └── classifier.py    # 基础分类器
+│   │   └── classifier.py    # 规则式分类器（成熟期升级本地 LLM）
 │   ├── cli.py               # 命令行入口
 │   └── __init__.py
 ├── tests/                   # 测试
 │   ├── test_crypto.py       # 密码学 + 身份测试
 │   ├── test_vault.py        # 保险箱测试
 │   ├── test_udi.py          # 统一接口测试
+│   ├── test_capability.py   # 授权凭证测试
+│   ├── test_acl.py          # 权限分级 ACL 测试
+│   ├── test_growth.py       # 成长期（审计/监控/去重/摘要）测试
 │   └── test_cli.py          # 命令行入口测试
+├── docs/                    # 设计文档
 ├── dsai.py                  # 兼容入口（python dsai.py）
 ├── setup.py
 ├── README.md
 ├── CONTRIBUTING.md           # 本文件
 └── SECURITY.md             # 安全政策
 
-> `storage/sync.py`、`docs/`、`scripts/` 为根系期预留，尚未落地。
+> `storage/sync.py`（本地+网络增量同步）、`scripts/`（模糊测试）为成熟期预留，尚未落地。
 ```
 
 #### 代码规范

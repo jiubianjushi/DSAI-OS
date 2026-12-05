@@ -149,3 +149,113 @@ class TestCLIGrowthCommands:
         app = DSAIOS()
         for name in ("_cmd_audit", "_cmd_monitor", "_cmd_dedup", "_cmd_summarize"):
             assert callable(getattr(app, name, None))
+
+
+class TestPIIPersistence:
+    """PII 检测结果持久化测试"""
+
+    def test_put_stores_pii_types(self, vault):
+        ref = vault.put("note", b"mobile 13812345678", pii=["MOBILE"])
+        meta = vault.get_meta(ref)
+        assert meta["pii"] == ["MOBILE"]
+
+    def test_put_default_pii_empty(self, vault):
+        ref = vault.put("note", b"hello world")
+        meta = vault.get_meta(ref)
+        assert meta["pii"] == []
+
+    def test_udi_packet_pii_flows_through(self, tmp_path):
+        vault = DataVault(tmp_path, b"0" * 32)
+        udi = UDI(vault)
+        ref = udi.create(UDIPacket(
+            schema="note", payload=b"content", pii=["CHINA_ID", "MOBILE"]
+        ))
+        meta = vault.get_meta(ref)
+        assert set(meta["pii"]) == {"CHINA_ID", "MOBILE"}
+
+    def test_query_returns_pii(self, vault):
+        vault.put("note", b"mobile 13812345678", pii=["MOBILE"])
+        items = list(vault.query(schema="note"))
+        assert items[0]["pii"] == ["MOBILE"]
+
+
+class TestMonitorPII:
+    """监控报告 PII 统计测试"""
+
+    def test_monitor_counts_pii(self, vault):
+        vault.put("note", b"mobile 13812345678", pii=["MOBILE"])
+        vault.put("note", b"id 11010519491231002X", pii=["CHINA_ID", "MOBILE"])
+        vault.put("note", b"no pii here")
+        report = vault.monitor_report()
+        assert report["pii_items"] == 2
+        assert report["pii_by_type"]["MOBILE"] == 2
+        assert report["pii_by_type"]["CHINA_ID"] == 1
+
+    def test_monitor_no_pii(self, vault):
+        vault.put("note", b"hello")
+        report = vault.monitor_report()
+        assert report["pii_items"] == 0
+        assert report["pii_by_type"] == {}
+
+
+class TestPutMaskedCopy:
+    """put --mask 一键脱敏副本测试"""
+
+    def test_put_mask_creates_masked_copy(self, tmp_path, capsys):
+        from dsai.cli import DSAIOS
+        vault = DataVault(tmp_path, b"0" * 32)
+        udi = UDI(vault)
+        app = DSAIOS()
+        app.identity = None
+        app.vault = vault
+        app.udi = udi
+        app.ai = app.ai
+
+        # 写一个含手机号的文件
+        f = tmp_path / "contact.txt"
+        f.write_text("联系人 13812345678", encoding="utf-8")
+
+        app._cmd_put(["put", str(f), "contact", "--mask"])
+
+        # 应存了两条：原始 + 脱敏副本
+        items = list(udi.find())
+        schemas = {i["schema"] for i in items}
+        assert "contact" in schemas
+        assert "contact-masked" in schemas
+
+        # 脱敏副本不含明文手机号
+        masked_item = [i for i in items if i["schema"] == "contact-masked"][0]
+        masked_data = udi.read(masked_item["ref"])
+        assert b"13812345678" not in masked_data
+        assert b"138****5678" in masked_data
+
+
+class TestPIIListView:
+    """ls / get 的 PII 可见性测试"""
+
+    def _app(self, tmp_path):
+        from dsai.cli import DSAIOS
+        vault = DataVault(tmp_path, b"0" * 32)
+        udi = UDI(vault)
+        app = DSAIOS()
+        app.identity = None
+        app.vault = vault
+        app.udi = udi
+        return app
+
+    def test_list_shows_pii_column(self, tmp_path, capsys):
+        app = self._app(tmp_path)
+        app.vault.put("note", b"mobile 13812345678", pii=["MOBILE"])
+        app.vault.put("note", b"plain")
+        app._cmd_list(["ls"])
+        out = capsys.readouterr().out
+        assert "MOBILE" in out
+        assert "PII" in out  # 表头
+
+    def test_get_shows_pii_warning(self, tmp_path, capsys):
+        app = self._app(tmp_path)
+        ref = app.vault.put("note", b"mobile 13812345678", pii=["MOBILE"])
+        app._cmd_get(["get", ref])
+        out = capsys.readouterr().out
+        assert "MOBILE" in out
+        assert "脱敏" in out
