@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DSAI-OS 种子期 — 命令行入口
+DSAI-OS 成长期 — 命令行入口
 """
 
 import sys
@@ -10,23 +10,25 @@ from pathlib import Path
 from dsai.core.identity import SovereignIdentity
 from dsai.core.vault import DataVault
 from dsai.core.udi import UDI, UDIPacket
+from dsai.core.acl import LocalACL
 from dsai.ai.classifier import SeedClassifier
 
 
 class DSAIOS:
-    """数据主权 AI 操作系统 — 种子期"""
+    """数据主权 AI 操作系统 — 成长期"""
 
     def __init__(self):
         self.identity = None
         self.vault = None
         self.udi = None
+        self.acl = None
         self.ai = SeedClassifier()
         self._prompt = "dsai> "
 
     def start(self):
         """启动系统"""
         print("=" * 50)
-        print("  DSAI-OS 种子期 v0.1.0")
+        print("  DSAI-OS 成长期 v0.2.0")
         print("  数据主权 · AI原生 · 渐进生长")
         print("=" * 50)
 
@@ -76,7 +78,8 @@ class DSAIOS:
                 print(f"✅ 欢迎回来！{id_sys.did[:20]}...")
                 self.identity = id_sys
                 self.vault = DataVault(id_sys.data_dir, id_sys._master_key)
-                self.udi = UDI(self.vault)
+                self.acl = LocalACL(id_sys.data_dir / ".meta" / "acl.json", id_sys.did)
+                self.udi = UDI(self.vault, acl=self.acl)
                 return
             else:
                 print(f"❌ 密码错误（还剩 {2 - attempt} 次）")
@@ -89,7 +92,8 @@ class DSAIOS:
         id_sys.unlock(password)
         self.identity = id_sys
         self.vault = DataVault(id_sys.data_dir, id_sys._master_key)
-        self.udi = UDI(self.vault)
+        self.acl = LocalACL(id_sys.data_dir / ".meta" / "acl.json", id_sys.did)
+        self.udi = UDI(self.vault, acl=self.acl)
 
     def _repl(self):
         """交互式命令行"""
@@ -130,6 +134,8 @@ class DSAIOS:
                     self._cmd_dedup()
                 elif action == "summarize":
                     self._cmd_summarize(cmd)
+                elif action == "acl":
+                    self._cmd_acl(cmd)
                 elif action == "export":
                     self._cmd_export(cmd)
                 elif action == "debug":
@@ -155,6 +161,7 @@ class DSAIOS:
   audit [条数]             查看访问审计日志
   monitor                  数据监控报告（规模/访问/敏感/重复）
   dedup                    检测疑似重复数据
+  acl grant/revoke/list/check  权限分级管理（谁可读/可写）
   stats                    数据统计
   export <引用> [路径]      导出数据
   debug --system-info     系统信息
@@ -337,18 +344,131 @@ class DSAIOS:
                       f"{self._format_size(info['size']):>10}")
 
     def _cmd_dedup(self):
-        """检测疑似重复数据"""
+        """检测重复数据（精确 + 疑似）"""
         dups = self.vault.find_duplicates()
-        if not dups:
-            print("✅ 未发现疑似重复数据")
+        exact = dups["exact"]
+        suspected = dups["suspected"]
+
+        if not exact and not suspected:
+            print("✅ 未发现重复数据")
             return
 
-        print(f"\n⚠️  发现 {len(dups)} 组疑似重复（按类型+大小）:")
-        for d in dups:
-            print(f"   [{d['schema']}] {self._format_size(d['size'])} "
-                  f"× {d['count']} 条")
-            for r in d['refs']:
-                print(f"      - {r[:16]}...")
+        if exact:
+            print(f"\n🔴 精确重复（内容完全相同）：{len(exact)} 组")
+            for d in exact:
+                schemas = "/".join(d["schemas"])
+                print(f"   [{schemas}] {d['count']} 条相同内容")
+                for r in d["refs"]:
+                    print(f"      - {r[:16]}...")
+
+        if suspected:
+            print(f"\n🟡 疑似重复（同类型+大小，内容可能不同）：{len(suspected)} 组")
+            for d in suspected:
+                print(f"   [{d['schema']}] {self._format_size(d['size'])} "
+                      f"× {d['count']} 条")
+                for r in d["refs"]:
+                    print(f"      - {r[:16]}...")
+
+    def _cmd_acl(self, cmd):
+        """权限分级 ACL 管理入口"""
+        if len(cmd) < 2:
+            self._acl_help()
+            return
+        sub = cmd[1].lower()
+        if sub == "grant":
+            self._acl_grant(cmd[2:])
+        elif sub == "revoke":
+            self._acl_revoke(cmd[2:])
+        elif sub == "list":
+            self._acl_list()
+        elif sub == "check":
+            self._acl_check(cmd[2:])
+        else:
+            self._acl_help()
+
+    def _acl_help(self):
+        print("""
+ACL 用法：
+  acl grant <did> <tier> <scope>   授权（tier: deny/read/write/manage）
+  acl revoke <did> [scope]         撤销（scope 省略则撤销该 did 全部）
+  acl list                         列出所有条目
+  acl check <did> <ref>            检查某 did 对某数据的权限
+作用域 scope：*（全部）| schema:<类型> | class:<分类> | <引用>
+分级 tier：deny < read < write < manage（owner 永久 manage）
+        """)
+
+    def _acl_grant(self, args):
+        if len(args) < 3:
+            print("用法: acl grant <did> <tier> <scope>")
+            return
+        did, tier, scope = args[0], args[1].lower(), args[2]
+        rt, res = self._parse_scope(scope)
+        try:
+            self.acl.grant(did, res, rt, tier)
+            print(f"✅ 已授权 {did[:20]}... 对 {scope} → {tier}")
+        except ValueError as e:
+            print(f"❌ {e}")
+
+    def _acl_revoke(self, args):
+        if len(args) < 1:
+            print("用法: acl revoke <did> [scope]")
+            return
+        did = args[0]
+        rt = res = None
+        if len(args) > 1:
+            rt, res = self._parse_scope(args[1])
+        n = self.acl.revoke(did, res, rt)
+        print(f"✅ 已撤销 {n} 条授权")
+
+    def _acl_list(self):
+        entries = self.acl.entries()
+        print(f"\nACL 条目（{len(entries)} 条）—— owner: {self.acl.owner_did[:20]}...")
+        if not entries:
+            print("（空）默认策略：非 owner 对 public 只读，其余一律拒绝")
+            return
+        print(f"{'主体':<22} {'作用域':<28} {'分级'}")
+        print("-" * 60)
+        for e in entries:
+            if e["resource_type"] in ("single", "all"):
+                scope = e["resource"]
+            else:
+                scope = f"{e['resource_type']}:{e['resource']}"
+            print(f"{e['subject'][:20]:<22} {scope:<28} {e['tier']}")
+
+    def _acl_check(self, args):
+        if len(args) < 2:
+            print("用法: acl check <did> <ref>")
+            return
+        did, ref = args[0], args[1]
+        meta = self.vault.get_meta(ref)
+        if meta is None:
+            print("❌ 数据不存在")
+            return
+        read_ok = self.acl.check(
+            did, "read", ref=ref, schema=meta["schema"],
+            classification=meta["classification"],
+        )
+        write_ok = self.acl.check(
+            did, "write", ref=ref, schema=meta["schema"],
+            classification=meta["classification"],
+        )
+        print(f"主体: {did[:20]}...")
+        print(f"数据: {ref[:16]}... [{meta['schema']}/{meta['classification']}]")
+        print(f"   read:  {'✅ 允许' if read_ok else '❌ 拒绝'}")
+        print(f"   write: {'✅ 允许' if write_ok else '❌ 拒绝'}")
+
+    @staticmethod
+    def _parse_scope(s):
+        """解析作用域：* → all；schema:x → schema；class:x → classification；其余 → single ref"""
+        if s in ("*", "all"):
+            return ("all", "*")
+        if s.startswith("schema:"):
+            return ("schema", s.split(":", 1)[1])
+        if s.startswith(("class:", "classification:")):
+            return ("classification", s.split(":", 1)[1])
+        if s.startswith("ref:"):
+            return ("single", s.split(":", 1)[1])
+        return ("single", s)
 
     def _cmd_search(self, cmd):
         """搜索"""

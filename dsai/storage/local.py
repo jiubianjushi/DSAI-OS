@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DSAI-OS 种子期 — 本地存储适配器
+DSAI-OS 成长期 — 本地存储适配器
 SQLite 加密存储
 """
 

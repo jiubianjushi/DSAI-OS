@@ -10,10 +10,10 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setup(
     name="dsai-os-seed",
-    version="0.1.0",
+    version="0.2.0",
     author="DSAI-OS Team",
     author_email="hello@dsai-os.org",
-    description="数据主权 AI 操作系统 — 种子期",
+    description="数据主权 AI 操作系统 — 成长期",
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/dsai-os/seed",

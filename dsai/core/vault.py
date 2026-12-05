@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-DSAI-OS 种子期 — 加密数据保险箱
+DSAI-OS 成长期 — 加密数据保险箱
 """
 
 import os
 import json
+import hmac
 import hashlib
 import secrets
 import sqlite3
@@ -30,13 +31,13 @@ class DataVault:
     """最小数据保险箱 — 所有数据加密存储，通过内容寻址"""
 
     def __init__(self, data_dir: Path, master_key: bytes):
-        self.data_dir = data_dir
-        self.raw_dir = data_dir / "raw"
-        self.meta_dir = data_dir / ".meta"
+        self.data_dir = Path(data_dir)
+        self.raw_dir = self.data_dir / "raw"
+        self.meta_dir = self.data_dir / ".meta"
         self.master_key = master_key
 
-        self.raw_dir.mkdir(exist_ok=True)
-        self.meta_dir.mkdir(exist_ok=True)
+        self.raw_dir.mkdir(parents=True, exist_ok=True)
+        self.meta_dir.mkdir(parents=True, exist_ok=True)
         self._init_index()
 
     def _init_index(self):
@@ -53,15 +54,22 @@ class DataVault:
                 created TEXT,
                 tags TEXT,
                 summary TEXT,
+                fingerprint TEXT,
                 access_count INTEGER DEFAULT 0,
                 last_access TEXT
             )
         """)
 
-        # 迁移：为旧库补 summary 列（成长期新增）
+        # 迁移：为旧库补成长期新增列
         cols = [r[1] for r in conn.execute("PRAGMA table_info(items)")]
         if "summary" not in cols:
             conn.execute("ALTER TABLE items ADD COLUMN summary TEXT")
+        if "fingerprint" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN fingerprint TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_items_fingerprint "
+                "ON items(fingerprint)"
+            )
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS access_log (
@@ -86,6 +94,7 @@ class DataVault:
 
         encrypted = self._encrypt(raw_data)
         ref = hashlib.sha256(encrypted).hexdigest()
+        fingerprint = self._content_fingerprint(raw_data)
 
         subdir = self.raw_dir / ref[:2]
         subdir.mkdir(exist_ok=True)
@@ -97,14 +106,26 @@ class DataVault:
         conn = sqlite3.connect(str(self.db_path))
         conn.execute("""
             INSERT OR REPLACE INTO items
-            (ref, schema, size, classification, created, tags, summary)
-            VALUES (?, ?, ?, ?, datetime('now'), ?, ?)
-        """, (ref, schema, len(raw_data), classification, json.dumps(tags), summary))
+            (ref, schema, size, classification, created, tags, summary, fingerprint)
+            VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?)
+        """, (ref, schema, len(raw_data), classification, json.dumps(tags),
+              summary, fingerprint))
         conn.commit()
         conn.close()
 
         self._log_access(ref, "CREATE", f"schema={schema}")
         return ref
+
+    def _content_fingerprint(self, raw_data: bytes) -> str:
+        """内容指纹：HMAC-SHA256(master_key, 明文)。
+
+        用于精确内容去重（相同明文 → 相同指纹，与随机加密产生的 ref 无关）。
+
+        为何不用裸 sha256(明文)：低熵数据（身份证号、银行卡、手机号）可被
+        字典/彩虹表攻击还原。HMAC 以 master_key 为密钥，指纹仅在用户侧可计算，
+        第三方无法枚举，且不同用户的主密钥不同，无法跨用户比对——符合数据主权。
+        """
+        return hmac.new(self.master_key, raw_data, hashlib.sha256).hexdigest()
 
     def get(self, ref: str) -> Optional[bytes]:
         """读取数据"""
@@ -119,6 +140,32 @@ class DataVault:
         self._update_access(ref)
         self._log_access(ref, "READ")
         return data
+
+    def get_meta(self, ref: str) -> Optional[dict]:
+        """读取单条数据的元数据（不解密内容）。
+
+        供 ACL / 凭证资源作用域匹配使用：给定 ref，返回其 schema、
+        classification、summary 等元信息，用于判定 single / schema /
+        classification 类作用域是否命中。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        row = conn.execute(
+            "SELECT ref, schema, size, classification, created, tags, summary "
+            "FROM items WHERE ref = ?", (ref,),
+        ).fetchone()
+        conn.close()
+
+        if not row:
+            return None
+        return {
+            "ref": row[0],
+            "schema": row[1],
+            "size": row[2],
+            "classification": row[3],
+            "created": row[4],
+            "tags": json.loads(row[5]) if row[5] else [],
+            "summary": row[6] or "",
+        }
 
     def delete(self, ref: str, reason: str = "") -> bool:
         """删除数据（密码学销毁）"""
@@ -264,15 +311,9 @@ class DataVault:
             "WHERE classification IN ('critical','sensitive')"
         ).fetchone()[0]
 
-        dup_count = conn.execute("""
-            SELECT COUNT(*) FROM (
-                SELECT schema, size, COUNT(*) AS c
-                FROM items WHERE size > 0
-                GROUP BY schema, size HAVING c > 1
-            )
-        """).fetchone()[0]
-
         conn.close()
+
+        dups = self.find_duplicates()
 
         return {
             "total_items": total[0] or 0,
@@ -286,33 +327,64 @@ class DataVault:
                 "by_action": access_counts,
             },
             "sensitive_count": sensitive,
-            "suspected_duplicates": dup_count,
+            "exact_duplicates": len(dups["exact"]),
+            "suspected_duplicates": len(dups["suspected"]),
         }
 
-    def find_duplicates(self) -> list:
-        """冗余检测：按 (schema, size) 分组的疑似重复数据。
+    def find_duplicates(self) -> dict:
+        """冗余检测：精确重复 + 疑似重复。
 
-        种子期/成长期的简化启发式：内容寻址已天然去重（相同内容同 ref），
-        此处检测「大小相同但内容不同」的疑似语义重复，供用户甄别清理。
-        完整语义去重（embedding 相似度）留待成熟期接入本地 AI。
+        - exact：fingerprint 相同 → 内容完全一致（与随机加密产生的 ref 无关）
+        - suspected：同 schema + 同 size 但 fingerprint 不同 → 大小碰巧相同，可能误报
+
+        返回 ``{"exact": [...], "suspected": [...]}``。精确重复由 HMAC 密钥化
+        内容指纹判定（见 ``_content_fingerprint``），完整语义去重（embedding
+        相似度）留待成熟期接入本地 AI。
         """
         conn = sqlite3.connect(str(self.db_path))
-        cursor = conn.execute("""
-            SELECT schema, size, GROUP_CONCAT(ref) AS refs, COUNT(*) AS c
+
+        exact_rows = conn.execute("""
+            SELECT fingerprint, GROUP_CONCAT(ref) AS refs,
+                   GROUP_CONCAT(DISTINCT schema) AS schemas, COUNT(*) AS c
+            FROM items WHERE fingerprint IS NOT NULL
+            GROUP BY fingerprint HAVING c > 1
+        """).fetchall()
+
+        suspected_rows = conn.execute("""
+            SELECT schema, size, GROUP_CONCAT(ref) AS refs,
+                   GROUP_CONCAT(COALESCE(fingerprint, '')) AS fps, COUNT(*) AS c
             FROM items WHERE size > 0
             GROUP BY schema, size HAVING c > 1
-        """)
-        rows = [
+        """).fetchall()
+
+        conn.close()
+
+        exact = [
             {
-                "schema": r[0],
-                "size": r[1],
-                "refs": r[2].split(","),
+                "fingerprint": r[0],
+                "refs": r[1].split(","),
+                "schemas": sorted(set(r[2].split(","))),
                 "count": r[3],
             }
-            for r in cursor
+            for r in exact_rows
         ]
-        conn.close()
-        return rows
+
+        suspected = []
+        for r in suspected_rows:
+            schema, size, refs, fps, count = r
+            fp_list = fps.split(",")
+            nonempty = [f for f in fp_list if f]
+            # 组内所有条目指纹相同且非空 → 属精确重复（已归入 exact），不算疑似
+            if len(nonempty) == count and len(set(nonempty)) == 1:
+                continue
+            suspected.append({
+                "schema": schema,
+                "size": size,
+                "refs": refs.split(","),
+                "count": count,
+            })
+
+        return {"exact": exact, "suspected": suspected}
 
     def _encrypt(self, data: bytes) -> bytes:
         """使用主密钥派生的数据密钥加密。

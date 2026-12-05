@@ -57,30 +57,65 @@ class TestMonitorReport:
 
 
 class TestFindDuplicates:
-    """冗余去重测试"""
+    """冗余去重测试（精确 + 疑似）"""
 
-    def test_finds_same_size_duplicates(self, vault):
+    def test_exact_duplicate_same_content(self, vault):
+        # 相同内容存两次 → 精确重复（fingerprint 相同）
+        vault.put("note", b"same content")
+        vault.put("note", b"same content")
+        dups = vault.find_duplicates()
+        assert len(dups["exact"]) == 1
+        assert dups["exact"][0]["count"] == 2
+        assert dups["suspected"] == []
+
+    def test_suspected_same_size_different_content(self, vault):
         # 相同 schema + 相同 size + 不同内容 → 疑似重复
         vault.put("note", b"aaaa")
         vault.put("note", b"bbbb")
         dups = vault.find_duplicates()
-        assert len(dups) == 1
-        assert dups[0]["schema"] == "note"
-        assert dups[0]["count"] == 2
+        assert dups["exact"] == []
+        assert len(dups["suspected"]) == 1
+        assert dups["suspected"][0]["schema"] == "note"
+        assert dups["suspected"][0]["count"] == 2
 
     def test_no_duplicates(self, vault):
         vault.put("note", b"a")
         vault.put("note", b"bbbb")
-        assert vault.find_duplicates() == []
+        assert vault.find_duplicates() == {"exact": [], "suspected": []}
 
-    def test_same_content_twice_is_detected(self, vault):
-        # 注意：ref = sha256(密文)，随机加密使相同明文产生不同 ref，
-        # 故相同内容存两次会落两条记录 —— 这正是冗余去重要检测的真实场景。
-        vault.put("note", b"same content")
-        vault.put("note", b"same content")
+    def test_exact_across_schemas(self, vault):
+        # 相同内容不同 schema → 仍为精确重复（fingerprint 全局唯一）
+        vault.put("note", b"same data")
+        vault.put("file", b"same data")
         dups = vault.find_duplicates()
-        assert len(dups) == 1
-        assert dups[0]["count"] == 2
+        assert len(dups["exact"]) == 1
+        assert set(dups["exact"][0]["schemas"]) == {"note", "file"}
+
+    def test_fingerprint_is_keyed_hmac(self, vault):
+        # 指纹是 HMAC 密钥化哈希，非裸 sha256(明文)——低熵数据不可被字典攻击
+        import hashlib
+        import sqlite3
+        data = b"password123"
+        vault.put("note", data)
+        conn = sqlite3.connect(str(vault.db_path))
+        fp = conn.execute("SELECT fingerprint FROM items LIMIT 1").fetchone()[0]
+        conn.close()
+        assert len(fp) == 64  # HMAC-SHA256 hex 长度
+        assert fp != hashlib.sha256(data).hexdigest()  # 非裸 sha256
+
+    def test_fingerprint_differs_across_master_keys(self, tmp_path):
+        # 不同主密钥 → 相同明文产生不同指纹，无法跨用户比对（符合数据主权）
+        import sqlite3
+        v1 = DataVault(tmp_path / "a", b"0" * 32)
+        v2 = DataVault(tmp_path / "b", b"1" * 32)
+        data = b"same plaintext"
+        v1.put("note", data)
+        v2.put("note", data)
+        fp1 = sqlite3.connect(str(v1.db_path)).execute(
+            "SELECT fingerprint FROM items").fetchone()[0]
+        fp2 = sqlite3.connect(str(v2.db_path)).execute(
+            "SELECT fingerprint FROM items").fetchone()[0]
+        assert fp1 != fp2
 
 
 class TestSummary:

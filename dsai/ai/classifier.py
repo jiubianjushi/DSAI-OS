@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DSAI-OS 种子期 — 基础 AI 分类器
+DSAI-OS 成长期 — 基础 AI 分类器
 无外部依赖，纯本地运行
 """
 
@@ -10,7 +10,7 @@ from typing import List, Dict
 
 
 class SeedClassifier:
-    """种子期 AI 分类器"""
+    """成长期 AI 分类器（规则式，成熟期升级为本地 LLM）"""
 
     def __init__(self):
         self.patterns = {

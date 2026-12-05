@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DSAI-OS 种子期 — 统一数据接口 (UDI)
+DSAI-OS 成长期 — 统一数据接口 (UDI)
 所有数据操作的唯一入口
 """
 
@@ -48,8 +48,9 @@ class UDIPacket:
 class UDI:
     """统一数据接口"""
 
-    def __init__(self, vault):
+    def __init__(self, vault, acl=None):
         self.vault = vault
+        self.acl = acl
         self._handlers = {}
         self._hooks = []
         self._register_handlers()
@@ -97,13 +98,16 @@ class UDI:
     def read_with(self, ref: str, credential, verifier) -> bytes:
         """带授权凭证读取数据（凭证校验入口）。
 
-        校验顺序：验签 → 查撤销 → 查过期 → 查资源匹配 → 读取 → 审计联动 → 消耗额度。
-        任何一步失败即抛 PermissionError（默认拒绝，显式授权）。
+        校验顺序：验签 → 查撤销 → 查过期 → 查资源匹配 → 本地 ACL 分级 →
+        读取 → 审计联动 → 消耗额度。任何一步失败即抛 PermissionError
+        （默认拒绝，显式授权）。
         """
         if not verifier.verify(credential):
             raise PermissionError("Credential verification failed")
         if not self._credential_matches(credential, ref):
             raise PermissionError("Credential not authorized for this resource")
+        if not self._acl_allows(credential, ref, "read"):
+            raise PermissionError("ACL denied read for this subject")
 
         data = self.read(ref)
         if data is not None:
@@ -118,11 +122,67 @@ class UDI:
                 verifier.consume(credential)
         return data
 
+    def write_with(self, ref: str, packet: UDIPacket, credential, verifier) -> str:
+        """带授权凭证写入（协作修改 / 变异），凭证须含 mutate 能力。
+
+        校验顺序：验签 → 查撤销/过期/约束 → 查 mutate 能力 → 查资源匹配 →
+        本地 ACL 写分级 → 写入（不可变，产出新版本并标记旧版 deprecated）。
+        任何一步失败即抛 PermissionError（默认拒绝，显式授权）。
+        """
+        if not verifier.verify(credential):
+            raise PermissionError("Credential verification failed")
+        caps = set(getattr(credential, "cap", []) or [])
+        if "mutate" not in caps:
+            raise PermissionError("Credential lacks mutate capability")
+        if not self._credential_matches(credential, ref):
+            raise PermissionError("Credential not authorized for this resource")
+        if not self._acl_allows(credential, ref, "write"):
+            raise PermissionError("ACL denied write for this subject")
+        return self.update(ref, packet)
+
+    def check_access(self, subject: str, action: str, ref: str = None,
+                     schema: str = None, classification: str = None) -> bool:
+        """直接查询本地 ACL 权限（不涉及凭证），供本地策略查询与 CLI 使用。"""
+        if self.acl is None:
+            return False
+        return self.acl.check(
+            subject, action, ref=ref, schema=schema, classification=classification
+        )
+
+    def _acl_allows(self, credential, ref: str, action: str) -> bool:
+        """本地 ACL 分级检查（凭证之外的本地策略层）。
+
+        未启用 ACL 时退回仅凭证校验（向后兼容）；启用后以凭证持有者 aud
+        为主体，按数据元数据判定其分级是否满足该动作。
+        """
+        if self.acl is None:
+            return True
+        subject = getattr(credential, "aud", None)
+        if not subject:
+            return False
+        meta = self.vault.get_meta(ref)
+        return self.acl.check(
+            subject, action, ref=ref,
+            schema=meta["schema"] if meta else None,
+            classification=meta["classification"] if meta else None,
+        )
+
     def _credential_matches(self, credential, ref: str) -> bool:
-        """资源匹配（Phase 1：res_type=single 精确匹配 ref）"""
-        if getattr(credential, "res_type", "single") == "single":
+        """资源匹配：single 精确匹配；schema / classification 按数据元数据匹配。
+
+        collection（集合）作用域当前无对应原语，默认拒绝，留待后续阶段。
+        """
+        res_type = getattr(credential, "res_type", "single")
+        if res_type == "single":
             return credential.res == ref
-        # collection / schema / classification 匹配留待 Phase 2
+
+        meta = self.vault.get_meta(ref)
+        if meta is None:
+            return False
+        if res_type == "schema":
+            return credential.res == meta["schema"]
+        if res_type == "classification":
+            return credential.res == meta["classification"]
         return False
 
     def update(self, ref: str, packet: UDIPacket) -> str:
@@ -146,7 +206,7 @@ class UDI:
         return self.vault.query(schema, classification, tag)
 
     def search(self, query: str) -> Iterator[dict]:
-        """语义搜索（种子期：简单关键词）"""
+        """语义搜索（成长期：简单关键词）"""
         return self.vault.query(tag=query)
 
     def on(self, event: str, callback: Callable):

@@ -1,9 +1,9 @@
 """
-DSAI-OS 种子期
+DSAI-OS 成长期
 数据主权 AI 操作系统
 """
 
-__version__ = "0.1.0-seed"
+__version__ = "0.2.0-growth"
 __author__ = "DSAI-OS Team"
 
 

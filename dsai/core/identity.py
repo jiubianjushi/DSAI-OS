@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DSAI-OS 种子期 — 主权身份系统
+DSAI-OS 成长期 — 主权身份系统
 一个账号 = 一个 DID = 一个数据保险箱
 """
 
