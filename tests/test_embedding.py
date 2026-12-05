@@ -50,21 +50,22 @@ class TestHashBackend:
 
 
 class TestMiniLMBackend:
-    """MiniLM 后端（懒加载，无库时降级）。"""
+    """MiniLM 后端（纯 NumPy 推理，无模型时降级）。"""
 
     def test_type(self):
         be = MiniLMBackend()
-        assert be.name == "minilm"
-        assert be.dim == 384
+        assert be.is_neural is True
+        # 维度随所加载模型而定：bge-small-zh=512，minilm=384
+        assert be.dim in (384, 512)
 
 
 class TestLocalEmbedder:
     """统一接口与降级探测。"""
 
-    def test_default_falls_back_to_hash_when_no_lib(self):
+    def test_default_detects_available_backend(self):
         emb = LocalEmbedder()
-        # 无 sentence-transformers 时降级 hash
-        assert emb.backend_name in ("hash", "minilm")
+        # 默认探测：有模型 → bge-small-zh / minilm；无模型 → hash 兜底
+        assert emb.backend_name in ("hash", "bge-small-zh", "minilm")
 
     def test_explicit_hash(self):
         emb = LocalEmbedder(prefer="hash")

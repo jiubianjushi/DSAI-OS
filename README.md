@@ -45,11 +45,14 @@ dsai.exe
 git clone https://github.com/jiubianjushi/dsai-os-seed.git
 cd dsai-os-seed
 
-# 安装依赖（唯一第三方依赖）
+# 安装依赖（cryptography + qrcode + numpy）
 pip install -r requirements-lock.txt
 
 # 启动
 python dsai.py
+
+# 可选：启动后在交互式命令行输入 `model pull bge-small-zh`
+# 下载中文语义向量权重（约 96MB，镜像回退，自动识别）
 ```
 
 ### 首次使用
@@ -57,7 +60,7 @@ python dsai.py
 ```bash
 $ python dsai.py
 ==================================================
-  DSAI-OS 成长期 v0.2.0
+  DSAI-OS 成熟期 v0.3.0
   数据主权 · AI原生 · 渐进生长
 ==================================================
 
@@ -169,21 +172,37 @@ llm.analyze(text)         # 深度分析（结构化洞察）
 
 ### 4.2 语义搜索（本地 embedding）
 
-成熟期引入语义向量化（`dsai/ai/embedding.py`），搜索从标签匹配升级为语义相似度检索：
+成熟期引入语义向量化（`dsai/ai/embedding.py` + `dsai/ai/minilm.py`），搜索从标签匹配升级为语义相似度检索：
 
 | 能力 | 说明 |
 |------|------|
 | **向量化** | 文本 → 向量，存入 SQLite `embeddings` 表（明文衍生元数据，不含原文） |
 | **语义检索** | 查询向量与全库余弦相似度比对，相关条目排前，结果附 `score` |
-| **选型** | MiniLM 多语言均衡（`all-MiniLM-L6-v2`，决策 #2） |
-| **无模型可跑** | 无 sentence-transformers 时降级为词袋 + 字符 bigram 哈希向量（256 维，纯 Python） |
-| **纯 Python 相似度** | 余弦相似度零依赖，不引入 numpy |
+| **选型** | 中文默认 `bge-small-zh-v1.5`（512 维，CLS 池化）；英文/多语备用 `all-MiniLM-L6-v2`（384 维） |
+| **纯 NumPy 推理** | 无 onnxruntime / torch 依赖，仅 numpy，解析 safetensors 直接前向，避免原生运行时脆弱性 |
+| **模型下载** | `model pull bge-small-zh`（镜像回退：ModelScope → hf-mirror → HuggingFace） |
+| **无模型可跑** | 无模型文件时降级为词袋 + 字符 bigram 哈希向量（256 维，纯 Python） |
 
 ```python
 from dsai.ai.embedding import LocalEmbedder
-emb = LocalEmbedder()     # 自动探测：minilm → hash fallback
+emb = LocalEmbedder()     # 自动探测：bge-small-zh → minilm → hash fallback
 emb.embed(text)           # 向量
 emb.similarity(a, b)      # 余弦相似度
+```
+
+### 4.5 深度分析与个性化洞察（成熟期解锁）
+
+真实模型权重部署后，成熟期剩余两项 DoD 落地（`dsai/ai/insights.py`）：
+
+| 能力 | 说明 |
+|------|------|
+| **深度分析** | `analyze()` 跨条目关联：语义主题聚类 + 分类/时间交叉，产出可解释报告 |
+| **个性化洞察** | `suggest()` 主动建议：去重/敏感集中/越权/冷启动，按置信度排序 |
+| **血缘可追溯** | 每条结论/建议均附 `evidence`（引用 ref 列表 + 理由），可 `get <ref>` 回源核实 |
+
+```bash
+dsai> analyze        # 深度分析报告（主题聚类 + 风险 + 血缘）
+dsai> insights       # 个性化洞察（主动建议，可回源）
 ```
 
 ### 4.3 语义去重（embedding 相似度）
@@ -323,10 +342,13 @@ dsai> sync pull --remote /mnt/network-drive/dsai
   rm <引用>               安全删除（3次覆写）
 
 搜索与AI
-  search <关键词>         搜索（按标签/分类）
+  search <关键词>         搜索（启用本地 embedding 后为语义检索，附 score）
   classify <文本>         测试 AI 分类能力
   summarize <引用>        查看某条数据的摘要
   mask <引用> [输出路径]   脱敏导出（身份证/手机号/银行卡等打码）
+  analyze                 深度分析（跨条目关联，可解释报告，含血缘）
+  insights                个性化洞察（主动建议，可回源）
+  model pull/status/list  本地模型权重下载（bge-small-zh 默认，镜像回退）
   stats                   数据资产统计
 
 成长期管理

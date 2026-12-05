@@ -10,10 +10,10 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setup(
     name="dsai-os-seed",
-    version="0.2.0",
+    version="0.3.0",
     author="DSAI-OS Team",
     author_email="hello@dsai-os.org",
-    description="数据主权 AI 操作系统 — 成长期",
+    description="数据主权 AI 操作系统 — 成熟期",
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/jiubianjushi/dsai-os-seed",
@@ -33,12 +33,17 @@ setup(
     install_requires=[
         "cryptography>=3.4.8",
         "qrcode>=7.4",
+        "numpy>=1.24",
     ],
     extras_require={
         "dev": [
             "pytest>=7.0",
             "pytest-cov>=4.0",
             "bandit>=1.7",
+        ],
+        # 可选：进阶本地 LLM 推理运行时（GGUF/ONNX），按需安装
+        "llm": [
+            "llama-cpp-python>=0.2.0",
         ],
     },
     entry_points={

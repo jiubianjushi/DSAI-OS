@@ -30,6 +30,8 @@ from dsai.core.capability import (
 )
 from dsai.ai.llm import LocalLLM
 from dsai.ai.embedding import LocalEmbedder
+from dsai.ai.model_store import ModelStore, MODEL_REGISTRY
+from dsai.ai.insights import DeepAnalyzer
 
 
 class DSAIOS:
@@ -187,6 +189,12 @@ class DSAIOS:
                     self._cmd_key(cmd)
                 elif action == "sync":
                     self._cmd_sync(cmd)
+                elif action == "model":
+                    self._cmd_model(cmd)
+                elif action == "analyze":
+                    self._cmd_analyze()
+                elif action == "insights":
+                    self._cmd_insights()
                 elif action == "export":
                     self._cmd_export(cmd)
                 elif action == "debug":
@@ -218,6 +226,9 @@ class DSAIOS:
   cap issue/verify/revoke      授权凭证（签发/校验/撤销，共享不失去主权）
   key split/recover            主密钥分片（2/3 门限，口令保护，文件+二维码）
   sync push/pull/status        网络双活（密文托管，增量同步，多设备迁移）
+  model pull/status/list       本地模型权重下载（MiniLM/LLM，镜像回退）
+  analyze                      深度分析（跨条目关联，可解释报告，含血缘）
+  insights                     个性化洞察（主动建议，可回源）
   stats                    数据统计
   export <引用> [路径]      导出数据
   debug --system-info     系统信息
@@ -1045,8 +1056,94 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         for item in results:
             pii = item.get('pii') or []
             pii_tag = f" [PII:{','.join(pii)}]" if pii else ""
+            score = f" (score={item['score']})" if 'score' in item else ""
             print(f"   {item['ref'][:16]}... [{item['schema']}] "
-                  f"({item['classification']}){pii_tag}")
+                  f"({item['classification']}){pii_tag}{score}")
+
+    def _cmd_model(self, cmd):
+        """本地模型权重管理：model list/status/pull"""
+        if len(cmd) < 2 or cmd[1] not in ("list", "status", "pull"):
+            print("用法: model list | model status [名称] | model pull <名称> [--mirror 源] [--force]")
+            print("模型: " + ", ".join(sorted(MODEL_REGISTRY)))
+            return
+
+        store = ModelStore()
+        sub = cmd[1]
+
+        if sub == "list":
+            print("\n可用模型：")
+            for name, info in store.list_models().items():
+                mark = "✅" if info["ready"] else "⬇️"
+                print(f"  {mark} {name} [{info['kind']}] {info['description']}")
+            return
+
+        if sub == "status":
+            name = cmd[2] if len(cmd) > 2 else "minilm"
+            try:
+                st = store.status(name)
+            except KeyError as e:
+                print(f"❌ {e}")
+                return
+            print(f"\n模型 {name} 就绪: {'✅ 是' if st['ready'] else '❌ 否'}")
+            print(f"  已就绪: {', '.join(st['present']) or '(无)'}")
+            print(f"  缺失:   {', '.join(st['missing']) or '(无)'}")
+            return
+
+        # pull
+        if len(cmd) < 3:
+            print("用法: model pull <名称> [--mirror 源] [--force]")
+            return
+        name = cmd[2]
+        mirror = None
+        force = False
+        if "--mirror" in cmd:
+            mirror = cmd[cmd.index("--mirror") + 1]
+        if "--force" in cmd:
+            force = True
+
+        def _progress(fn, done, total):
+            if total:
+                pct = min(100, int(done * 100 / total))
+                print(f"\r  ⬇️ {fn}: {done}/{total} ({pct}%)", end="")
+            else:
+                print(f"\r  ⬇️ {fn}: {done} bytes", end="")
+
+        print(f"\n开始拉取模型 {name}（镜像回退）...")
+        try:
+            res = store.pull(name, mirror=mirror, force=force, progress=_progress)
+        except (KeyError, ValueError) as e:
+            print(f"\n❌ {e}")
+            return
+        print()
+        if res["downloaded"]:
+            print(f"✅ 已下载: {', '.join(res['downloaded'])}")
+        if res["skipped"]:
+            print(f"⏭️  已存在跳过: {', '.join(res['skipped'])}")
+        if res["failed"]:
+            print("❌ 下载失败:")
+            for f in res["failed"]:
+                print(f"   {f['file']}: {f['error']}")
+        if not res["failed"]:
+            st = store.status(name)
+            print(f"模型 {name} 就绪: {'✅ 是' if st['ready'] else '❌ 否'}")
+
+    def _cmd_analyze(self):
+        """深度分析：跨条目关联，产出可解释报告"""
+        if self.udi is None:
+            print("❌ 请先登录")
+            return
+        analyzer = DeepAnalyzer(self.vault, llm=self.ai, embedder=self.embedder)
+        report = analyzer.analyze()
+        print("\n" + analyzer.format_report(report))
+
+    def _cmd_insights(self):
+        """个性化洞察：主动建议（含血缘）"""
+        if self.udi is None:
+            print("❌ 请先登录")
+            return
+        analyzer = DeepAnalyzer(self.vault, llm=self.ai, embedder=self.embedder)
+        insights = analyzer.suggest()
+        print("\n" + analyzer.format_insights(insights))
 
     def _cmd_classify(self, cmd):
         """AI分类测试"""

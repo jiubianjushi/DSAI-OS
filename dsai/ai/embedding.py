@@ -3,23 +3,26 @@
 DSAI-OS 成熟期 — 本地语义向量化（embedding）抽象层
 为语义搜索与语义去重提供统一的向量化能力。
 
-设计原则（承接 maturity-phase-boundary.md §6.2，决策 #2 已拍板）：
-1. 已拍板选型：MiniLM 多语言均衡（all-MiniLM-L6-v2）。
-2. 默认离线、无模型可跑：无 sentence-transformers / onnxruntime 时，
-   降级到 HashEmbeddingBackend（词袋 + 字符 bigram 哈希），保证确定性向量
-   与基于词重叠的召回。
-3. 纯 Python 实现余弦相似度，不引入 numpy 硬依赖。
-4. MiniLM 后端懒加载，库/模型缺失时静默降级。
+设计原则（承接 maturity-phase-boundary.md §6.2）：
+1. 默认离线、无模型可跑：无模型文件时降级到 HashEmbeddingBackend
+   （词袋 + 字符 bigram 哈希），保证确定性向量与基于词重叠的召回。
+2. 语义后端走**纯 NumPy 推理**（dsai.ai.minilm），不依赖 onnxruntime /
+   torch / sentence-transformers，仅需 numpy，避免原生运行时脆弱性。
+3. 兼容任意 BertModel 型 embedding 模型，默认 bge-small-zh（中文）优先，
+   minilm（all-MiniLM-L6-v2，英文/多语）备用；可用 DSAI_EMBED_MODEL 覆盖。
+4. 纯 Python 实现余弦相似度（numpy 之外不引入额外硬依赖）。
 """
 
 import hashlib
 import math
+import os
 import re
+from pathlib import Path
 from typing import List, Optional
 
 from dsai.core.vector import cosine_similarity
 
-# 默认维度：哈希向量固定 256 维；MiniLM 输出 384 维
+# 默认维度：哈希向量固定 256 维
 HASH_DIM = 256
 
 
@@ -68,43 +71,85 @@ class HashEmbeddingBackend:
 
 
 class MiniLMBackend:
-    """MiniLM 多语言均衡后端（all-MiniLM-L6-v2）。懒加载。
+    """本地 BERT 架构语义向量后端（纯 NumPy 推理）。
 
-    依赖 sentence-transformers（或 onnxruntime），模型/库缺失时
-    available() 为 False，由上层降级到 HashEmbeddingBackend。
+    兼容 any BertModel 型 sentence-embedding 模型，默认按优先级探测：
+    ``DSAI_EMBED_MODEL`` 环境变量 → bge-small-zh（中文默认）→ minilm（英文备用）。
+    从本地模型目录加载 model.safetensors + config.json + vocab.txt，
+    无 onnxruntime / torch 依赖。模型缺失时 available() 为 False，
+    由上层降级到 HashEmbeddingBackend。
     """
 
     name = "minilm"
     is_neural = True
-    dim = 384
-    _lib_import = "sentence_transformers"
 
-    def __init__(self, model_name: str = "all-MiniLM-L6-v2",
-                 model_path: Optional[str] = None):
-        self.model_name = model_name
-        self.model_path = model_path
-        self._model = None
+    def __init__(self, model_dir: Optional[str] = None):
+        self._explicit_dir = model_dir
+        self.model_dir: Optional[str] = None
+        self._encoder = None
         self._load_error: Optional[str] = None
+
+    @property
+    def backend_label(self) -> str:
+        """返回实际加载的模型名（bge-small-zh / minilm / bert-local）。"""
+        d = (self.model_dir or "").lower()
+        if "bge" in d:
+            return "bge-small-zh"
+        if "minilm" in d:
+            return "minilm"
+        return "bert-local"
+
+    def _candidates(self) -> List[str]:
+        if self._explicit_dir:
+            return [self._explicit_dir]
+        try:
+            from dsai.ai.model_store import DEFAULT_MODEL_DIR
+            base = Path(DEFAULT_MODEL_DIR)
+        except Exception:
+            base = Path.home() / ".dsai" / "models"
+        order = []
+        env = os.environ.get("DSAI_EMBED_MODEL")
+        if env:
+            order.append(env)
+        order += ["bge-small-zh", "minilm"]
+        return [str(base / n) for n in order]
+
+    def _resolve_dir(self) -> Optional[str]:
+        from dsai.ai.minilm import MiniLMEncoder
+        for d in self._candidates():
+            if MiniLMEncoder.available(d):
+                return d
+        return None
 
     def available(self) -> bool:
         try:
-            __import__(self._lib_import)
-        except ImportError:
-            self._load_error = f"backend library not installed: {self._lib_import}"
+            resolved = self._resolve_dir()
+            if resolved:
+                self.model_dir = resolved
+                return True
+            self._load_error = (
+                "no embedding model files found; run: dsai model pull bge-small-zh"
+            )
             return False
-        return True
+        except Exception as e:  # noqa: BLE001 — 降级判定，捕获所有异常
+            self._load_error = str(e)
+            return False
 
     def _load(self):
-        from sentence_transformers import SentenceTransformer
-        if self.model_path:
-            self._model = SentenceTransformer(self.model_path)
-        else:
-            self._model = SentenceTransformer(self.model_name)
+        from dsai.ai.minilm import MiniLMEncoder
+        self.model_dir = self._resolve_dir() or self.model_dir
+        if not self.model_dir:
+            raise RuntimeError(self._load_error or "model dir not resolved")
+        self._encoder = MiniLMEncoder(self.model_dir)
 
     def embed(self, text: str) -> List[float]:
-        if self._model is None:
+        if self._encoder is None:
             self._load()
-        return self._model.encode(text, normalize_embeddings=True).tolist()
+        return self._encoder.encode(text)
+
+    @property
+    def dim(self) -> int:
+        return int(getattr(self._encoder, "dim", 512))
 
 
 class LocalEmbedder:
@@ -124,9 +169,9 @@ class LocalEmbedder:
     def _detect(prefer: Optional[str] = None):
         if prefer in ("hash", "bag"):
             return HashEmbeddingBackend()
-        if prefer in ("minilm", "sentence-transformers", "st"):
+        if prefer in ("minilm", "bge", "bge-small-zh", "sentence-transformers", "st"):
             return MiniLMBackend()
-        # 默认：尝试 MiniLM，不可用则降级 hash
+        # 默认：尝试本地模型（bge-small-zh 优先），不可用则降级 hash
         mini = MiniLMBackend()
         return mini if mini.available() else HashEmbeddingBackend()
 
@@ -138,7 +183,7 @@ class LocalEmbedder:
 
     @property
     def backend_name(self) -> str:
-        return self._backend.name
+        return getattr(self._backend, "backend_label", self._backend.name)
 
     @property
     def is_neural(self) -> bool:
