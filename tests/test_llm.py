@@ -3,7 +3,8 @@
 import pytest
 
 from dsai.ai.llm import (
-    LocalLLM, RuleBackend, LlamaCppBackend, OnnxBackend, MODEL_REGISTRY
+    LocalLLM, RuleBackend, LlamaCppBackend, OnnxBackend, NumPyDecoderBackend,
+    MODEL_REGISTRY, resolve_tier,
 )
 
 
@@ -11,8 +12,8 @@ class TestBackendDetection:
     """后端探测与降级。"""
 
     def test_default_detects_rule_when_no_model(self, monkeypatch):
-        """无模型环境：默认降级到规则后端。"""
-        # 隔离本机模型目录，强制 numpy-decoder 探测失败
+        """无数据量/无模型环境：默认 L0 规则后端。"""
+        # 隔离本机模型目录，确保 numpy-decoder 不可用（默认 L0 本就无需模型）
         monkeypatch.setattr(
             "dsai.ai.llm.NumPyDecoderBackend._default_dir",
             staticmethod(lambda: "/nonexistent/qwen"),
@@ -44,6 +45,56 @@ class TestBackendDetection:
         assert isinstance(llm._backend, LlamaCppBackend)
         llm2 = LocalLLM(model_path="/tmp/x.onnx")
         assert isinstance(llm2._backend, OnnxBackend)
+
+
+class TestTierUnlock:
+    """AI 能力阶梯随数据量自动解锁（决策 #1 修订）。"""
+
+    def test_resolve_tier_thresholds(self):
+        assert resolve_tier(0) == "l0"
+        assert resolve_tier(49) == "l0"
+        assert resolve_tier(50) == "l1"
+        assert resolve_tier(499) == "l1"
+        assert resolve_tier(500) == "l2"
+        assert resolve_tier(10000) == "l2"
+        assert resolve_tier(None) == "l0"
+
+    def test_tier_property(self):
+        assert LocalLLM(item_count=10).tier == "l0"
+        assert LocalLLM(item_count=200).tier == "l1"
+        assert LocalLLM(item_count=1000).tier == "l2"
+
+    def test_l0_forces_rule_even_with_model(self, monkeypatch):
+        """数据量 <50 时，即使模型可用也只用规则引擎（非用户可选）。"""
+        monkeypatch.setattr(NumPyDecoderBackend, "available", lambda self: True)
+        llm = LocalLLM(item_count=10)
+        assert llm.tier == "l0"
+        assert isinstance(llm._backend, RuleBackend)
+        assert llm.backend_name == "rule"
+
+    def test_l1_picks_neural_when_available(self, monkeypatch):
+        """数据量 50~500 且模型可用时启用轻量神经。"""
+        monkeypatch.setattr(NumPyDecoderBackend, "available", lambda self: True)
+        llm = LocalLLM(item_count=200)
+        assert llm.tier == "l1"
+        assert llm.backend_name == "numpy-decoder"
+
+    def test_l2_falls_back_when_models_unavailable(self, monkeypatch):
+        """数据量 500+ 且进阶/轻量模型都不可用时逐级回退到规则。"""
+        monkeypatch.setattr(NumPyDecoderBackend, "available", lambda self: False)
+        llm = LocalLLM(item_count=1000)
+        assert llm.tier == "l2"
+        assert llm.backend_name == "rule"
+
+    def test_refresh_resolves_new_tier(self, monkeypatch):
+        """数据量变化后 refresh 重新解析阶梯。"""
+        monkeypatch.setattr(NumPyDecoderBackend, "available", lambda self: True)
+        llm = LocalLLM(item_count=10)
+        assert llm.tier == "l0"
+        assert llm.backend_name == "rule"
+        llm.refresh(300)
+        assert llm.tier == "l1"
+        assert llm.backend_name == "numpy-decoder"
 
 
 class TestBackendAvailability:

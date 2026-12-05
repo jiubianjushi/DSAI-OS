@@ -30,7 +30,7 @@ from dsai.core.capability import (
 )
 from dsai.ai.llm import LocalLLM
 from dsai.ai.embedding import LocalEmbedder
-from dsai.ai.model_store import ModelStore, MODEL_REGISTRY
+from dsai.ai.model_store import ModelStore
 from dsai.ai.insights import DeepAnalyzer
 
 
@@ -49,6 +49,12 @@ class DSAIOS:
         self.ai = LocalLLM()
         self.embedder = LocalEmbedder()
         self._prompt = "dsai> "
+
+    def _refresh_ai(self):
+        """按当前 vault 条目数刷新 AI 能力阶梯（决策 #1：随数据量自动解锁）。"""
+        if self.vault is None:
+            return
+        self.ai.refresh(self.vault.stats()["total_items"])
 
     def start(self):
         """启动系统"""
@@ -114,6 +120,7 @@ class DSAIOS:
                 )
                 self.security = SecurityAssessor(self.vault)
                 self.udi = UDI(self.vault, acl=self.acl, embedder=self.embedder)
+                self._refresh_ai()
                 return
             else:
                 print(f"❌ 密码错误（还剩 {2 - attempt} 次）")
@@ -137,6 +144,7 @@ class DSAIOS:
         )
         self.security = SecurityAssessor(self.vault)
         self.udi = UDI(self.vault, acl=self.acl, embedder=self.embedder)
+        self._refresh_ai()
 
     def _repl(self):
         """交互式命令行"""
@@ -228,8 +236,8 @@ class DSAIOS:
   cap issue/verify/revoke      授权凭证（签发/校验/撤销，共享不失去主权）
   key split/recover            主密钥分片（2/3 门限，口令保护，文件+二维码）
   sync push/pull/status        网络双活（密文托管，增量同步，多设备迁移）
-  model pull/status/list       本地模型权重下载（bge/LLM，镜像回退）
-  llm status                   本地 LLM 后端状态（神经/规则兜底）
+  model update/status/list   本地模型管理（随版本更新下发，随数据量解锁）
+  llm status                   本地 LLM 能力阶梯状态（随数据量自动解锁）
   analyze                      深度分析（跨条目关联，可解释报告，含血缘）
   insights                     个性化洞察（主动建议，可回源）
   stats                    数据统计
@@ -315,6 +323,9 @@ class DSAIOS:
                 print(f"🛡️  已存脱敏副本: {masked_ref[:16]}...（{len(sensitive)} 处打码，分类=public）")
             except (UnicodeDecodeError, ValueError):
                 print("⚠️  文件非纯文本，无法生成脱敏副本")
+
+        # 数据量变化后刷新 AI 能力阶梯（决策 #1：随数据量自动解锁）
+        self._refresh_ai()
 
     def _cmd_get(self, cmd):
         """读取数据"""
@@ -963,6 +974,7 @@ key 用法（主密钥分片 — 2/3 门限，防单点丢失）：
         )
         self.security = SecurityAssessor(self.vault)
         self.udi = UDI(self.vault, acl=self.acl, embedder=self.embedder)
+        self._refresh_ai()
 
     def _cmd_sync(self, cmd):
         """网络双活（成熟期：密文托管，增量同步，多设备迁移）"""
@@ -1043,6 +1055,7 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         self.vault = new_vault
         self.security = SecurityAssessor(self.vault)
         self.udi = UDI(self.vault, acl=self.acl, embedder=self.embedder)
+        self._refresh_ai()
         print("\n✅ 已从远端拉取并重建保险箱")
         print(f"   条目数: {self.vault.stats()['total_items']}")
 
@@ -1064,10 +1077,11 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
                   f"({item['classification']}){pii_tag}{score}")
 
     def _cmd_model(self, cmd):
-        """本地模型权重管理：model list/status/pull"""
-        if len(cmd) < 2 or cmd[1] not in ("list", "status", "pull"):
-            print("用法: model list | model status [名称] | model pull <名称> [--mirror 源] [--force]")
-            print("模型: " + ", ".join(sorted(MODEL_REGISTRY)))
+        """本地模型管理：model list/status/update（能力随版本更新下发，非用户自选）"""
+        if len(cmd) < 2 or cmd[1] not in ("list", "status", "update"):
+            print("用法: model list | model status [名称] | model update")
+            print("说明: AI 能力随数据量自动解锁，模型权重随版本更新下发（非用户自选）。")
+            print("      model update 按当前能力阶梯补齐所需模型（离线预装/升级用）。")
             return
 
         store = ModelStore()
@@ -1092,54 +1106,59 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             print(f"  缺失:   {', '.join(st['missing']) or '(无)'}")
             return
 
-        # pull
-        if len(cmd) < 3:
-            print("用法: model pull <名称> [--mirror 源] [--force]")
-            return
-        name = cmd[2]
-        mirror = None
-        force = False
-        if "--mirror" in cmd:
-            mirror = cmd[cmd.index("--mirror") + 1]
-        if "--force" in cmd:
-            force = True
+        # update：按当前能力阶梯补齐所需模型
+        self._model_update(store)
+
+    def _model_update(self, store):
+        """按当前数据量阶梯补齐所需模型（非用户自选，随阶梯升级）。"""
+        tier = self.ai.tier
+        wanted = ["bge-small-zh"]          # 语义搜索基线，始终需要
+        if tier in ("l1", "l2"):
+            wanted.append("qwen2.5-0.5b")  # 轻量神经
+        if tier == "l2":
+            wanted.append("qwen2.5-7b")    # 深度神经
+
+        tier_label = {"l0": "L0 规则引擎", "l1": "L1 轻量神经", "l2": "L2 深度神经"}
+        print(f"\n当前能力阶梯: {tier_label.get(tier, tier)}")
+        print(f"所需模型: {', '.join(wanted)}")
 
         def _progress(fn, done, total):
             if total:
-                pct = min(100, int(done * 100 / total))
-                print(f"\r  ⬇️ {fn}: {done}/{total} ({pct}%)", end="")
+                print(f"\r  ⬇️ {fn}: {done}/{total} ({min(100, int(done * 100 / total))}%)", end="")
             else:
                 print(f"\r  ⬇️ {fn}: {done} bytes", end="")
 
-        print(f"\n开始拉取模型 {name}（镜像回退）...")
-        try:
-            res = store.pull(name, mirror=mirror, force=force, progress=_progress)
-        except (KeyError, ValueError) as e:
-            print(f"\n❌ {e}")
-            return
-        print()
-        if res["downloaded"]:
-            print(f"✅ 已下载: {', '.join(res['downloaded'])}")
-        if res["skipped"]:
-            print(f"⏭️  已存在跳过: {', '.join(res['skipped'])}")
-        if res["failed"]:
-            print("❌ 下载失败:")
-            for f in res["failed"]:
-                print(f"   {f['file']}: {f['error']}")
-        if not res["failed"]:
-            st = store.status(name)
-            print(f"模型 {name} 就绪: {'✅ 是' if st['ready'] else '❌ 否'}")
+        for name in wanted:
+            if store.is_ready(name):
+                print(f"  ✅ {name} 已就绪")
+                continue
+            print(f"  开始下载 {name}（镜像回退）...")
+            try:
+                res = store.pull(name, progress=_progress)
+            except (KeyError, ValueError) as e:
+                print(f"\n❌ {e}")
+                continue
+            print()
+            if res["downloaded"]:
+                print(f"  ✅ 已下载: {', '.join(res['downloaded'])}")
+            if res["failed"]:
+                for f in res["failed"]:
+                    print(f"  ❌ {f['file']}: {f['error']}")
+        print("完成。")
 
     def _cmd_llm(self, cmd):
-        """本地 LLM 后端状态：llm status"""
+        """本地 LLM 能力阶梯状态：llm status"""
         if len(cmd) >= 2 and cmd[1] == "status":
             ai = self.ai or LocalLLM()
-            print(f"\nLLM 后端: {ai.backend_name}")
+            tier_label = {"l0": "L0 规则引擎", "l1": "L1 轻量神经", "l2": "L2 深度神经"}
+            item_count = ai.item_count if ai.item_count is not None else 0
+            print(f"\n能力阶梯: {tier_label.get(ai.tier, ai.tier)}（数据量 {item_count} 条，随数据量自动解锁）")
+            print(f"  LLM 后端: {ai.backend_name}")
             print(f"  神经模型: {'✅ 是' if ai.is_neural else '❌ 否（规则兜底）'}")
             print(f"  纯本地:   {'✅ 是' if ai.is_local else '❌ 否'}")
             store = ModelStore()
             st = store.status("qwen2.5-0.5b")
-            print(f"  Qwen2.5-0.5B 权重: {'✅ 就绪' if st['ready'] else '❌ 未就绪（model pull qwen2.5-0.5b）'}")
+            print(f"  Qwen2.5-0.5B 权重: {'✅ 就绪' if st['ready'] else '❌ 未就绪（随版本更新下发）'}")
             return
         print("用法: llm status")
 

@@ -51,10 +51,9 @@ pip install -r requirements-lock.txt
 # 启动
 python dsai.py
 
-# 可选：启动后在交互式命令行输入 `model pull bge-small-zh`
-# 下载中文语义向量权重（约 96MB，镜像回退，自动识别）
-# 可选：`model pull qwen2.5-0.5b` 下载本地 LLM 权重（约 988MB，纯 NumPy 推理）
-# 下载后深度分析/摘要自动升级为神经质量（`llm status` 查看后端）
+# 可选：启动后在交互式命令行输入 `model update`
+# 按当前数据量阶梯自动补齐所需模型（bge 语义向量 + 对应 LLM 档，镜像回退）
+# 下载后深度分析/摘要按数据量阶梯自动升级为神经质量（`llm status` 查看能力阶梯）
 ```
 
 ### 首次使用
@@ -160,21 +159,25 @@ dsai> ls --sensitive  # 仅看敏感数据
 | 能力 | 说明 |
 |------|------|
 | **本地推理** | 明文不出主权内核，`is_local` 恒为 True，默认离线（决策 #6） |
+| **能力阶梯** | AI 推理能力随用户数据量自动解锁：<50 条规则引擎 → 50~500 条轻量神经(0.5B) → 500+ 条深度神经(7B)，非用户可选（决策 #1） |
 | **可插拔后端** | 规则 fallback（`RuleBackend`）/ 纯 NumPy decoder（`NumPyDecoderBackend`）/ llama.cpp（GGUF）/ ONNX Runtime，按需懒加载 |
 | **纯 NumPy LLM** | Qwen2.5-0.5B 走纯 NumPy 推理（`dsai/ai/numpy_decoder.py`），零原生运行时，仅依赖 numpy（与 embedding 同路径） |
 | **无模型可跑** | 未部署模型时自动降级到规则后端，开箱即用 |
 | **深度分析** | `analyze()` 产出可解释结构化洞察（主题/情感/统计/敏感概览） |
-| **模型分发** | 轻量档随 release 独立分发，进阶档首次联网下载（决策 #1） |
+| **模型分发** | 模型权重随版本更新下发，`model update` 按当前阶梯补齐（决策 #1） |
 
 ```python
 from dsai.ai.llm import LocalLLM
-llm = LocalLLM()          # 自动探测后端：numpy-decoder → llama.cpp → onnx → rule
-llm.backend_name          # 'numpy-decoder' | 'rule' | 'llama.cpp' | 'onnxruntime'
-llm.analyze(text)         # 深度分析（结构化洞察）
+llm = LocalLLM(item_count=200)   # 按数据量解析能力阶梯（l0/l1/l2）
+llm.tier                         # 'l1'
+llm.backend_name                 # 'numpy-decoder' | 'rule' | 'llama.cpp' | 'onnxruntime'
+llm.analyze(text)                # 深度分析（结构化洞察）
+llm.refresh(600)                 # 数据量变化后重新解锁
 ```
 
-> **选型**：本地 LLM 默认档为 **Qwen2.5-0.5B-Instruct**（safetensors，bf16，约 988MB），
-> 用 `model pull qwen2.5-0.5b` 下载后自动启用；中文 prompt + chat 模板适配中文场景。
+> **选型**：本地 LLM 轻量档为 **Qwen2.5-0.5B-Instruct**（safetensors，bf16，约 988MB），
+> 深度档为 **Qwen2.5-7B**（GGUF）；能力随数据量解锁、随版本更新下发，
+> `model update` 手动补齐当前阶梯所需模型；中文 prompt + chat 模板适配中文场景。
 
 ### 4.2 语义搜索（本地 embedding）
 
@@ -186,7 +189,7 @@ llm.analyze(text)         # 深度分析（结构化洞察）
 | **语义检索** | 查询向量与全库余弦相似度比对，相关条目排前，结果附 `score` |
 | **选型** | 中文默认 `bge-small-zh-v1.5`（512 维，CLS 池化）；英文/多语备用 `all-MiniLM-L6-v2`（384 维） |
 | **纯 NumPy 推理** | 无 onnxruntime / torch 依赖，仅 numpy，解析 safetensors 直接前向，避免原生运行时脆弱性 |
-| **模型下载** | `model pull bge-small-zh`（镜像回退：ModelScope → hf-mirror → HuggingFace） |
+| **模型下载** | `model update` 按阶梯补齐（镜像回退：ModelScope → hf-mirror → HuggingFace） |
 | **无模型可跑** | 无模型文件时降级为词袋 + 字符 bigram 哈希向量（256 维，纯 Python） |
 
 ```python
@@ -354,7 +357,7 @@ dsai> sync pull --remote /mnt/network-drive/dsai
   mask <引用> [输出路径]   脱敏导出（身份证/手机号/银行卡等打码）
   analyze                 深度分析（跨条目关联，可解释报告，含血缘）
   insights                个性化洞察（主动建议，可回源）
-  model pull/status/list  本地模型权重下载（bge/LLM，镜像回退）
+  model update/status/list  本地模型管理（随版本更新下发，随数据量解锁）
   llm status              本地 LLM 后端状态（神经/规则兜底）
   stats                   数据资产统计
 

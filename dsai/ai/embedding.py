@@ -128,7 +128,7 @@ class MiniLMBackend:
                 self.model_dir = resolved
                 return True
             self._load_error = (
-                "no embedding model files found; run: dsai model pull bge-small-zh"
+                "no embedding model files found; run: dsai model update"
             )
             return False
         except Exception as e:  # noqa: BLE001 — 降级判定，捕获所有异常

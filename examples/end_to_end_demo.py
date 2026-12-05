@@ -15,7 +15,7 @@ DSAI-OS 成熟期 — 端到端演示脚本
 运行：``./venv/Scripts/python.exe examples/end_to_end_demo.py``
 
 依赖：``numpy``（语义向量化用）；MiniLM 模型权重须已下载
-（``dsai model pull minilm`` 或手动放置于 ~/.dsai/models/minilm/）。
+（``dsai model update`` 或手动放置于 ~/.dsai/models/minilm/）。
 无模型权重时自动降级到哈希向量（仍可跑通，但语义召回较弱）。
 """
 
@@ -54,9 +54,9 @@ def main():
     workdir = Path(tempfile.mkdtemp(prefix="dsai_demo_"))
     print(f"工作目录: {workdir}")
 
-    llm = LocalLLM()
+    llm = LocalLLM()  # 初始 0 条数据 → L0 规则引擎（AI 能力随数据量自动解锁）
     embedder = LocalEmbedder()
-    print(f"LLM 后端: {llm.backend_name}（{'神经网络' if llm.is_neural else '规则兜底'}）")
+    print(f"LLM 阶梯: {llm.tier}（{llm.backend_name}，{'神经网络' if llm.is_neural else '规则兜底'}）")
     print(f"语义后端: {embedder.backend_name}（{'神经网络' if embedder.is_neural else '哈希兜底'}，{embedder.dim} 维）")
 
     # ---- 1. 主权身份 ----
@@ -93,6 +93,11 @@ def main():
         ref = udi.create(rec)
         refs.append(ref)
         print(f"  写入 [{rec.schema}] {ref[:12]}… (classification={rec.classification})")
+
+    # AI 能力阶梯随数据量自动解锁（决策 #1）：演示仅写 8 条，仍处 L0 规则引擎；
+    # 为展示神经质量，显式刷新到「≥50 条」的 L1 轻量神经（模拟已积累足够数据的用户）。
+    llm.refresh(200)
+    print(f"\n  数据写入后 AI 阶梯: {llm.tier}（{llm.backend_name}）")
 
     # ---- 3. 语义搜索 ----
     section("3. 语义搜索（改几个字也能命中）")

@@ -5,7 +5,7 @@ DSAI-OS 成熟期 — 本地模型下载与分发
 把「真实模型权重」按需下载到本地模型目录，供 embedding / LLM 后端懒加载。
 设计原则（承接 maturity-phase-boundary.md 决策 #1 / #2 / #7）：
 
-1. 默认离线：仅在显式 `model pull` 时联网，其余代码路径永不联网。
+1. 默认离线：仅在显式 `model update` 时联网，其余代码路径永不联网。
 2. 镜像回退：ModelScope（国内直连）→ hf-mirror → HuggingFace 依次尝试，
    任一源可用即止（决策 #7 已拍板）。
 3. 零硬依赖：仅用 stdlib urllib 下载，不引入 requests。

@@ -51,7 +51,8 @@ class DeepAnalyzer:
     """跨条目深度分析 + 个性化洞察引擎。
 
     用法：
-        da = DeepAnalyzer(vault, llm=LocalLLM(), embedder=LocalEmbedder())
+        da = DeepAnalyzer(vault, llm=LocalLLM(item_count=vault.stats()["total_items"]),
+                          embedder=LocalEmbedder())
         report = da.analyze()          # 深度分析报告
         insights = da.suggest()        # 个性化建议（含血缘）
     """

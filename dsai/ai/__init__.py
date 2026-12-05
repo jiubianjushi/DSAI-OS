@@ -3,7 +3,8 @@
 
 from dsai.ai.classifier import SeedClassifier
 from dsai.ai.llm import (
-    LocalLLM, RuleBackend, LlamaCppBackend, OnnxBackend, NumPyDecoderBackend
+    LocalLLM, RuleBackend, LlamaCppBackend, OnnxBackend, NumPyDecoderBackend,
+    resolve_tier,
 )
 from dsai.ai.embedding import (
     LocalEmbedder, HashEmbeddingBackend, MiniLMBackend, cosine_similarity
@@ -21,6 +22,7 @@ __all__ = [
     "LlamaCppBackend",
     "OnnxBackend",
     "NumPyDecoderBackend",
+    "resolve_tier",
     "LocalEmbedder",
     "HashEmbeddingBackend",
     "MiniLMBackend",

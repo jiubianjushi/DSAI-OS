@@ -17,21 +17,38 @@ from typing import Any, Dict, List, Optional
 
 from dsai.ai.classifier import SeedClassifier
 
-# 默认模型目录（随 release 分发 / 首次运行下载的落点）
-DEFAULT_MODEL_DIR = Path.home() / ".dsai" / "models"
-
-# 模型注册表：轻量档（随包分发，离线可用）+ 进阶档（按需下载）
-# 决策 #1（已拍板）：轻量档随 release 独立分发，进阶档首次联网下载。
+# 模型注册表：各能力阶梯对应的模型（能力随版本更新下发，非用户可选）
+# 决策 #1（2026-12-06 修订）：AI 推理能力随用户数据量自动升级解锁，
+# 用户不可自选档位；模型权重随版本更新下发。
 MODEL_REGISTRY = {
-    # 轻量档（默认）：纯 NumPy 推理（零原生运行时，本机唯一可跑路径）
+    # 轻量档（L1 轻量神经，50~500 条目）：纯 NumPy 推理（零原生运行时）
     "qwen2.5-0.5b": {"family": "qwen", "tier": "lite", "format": "numpy",
                      "backend": "numpy-decoder"},
     "qwen2.5-1.5b": {"family": "qwen", "tier": "lite", "format": "gguf"},
     "phi-3-mini":   {"family": "phi",  "tier": "lite", "format": "onnx"},
-    # 进阶档（可选，按需下载）
+    # 进阶档（L2 深度神经，500+ 条目，按需下载）
     "qwen2.5-7b":   {"family": "qwen", "tier": "pro",  "format": "gguf"},
     "llama-3.1-8b": {"family": "llama", "tier": "pro", "format": "gguf"},
 }
+
+# 数据量阶梯解锁阈值（决策 #1 修订）：vault 条目数达到即自动升级能力
+UNLOCK_THRESHOLDS = {
+    "l1": 50,   # ≥50 条解锁轻量神经（0.5B）
+    "l2": 500,  # ≥500 条解锁深度神经（7B）
+}
+
+# 深度神经（L2）默认模型名（gguf，走 llama.cpp）
+PRO_MODEL_NAME = "qwen2.5-7b"
+
+
+def resolve_tier(item_count: Optional[int]) -> str:
+    """按 vault 条目数解析 AI 能力阶梯：l0 规则 / l1 轻量神经 / l2 深度神经。"""
+    n = item_count if item_count is not None else 0
+    if n >= UNLOCK_THRESHOLDS["l2"]:
+        return "l2"
+    if n >= UNLOCK_THRESHOLDS["l1"]:
+        return "l1"
+    return "l0"
 
 
 class RuleBackend:
@@ -299,24 +316,46 @@ class NumPyDecoderBackend(_NeuralBackendBase):
 class LocalLLM:
     """本地大模型统一推理接口。
 
+    能力阶梯随用户数据量自动解锁（决策 #1 修订，非用户可选）：
+        L0 规则引擎（<50 条）→ L1 轻量神经 0.5B（50~500 条）→ L2 深度神经 7B（500+ 条）
+    ``prefer`` 仅用于开发/测试显式指定，产品路径由数据量决定。
+
     用法：
-        llm = LocalLLM()                    # 自动探测后端，无模型则 RuleBackend
+        llm = LocalLLM(item_count=120)      # 按数据量解析能力阶梯
         llm.classify(text)                  # 分类
         llm.analyze(text)                   # 深度分析
+        llm.tier                            # 'l0' | 'l1' | 'l2'
         llm.backend_name                    # 当前后端名
         llm.is_local                        # 是否纯本地（恒为 True）
+        llm.refresh(600)                    # 数据量变化后重新解锁
     """
 
     def __init__(self, backend=None, model_path: Optional[str] = None,
-                 prefer: Optional[str] = None):
+                 prefer: Optional[str] = None, item_count: Optional[int] = None):
+        self.item_count = item_count
         self._backend = backend if backend is not None else self._detect(
-            model_path=model_path, prefer=prefer
+            model_path=model_path, prefer=prefer, item_count=item_count
         )
+
+    # ---- 能力阶梯 ----
+
+    @property
+    def tier(self) -> str:
+        """当前能力阶梯（l0/l1/l2），由 vault 条目数决定。"""
+        return resolve_tier(self.item_count)
+
+    def refresh(self, item_count: Optional[int]) -> None:
+        """数据量变化后重新解析能力阶梯并切换后端。"""
+        self.item_count = item_count
+        self._backend = self._detect(item_count=item_count)
+
+    # ---- 后端选择 ----
 
     @staticmethod
     def _detect(model_path: Optional[str] = None,
-                prefer: Optional[str] = None):
-        """后端探测顺序：显式 prefer > numpy-decoder > llama.cpp > onnxruntime > rule。"""
+                prefer: Optional[str] = None,
+                item_count: Optional[int] = None):
+        """后端选择：显式 prefer / 显式模型路径 > 数据量阶梯自动解锁 > 规则兜底。"""
         if prefer == "rule":
             return RuleBackend()
         if prefer in ("llama.cpp", "llama_cpp", "llamacpp"):
@@ -327,39 +366,39 @@ class LocalLLM:
                       "qwen2-numpy", "qwen2.5"):
             return NumPyDecoderBackend(model_path)
 
-        # 优先探测纯 NumPy 档（零原生运行时，本机唯一开箱可跑路径）
-        np_backend = NumPyDecoderBackend(model_path)
-        if np_backend.available():
-            return np_backend
-
+        # 显式模型路径：按扩展名推断
         if model_path:
             if str(model_path).endswith(".gguf"):
                 return LlamaCppBackend(model_path)
             if str(model_path).endswith(".onnx"):
                 return OnnxBackend(model_path)
 
-        # 无显式模型路径时，扫描默认目录找已分发/已下载的模型
-        discovered = LocalLLM._discover_model()
-        for path in discovered:
-            if path.endswith(".gguf"):
-                backend = LlamaCppBackend(path)
-                if backend.available():
-                    return backend
-            if path.endswith(".onnx"):
-                backend = OnnxBackend(path)
-                if backend.available():
-                    return backend
-        return RuleBackend()
+        # 数据量阶梯自动解锁（默认路径，非用户可选）
+        return LocalLLM._backend_for_tier(resolve_tier(item_count))
 
     @staticmethod
-    def _discover_model() -> List[str]:
-        """扫描默认模型目录，返回已存在的模型文件路径。"""
-        found: List[str] = []
-        if not DEFAULT_MODEL_DIR.is_dir():
-            return found
-        for ext in (".gguf", ".onnx"):
-            found.extend(str(p) for p in DEFAULT_MODEL_DIR.glob(f"*{ext}"))
-        return found
+    def _backend_for_tier(tier: str):
+        """按能力阶梯选择后端，能力不可用时逐级回退。"""
+        if tier == "l0":
+            return RuleBackend()
+        if tier == "l1":
+            b = NumPyDecoderBackend(None)
+            return b if b.available() else RuleBackend()
+        # l2：深度神经（7B gguf）→ 回退轻量神经（0.5B）→ 回退规则
+        pro = LlamaCppBackend(LocalLLM._pro_model_path())
+        if pro.available():
+            return pro
+        b = NumPyDecoderBackend(None)
+        return b if b.available() else RuleBackend()
+
+    @staticmethod
+    def _pro_model_path() -> str:
+        """返回深度神经（L2）默认模型（qwen2.5-7b gguf）的本地路径。"""
+        from dsai.ai.model_store import DEFAULT_MODEL_DIR as MS_DIR
+        from dsai.ai.model_store import MODEL_REGISTRY as MS_REGISTRY
+        spec = MS_REGISTRY.get(PRO_MODEL_NAME)
+        fname = spec["files"][0]["local"] if spec else "qwen2.5-7b-instruct-q4_k_m.gguf"
+        return str(Path(MS_DIR) / PRO_MODEL_NAME / fname)
 
     # ---- 统一接口（委托后端） ----
 
