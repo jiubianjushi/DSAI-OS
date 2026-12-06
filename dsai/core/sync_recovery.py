@@ -176,7 +176,13 @@ class ChunkedStore:
             if chunk is None:
                 raise RuntimeError(f"远端分块缺失: {key}.part{i:06d}")
             parts.append(chunk)
-        return b"".join(parts)
+        data = b"".join(parts)
+        # 完整性校验：拼接后总长须等于 meta 记录的 size（防分块截断/损坏）
+        if len(data) != meta.get("size"):
+            raise RuntimeError(
+                f"分块尺寸不符: {key} 期望 {meta.get('size')} 实际 {len(data)}"
+            )
+        return data
 
     def exists(self, key: str) -> bool:
         return self.remote.exists(self._meta_key(key))
@@ -424,7 +430,13 @@ class ResilientSync:
             except (ValueError, TypeError):
                 existing = {}
         remote_vv = manifest.get("vv", {})
-        target_vv_path.write_text(json.dumps(_vv_merge(existing, remote_vv)))
+        merged_vv = _vv_merge(existing, remote_vv)
+        target_vv_path.write_text(json.dumps(merged_vv))
+
+        # 若 target 就是当前实例的 vault 目录，同步内存版本向量，保持实例自洽
+        # （否则复用同一实例继续 push 会用过期的 vv，误判 stale/conflict）
+        if Path(target_data_dir).resolve() == self.vault.data_dir.resolve():
+            self._vv = merged_vv
         return target
 
     # ---- status：含版本向量状态 ----

@@ -23,6 +23,7 @@ DSAI-OS 自愈期 — 规则化自主执行引擎 + 自愈审计留痕
 """
 
 import json
+import re
 import shutil
 import sqlite3
 from dataclasses import dataclass
@@ -35,6 +36,14 @@ RISK_HIGH = "high"
 
 # AES-GCM 密文 = nonce(12) + ciphertext(明文 + tag 16)，故密文长度 = 明文 + 28
 _CIPHERTEXT_OVERHEAD = 12 + 16
+
+# 合法 ref = 64 位十六进制（DataVault 用 sha256(密文) 寻址）
+_REF_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_valid_ref(s: str) -> bool:
+    """判断字符串是否为合法 ref（64 位 hex）。"""
+    return bool(_REF_RE.match(s))
 
 
 @dataclass
@@ -61,8 +70,12 @@ class HealRule:
 # ----------------------------------------------------------------------
 # 内置规则：孤儿密文清理（低风险，可回滚）
 # ----------------------------------------------------------------------
-def _detect_orphan_ciphertext(engine: "SelfHealEngine") -> List[dict]:
-    """检测孤儿密文：raw 目录有文件但 items 索引无记录（put 中断残留）。"""
+def _scan_orphan_ciphertext(engine: "SelfHealEngine") -> List[dict]:
+    """扫描孤儿密文：raw 目录有文件但 items 索引无记录（put 中断残留）。
+
+    仅认 64 位 hex 命名的密文文件，忽略临时/隐藏文件（如编辑器 swap、.DS_Store），
+    避免误清理非密文文件。
+    """
     indexed = engine._all_indexed_refs()
     issues = []
     for sub in engine.vault.raw_dir.iterdir():
@@ -72,9 +85,16 @@ def _detect_orphan_ciphertext(engine: "SelfHealEngine") -> List[dict]:
             if not f.is_file():
                 continue
             ref = sub.name + f.name
+            if not _is_valid_ref(ref):
+                continue  # 忽略非密文文件
             if ref not in indexed:
                 issues.append({"ref": ref, "path": str(f)})
     return issues
+
+
+def _detect_orphan_ciphertext(engine: "SelfHealEngine") -> List[dict]:
+    """检测孤儿密文（供规则 detect 使用）。"""
+    return _scan_orphan_ciphertext(engine)
 
 
 def _apply_orphan_ciphertext(engine: "SelfHealEngine", issue: dict) -> dict:
@@ -92,9 +112,14 @@ def _apply_orphan_ciphertext(engine: "SelfHealEngine", issue: dict) -> dict:
 
 
 def _rollback_orphan_ciphertext(engine: "SelfHealEngine", before_state: dict) -> dict:
-    """回滚：从回收区移回原始位置。"""
+    """回滚：从回收区移回原始位置。
+
+    若目标位置已被占用（如回滚后又写入了同 ref 数据），拒绝覆盖。
+    """
     src = Path(before_state["to"])
     dst = Path(before_state["from"])
+    if dst.exists():
+        raise ValueError(f"回滚目标已存在，拒绝覆盖: {dst}")
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dst))
     return {"summary": f"已恢复孤儿密文 {before_state['ref'][:12]}…"}
@@ -237,18 +262,7 @@ class SelfHealEngine:
                 "size_mismatch": [{"ref", "expected", "actual"}],  # 长度漂移（仅报告）
             }
         """
-        indexed = self._all_indexed_refs()
-
-        orphan_ciphertext = []
-        for sub in self.vault.raw_dir.iterdir():
-            if not sub.is_dir():
-                continue
-            for f in sub.iterdir():
-                if not f.is_file():
-                    continue
-                ref = sub.name + f.name
-                if ref not in indexed:
-                    orphan_ciphertext.append({"ref": ref, "path": str(f)})
+        orphan_ciphertext = _scan_orphan_ciphertext(self)
 
         orphan_index = []
         size_mismatch = []
@@ -284,7 +298,8 @@ class SelfHealEngine:
         - ``rule_ids=[...]``：显式执行指定规则（可含未来新增的高风险规则，
           表示用户已授权）。
 
-        返回 ``{executed, reported}``。``executed`` 为已留痕的自动执行清单，
+        返回 ``{executed, failed, reported}``。``executed`` 为已留痕的自动执行清单，
+        ``failed`` 为执行失败（留痕 status='failed'，不中断整体），
         ``reported`` 为仅报告的高风险发现（孤儿索引 / 密文长度漂移）。
         """
         if rule_ids is None:
@@ -297,12 +312,25 @@ class SelfHealEngine:
             ]
 
         executed = []
+        failed = []
         for rule in rules_to_run:
             for issue in rule.detect(self):
                 if not rule.reversible:
                     # 不可回滚的操作不允许入规则（决策 #4 不变量）
                     continue
-                result = rule.apply(self, issue)
+                try:
+                    result = rule.apply(self, issue)
+                except Exception as exc:  # noqa: BLE001 — 单条失败隔离
+                    action_id = self._record_action(
+                        rule, f"执行失败: {exc}", [], None, status="failed",
+                    )
+                    failed.append({
+                        "action_id": action_id,
+                        "rule_id": rule.rule_id,
+                        "rule_name": rule.name,
+                        "error": str(exc),
+                    })
+                    continue
                 action_id = self._record_action(
                     rule, result["summary"], result.get("affected", []),
                     result.get("before_state"),
@@ -320,23 +348,28 @@ class SelfHealEngine:
             "orphan_index": check["orphan_index"],
             "size_mismatch": check["size_mismatch"],
         }
-        return {"executed": executed, "reported": reported}
+        return {"executed": executed, "failed": failed, "reported": reported}
 
     def _record_action(self, rule: HealRule, summary: str,
-                       affected: List[str], before_state: Optional[dict]) -> int:
-        """写入自愈审计留痕，返回 action_id。"""
+                       affected: List[str], before_state: Optional[dict],
+                       status: str = "applied") -> int:
+        """写入自愈审计留痕，返回 action_id。
+
+        ``status`` 可选 ``applied``（默认）/ ``failed``。
+        """
         conn = sqlite3.connect(str(self.vault.db_path))
         cur = conn.execute(
             """
             INSERT INTO selfheal_log
             (rule_id, rule_name, risk, action_summary, affected, before_state,
              status, timestamp)
-            VALUES (?, ?, ?, ?, ?, ?, 'applied', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rule.rule_id, rule.name, rule.risk, summary,
                 json.dumps(affected),
                 json.dumps(before_state) if before_state else None,
+                status,
                 datetime.now().isoformat(timespec="seconds"),
             ),
         )
@@ -355,32 +388,31 @@ class SelfHealEngine:
         不可重复回滚。返回 ``{summary}``。
         """
         conn = sqlite3.connect(str(self.vault.db_path))
-        row = conn.execute(
-            "SELECT id, rule_id, before_state, status FROM selfheal_log WHERE id = ?",
-            (action_id,),
-        ).fetchone()
-        if row is None:
-            conn.close()
-            raise KeyError(f"自愈记录不存在: {action_id}")
-        if row[3] != "applied":
-            conn.close()
-            raise ValueError(f"该记录不可回滚（当前状态: {row[3]}）")
+        try:
+            row = conn.execute(
+                "SELECT id, rule_id, before_state, status FROM selfheal_log WHERE id = ?",
+                (action_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"自愈记录不存在: {action_id}")
+            if row[3] != "applied":
+                raise ValueError(f"该记录不可回滚（当前状态: {row[3]}）")
 
-        rule = self.rules.get(row[1])
-        if rule is None:
+            rule = self.rules.get(row[1])
+            if rule is None:
+                raise ValueError(f"规则不存在或已移除: {row[1]}")
+
+            before_state = json.loads(row[2]) if row[2] else {}
+            result = rule.rollback(self, before_state)
+
+            conn.execute(
+                "UPDATE selfheal_log SET status = 'rolled_back' WHERE id = ?",
+                (action_id,),
+            )
+            conn.commit()
+            return result
+        finally:
             conn.close()
-            raise ValueError(f"规则不存在或已移除: {row[1]}")
-
-        before_state = json.loads(row[2]) if row[2] else {}
-        result = rule.rollback(self, before_state)
-
-        conn.execute(
-            "UPDATE selfheal_log SET status = 'rolled_back' WHERE id = ?",
-            (action_id,),
-        )
-        conn.commit()
-        conn.close()
-        return result
 
     # ------------------------------------------------------------------
     # 审计留痕查询 + 规则管理

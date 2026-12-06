@@ -174,6 +174,18 @@ class TestChunkedStore:
         store = ChunkedStore(remote, chunk_size=4, sleep_fn=_nosleep)
         assert store.download("nope") is None
 
+    def test_download_size_mismatch_raises(self, remote):
+        """拼接后总长与 meta.size 不符 → 抛异常（防分块截断/损坏）。"""
+        store = ChunkedStore(remote, chunk_size=4, sleep_fn=_nosleep)
+        store.upload("obj/m", b"01234567")  # 8 字节 → 2 块
+        meta_key = ChunkedStore._meta_key("obj/m")
+        meta = json.loads(remote.get(meta_key).decode())
+        meta["size"] = 999  # 篡改尺寸
+        remote.put(meta_key, json.dumps(meta).encode())
+
+        with pytest.raises(RuntimeError, match="尺寸不符"):
+            store.download("obj/m")
+
 
 class TestResilientPush:
     """带自恢复的增量同步"""
@@ -255,6 +267,17 @@ class TestResilientPull:
         sync = _sync(vault, remote, mk)
         with pytest.raises(RuntimeError, match="no manifest"):
             sync.pull_resilient(tmp_path / "device2")
+
+    def test_pull_into_self_dir_syncs_vv(self, vault, remote, mk):
+        """复用同一实例 pull 到自身 data_dir 时，内存版本向量须同步。"""
+        _fill(vault, 2)
+        sync = _sync(vault, remote, mk)
+        sync.push_resilient()  # 远端 vv = {device_id: 1}
+
+        sync.pull_resilient(vault.data_dir)
+
+        assert sync._vv == {sync.device_id: 1}
+        assert sync.status()["vv_status"] == "ok"
 
 
 class TestResilientStatus:

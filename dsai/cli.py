@@ -1299,11 +1299,16 @@ heal 用法（自愈期 — 规则化自主执行，中低风险自动、高风�
     def _heal_run(self, engine):
         r = engine.run()
         executed = r["executed"]
+        failed = r.get("failed", [])
         print("\n🩺 自愈执行完成")
-        if not executed:
+        if not executed and not failed:
             print("   无低风险规则命中（无需执行）")
         for e in executed:
             print(f"   ✅ [{e['rule_name']}] {e['summary']}  (id={e['action_id']})")
+        if failed:
+            print("\n   ⚠️  以下执行失败（已留痕，可用 heal rollback 或人工处理）：")
+            for f in failed:
+                print(f"      ❌ [{f['rule_name']}] {f['error']}")
         rep = r["reported"]
         oi, sm = rep["orphan_index"], rep["size_mismatch"]
         if oi or sm:
@@ -1326,7 +1331,8 @@ heal 用法（自愈期 — 规则化自主执行，中低风险自动、高风�
             return
         print(f"\n📜 自愈审计留痕（最近 {len(logs)} 条）")
         for l in logs:
-            status = "已回滚" if l["status"] == "rolled_back" else "已执行"
+            status = {"rolled_back": "已回滚", "failed": "失败",
+                      "applied": "已执行"}.get(l["status"], l["status"])
             print(f"   #{l['id']} [{l['rule_name']}] {l['action_summary']} ({status})")
             print(f"      {l['timestamp']}  risk={l['risk']}")
 
