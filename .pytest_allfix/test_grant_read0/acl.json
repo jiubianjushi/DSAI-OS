@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "owner": "did:dsai:4yaVMgFYoDRqiCRkc5RGEEwUUhGtERdXgCx8mgVQsisd",
+  "entries": [
+    {
+      "subject": "did:dsai:CFBHtCK2gRBiVCPEqQTct1LFmR4amWwmrgVPhsP9iAGR",
+      "resource": "r",
+      "resource_type": "single",
+      "tier": "read"
+    }
+  ]
+}

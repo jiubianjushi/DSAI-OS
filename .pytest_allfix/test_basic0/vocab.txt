@@ -1,0 +1,11 @@
+[PAD]
+[UNK]
+[CLS]
+[SEP]
+blood
+pressure
+##高
+血
+压
+偏
+好

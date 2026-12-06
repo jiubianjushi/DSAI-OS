@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "owner": "did:dsai:DEEurEZaMSPhFEwQnJbxme6zi8sbvbjsmnA7JTGUs2Wq",
+  "entries": [
+    {
+      "subject": "did:dsai:FgbDbT6HPo6FnJadZ3JWBR1ZsCgxermsJTFKRm5n2r1q",
+      "resource": "note",
+      "resource_type": "schema",
+      "tier": "read"
+    }
+  ]
+}

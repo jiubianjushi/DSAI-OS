@@ -29,15 +29,15 @@
 
 ### 方式一：跨平台二进制（推荐，零 Python 依赖）
 
-在 [Releases](https://github.com/jiubianjushi/DSAI-OS/releases) 下载对应平台的单文件二进制（Windows / macOS / Linux），直接运行即可，无需安装 Python。
+在 [Releases](https://github.com/jiubianjushi/DSAI-OS/releases) 下载对应平台的单文件二进制（Windows / macOS / Linux），无需安装 Python。
 
-```bash
-# Windows
-dsai.exe
+| 平台 | 资产文件名 | 运行 |
+|------|-----------|------|
+| Windows | `dsai-windows-x64.exe` | 双击，或命令行 `.\dsai-windows-x64.exe` |
+| macOS (Apple Silicon) | `dsai-macos-arm64` | `chmod +x dsai-macos-arm64 && ./dsai-macos-arm64` |
+| Linux (x64) | `dsai-linux-x64` | `chmod +x dsai-linux-x64 && ./dsai-linux-x64` |
 
-# macOS / Linux
-./dsai
-```
+> 若浏览器下载时提示 SSL 错误（如 `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`），多半是第三方下载加速器改写了链接——请绕过加速器，直接用上面的 Releases 官方页面下载。
 
 > 二进制由 GitHub Actions 在 tag `v*` 或手动触发时自动构建（见 `.github/workflows/build.yml`）。
 
@@ -350,7 +350,7 @@ dsai> sync pull --remote /mnt/network-drive/dsai
 ```
 基础操作
   put <文件> [schema]     存入文件（自动分类 + 摘要 + 标签，--mask 存脱敏副本）
-  get <引用>              读取解密数据
+  get <引用>              读取解密数据（支持 ls 显示的短引用前缀）
   ls [schema]             列出数据（--sensitive 仅看敏感）
   rm <引用>               安全删除（3次覆写）
 

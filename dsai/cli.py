@@ -370,13 +370,41 @@ class DSAIOS:
         # 数据量变化后刷新 AI 能力阶梯（决策 #1：随数据量自动解锁）
         self._refresh_ai()
 
+    def _resolve_ref(self, ref: str):
+        """把完整引用或短前缀解析为完整引用。
+
+        CLI 展示给用户的 ref 是前 16 位加省略号，用户复制回来常是短前缀。
+        统一在此做前缀匹配，避免命令间行为不一致（原 get/mask 精确匹配、
+        summarize 前缀匹配）。精确命中优先；前缀命中多条时打印候选并返回
+        None，避免对错误的数据执行读取/脱敏等误操作。
+        """
+        if not ref or self.vault is None or self.udi is None:
+            return None
+        # 完整引用优先，避免多匹配歧义
+        if self.vault.get_meta(ref) is not None:
+            return ref
+        matches = [item["ref"] for item in self.udi.find()
+                   if item["ref"].startswith(ref)]
+        if not matches:
+            return None
+        if len(matches) > 1:
+            print(f"⚠️  引用前缀 '{ref}' 匹配到 {len(matches)} 条数据，请提供更长的前缀：")
+            for m in matches[:5]:
+                print(f"   {m}")
+            return None
+        return matches[0]
+
     def _cmd_get(self, cmd):
         """读取数据"""
         if len(cmd) < 2:
-            print("用法: get <引用>")
+            print("用法: get <引用>（支持完整引用或 ls 显示的短前缀）")
             return
 
-        ref = cmd[1]
+        ref = self._resolve_ref(cmd[1])
+        if ref is None:
+            print("❌ 数据不存在")
+            return
+
         data = self.udi.read(ref)
 
         if data is None:
@@ -473,18 +501,21 @@ class DSAIOS:
             print("用法: summarize <引用>")
             return
 
-        ref = cmd[1]
-        for item in self.udi.find():
-            if item['ref'].startswith(ref):
-                summary = item.get('summary', '')
-                print(f"\n引用: {item['ref'][:16]}... [{item['schema']}]")
-                print(f"分类: {item['classification']}")
-                print(f"标签: {', '.join(item.get('tags', []))}")
-                pii = item.get('pii') or []
-                print(f"PII:  {', '.join(pii) if pii else '无'}")
-                print(f"摘要: {summary or '(无摘要)'}")
-                return
-        print("❌ 数据不存在或无摘要")
+        ref = self._resolve_ref(cmd[1])
+        if ref is None:
+            print("❌ 数据不存在或无摘要")
+            return
+        meta = self.vault.get_meta(ref)
+        if meta is None:
+            print("❌ 数据不存在或无摘要")
+            return
+        summary = meta.get('summary', '')
+        print(f"\n引用: {meta['ref'][:16]}... [{meta['schema']}]")
+        print(f"分类: {meta['classification']}")
+        print(f"标签: {', '.join(meta.get('tags', []))}")
+        pii = meta.get('pii') or []
+        print(f"PII:  {', '.join(pii) if pii else '无'}")
+        print(f"摘要: {summary or '(无摘要)'}")
 
     def _cmd_mask(self, cmd):
         """脱敏导出：读取数据，将 PII 打码后输出到文件或控制台"""
@@ -492,7 +523,10 @@ class DSAIOS:
             print("用法: mask <引用> [输出路径]")
             return
 
-        ref = cmd[1]
+        ref = self._resolve_ref(cmd[1])
+        if ref is None:
+            print("❌ 数据不存在")
+            return
         data = self.udi.read(ref)
         if data is None:
             print("❌ 数据不存在")

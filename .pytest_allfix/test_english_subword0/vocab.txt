@@ -1,0 +1,7 @@
+[PAD]
+[UNK]
+[CLS]
+[SEP]
+blood
+press
+##ure

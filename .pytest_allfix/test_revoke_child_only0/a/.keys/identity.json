@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "did": "did:dsai:CT3GtrFjmiw2kfNiaXz9jWLcTknJRFR7J4ue8ujQgC6a",
+  "salt": "61c29cd1d59d34fce4a2895dc5a2f1c0",
+  "nonce": "81d6e69032394cffdfb92baf",
+  "encrypted_key": "06b142aa0e614d295906c3dcdad778a4b35c0b501949e43d2652cc4da323ad7e9138580ec7a253537b9a28bef763c1de",
+  "signing": {
+    "public": "CT3GtrFjmiw2kfNiaXz9jWLcTknJRFR7J4ue8ujQgC6a",
+    "derived": true
+  },
+  "hint": "",
+  "created": "2026-12-06T10:42:17.665990+00:00"
+}

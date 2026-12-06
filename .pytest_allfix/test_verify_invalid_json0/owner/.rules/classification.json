@@ -1,0 +1,25 @@
+{
+  "critical": [
+    "*.key",
+    "*.secret",
+    "*password*",
+    "*token*",
+    "*api*key*"
+  ],
+  "sensitive": [
+    "*health*",
+    "*medical*",
+    "*finance*",
+    "*bank*",
+    "*location*",
+    "*gps*"
+  ],
+  "personal": [
+    "*contact*",
+    "*message*",
+    "*photo*",
+    "*email*",
+    "*phone*"
+  ],
+  "public": []
+}

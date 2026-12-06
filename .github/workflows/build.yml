@@ -25,8 +25,10 @@ jobs:
           - os: macos-latest
             artifact: dsai-macos-arm64
             binary: dsai
+          # Windows 资产必须保留 .exe：无后缀的 PE 文件无法被资源管理器
+          # 识别为可执行程序，用户双击运行会失败（v0.5.0 实测发现的缺陷）。
           - os: windows-latest
-            artifact: dsai-windows-x64
+            artifact: dsai-windows-x64.exe
             binary: dsai.exe
     runs-on: ${{ matrix.os }}
     steps:

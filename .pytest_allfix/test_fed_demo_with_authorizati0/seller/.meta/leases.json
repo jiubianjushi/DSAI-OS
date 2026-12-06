@@ -1,0 +1,30 @@
+[
+  {
+    "id": "a6017165561d8093abbf23aa8f5e1a52ef7ad3c0763587d38365ab54bcf031ca",
+    "iss": "did:dsai:5pG6na4JavurZfC1WT3bjTFqaqonjNraqignToT6A2Vw",
+    "aud": "did:dsai:modeler",
+    "res": "e948063be7e1fd6188faacd1536f8fb7bc19071e30b9bb55939153d092086018",
+    "purpose": "modeling",
+    "consideration": {
+      "amount": 30,
+      "currency": "credits"
+    },
+    "exp": null,
+    "limit": null,
+    "issued_at": "2026-12-06T10:42:19.064300+00:00"
+  },
+  {
+    "id": "f5cb1716c1e1449673cdef3a759e72b2254c77c3385465eea6022ffb8b93f2fe",
+    "iss": "did:dsai:5pG6na4JavurZfC1WT3bjTFqaqonjNraqignToT6A2Vw",
+    "aud": "did:dsai:analyst",
+    "res": "e948063be7e1fd6188faacd1536f8fb7bc19071e30b9bb55939153d092086018",
+    "purpose": "analysis",
+    "consideration": {
+      "amount": 30,
+      "currency": "credits"
+    },
+    "exp": null,
+    "limit": null,
+    "issued_at": "2026-12-06T10:42:19.066084+00:00"
+  }
+]

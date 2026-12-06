@@ -1,0 +1,16 @@
+[
+  {
+    "id": "85d4871f1480eb4a1a56e790de2390ad798ca30518ebd8d2970ab926d058cf11",
+    "iss": "did:dsai:8GRrpM2UpRqpwtvKjhUisFJpcwNJHqTWcJ28YL4an7Du",
+    "aud": "did:dsai:buyer-demo",
+    "res": "a8e65210beccb1fb600b932f000f02e7d778cd07306ca422b3693f420e4f014a",
+    "purpose": "analysis",
+    "consideration": {
+      "amount": 9,
+      "currency": "credits"
+    },
+    "exp": "2026-12-07T10:42:18.702694+00:00",
+    "limit": 5,
+    "issued_at": "2026-12-06T10:42:18.702786+00:00"
+  }
+]

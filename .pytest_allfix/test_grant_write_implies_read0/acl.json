@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "owner": "did:dsai:DEomAtvptJaDBcHfSMkLksPAHdYFs2iaK5MWXoiffW7",
+  "entries": [
+    {
+      "subject": "did:dsai:DCsYYFBhf3GAxMbigS1WxJNeYTvEjrgr2ifiTx2zQrHc",
+      "resource": "r",
+      "resource_type": "single",
+      "tier": "write"
+    }
+  ]
+}
