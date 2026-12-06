@@ -398,6 +398,51 @@ def main():
                             f"{type(e).__name__}: {e}"))
             print(f"[FAIL] 门面层       只读视图安全边界           {type(e).__name__}: {e}")
 
+        # ---- 提炼层：实体 / 问答 / 回顾（v0.8.0）----
+        try:
+            from dsai.ai.kg import KnowledgeBase as _KB
+
+            kb = _KB(app.vault)
+            stats0 = app.vault.entity_stats()
+            if stats0["entities"] == 0:
+                kb.extract_missing()
+            stats1 = app.vault.entity_stats()
+            ok = stats1["entities"] > 0 and stats1["extracted_items"] > 0
+            results.append(("PASS" if ok else "FAIL", "提炼层", "实体抽取",
+                            "" if ok else str(stats1)))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'提炼层':12} {'实体抽取':32} "
+                  f"实体 {stats1['entities']} / 关系 {stats1['links']}")
+
+            # 人工纠正必须留痕
+            any_ref = list(app.vault.query())[0]["ref"]
+            kb.correct(any_ref, add=["冒烟测试员:人"], note="smoke")
+            ok = bool(app.vault.list_corrections(limit=3))
+            results.append(("PASS" if ok else "FAIL", "提炼层", "纠正留痕"))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'提炼层':12} {'纠正留痕':32}")
+
+            # 无模型时必须降级为检索，且不生成任何文字
+            r = app._cmd_ask(["ask", "身份证", "--no-llm"])
+            ok = (r.get("mode") == "retrieval" and r.get("answer") is None
+                  and bool(r.get("evidence")))
+            results.append(("PASS" if ok else "FAIL", "提炼层", "问答降级不生成",
+                            "" if ok else str(r.get("mode"))))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'提炼层':12} "
+                  f"{'问答降级不生成':32} 证据 {len(r.get('evidence') or [])} 条")
+
+            # 周期回顾可导出
+            review_out = tmp / "review-smoke.md"
+            rr = app._cmd_review(["review", "--week", "--out", str(review_out)])
+            md = review_out.read_text(encoding="utf-8") if review_out.exists() else ""
+            ok = rr.get("ok") and md.startswith("# 周期回顾") and "新增条目" in md
+            results.append(("PASS" if ok else "FAIL", "提炼层", "周期回顾导出",
+                            "" if ok else f"chars={len(md)}"))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'提炼层':12} "
+                  f"{'周期回顾导出':32} {len(md)} 字符")
+        except Exception as e:
+            results.append(("FAIL", "提炼层", "提炼层整体",
+                            f"{type(e).__name__}: {e}"))
+            print(f"[FAIL] 提炼层       提炼层整体                 {type(e).__name__}: {e}")
+
         # ---- 汇总 ----
         print("\n" + "=" * 90)
         total = len(results)

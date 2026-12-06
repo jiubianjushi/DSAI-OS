@@ -191,6 +191,37 @@ td.mut{color:var(--fg-2); font-size:12px}
   max-width:520px; margin:12vh auto; text-align:center; color:var(--fg-2);
 }
 .page-fatal h1{color:var(--fg); font-size:20px}
+/* ---------- 问答 ---------- */
+.askbar{display:flex; gap:10px; align-items:center; margin:16px 0 20px}
+.askbar input{
+  flex:1; padding:10px 12px; border-radius:var(--radius);
+  border:1px solid var(--line); background:var(--bg-2); color:var(--fg); font:inherit;
+}
+.askbar input:focus{outline:none; border-color:var(--accent)}
+.askopt{display:flex; gap:6px; align-items:center; font-size:12px; color:var(--fg-2); white-space:nowrap}
+.answer{
+  font-size:15px; line-height:1.75; padding:16px 18px; border-radius:var(--radius);
+  background:var(--bg-2); border:1px solid var(--line); border-left:3px solid var(--accent);
+  margin-bottom:16px;
+}
+.claims{margin:0 0 18px}
+.claim{
+  display:flex; gap:10px; flex-wrap:wrap; align-items:baseline;
+  padding:8px 0; border-bottom:1px dashed var(--line); font-size:13px;
+}
+.claim .ctext{flex:1; min-width:220px}
+.evidence{display:grid; gap:10px}
+.ev{
+  padding:12px 14px; border-radius:var(--radius); background:var(--bg-2);
+  border:1px solid var(--line); cursor:pointer;
+}
+.ev:hover{border-color:var(--accent)}
+.ev-h{display:flex; gap:8px; align-items:center; margin-bottom:6px}
+.ev-h b{font-weight:600}
+.ev-h .mut{font-size:12px; color:var(--fg-3)}
+.ev-b{font-size:13px; color:var(--fg-2); line-height:1.6}
+.warn{font-size:12px; color:var(--warn); margin-top:8px}
+
 """
 
 HTML = r"""<!doctype html>
@@ -211,6 +242,7 @@ HTML = r"""<!doctype html>
   <nav class="tabs" id="tabs">
     <button data-view="browse" class="active">目录</button>
     <button data-view="timeline">时间线</button>
+    <button data-view="ask">问答</button>
     <button data-view="status">状态</button>
   </nav>
 </header>
@@ -238,6 +270,20 @@ HTML = r"""<!doctype html>
   <section id="view-timeline" hidden>
     <div class="headline"><h2>时间线</h2><span class="sub">按入库时间分组，最近的在前</span></div>
     <div id="timeline"></div>
+  </section>
+
+  <section id="view-ask" hidden>
+    <div class="banner">
+      <span>🧠</span>
+      <div>问答只依据本库条目。有本地模型才生成文字，没有就只给检索结果——
+        <b>宁可不答，也不编</b>。每句结论都会标注来源条目。</div>
+    </div>
+    <div class="askbar">
+      <input id="ask-q" placeholder="问点什么，例如：腾讯那份合同的金额是多少" autocomplete="off">
+      <button class="btn" id="ask-go">提问</button>
+      <label class="askopt"><input type="checkbox" id="ask-nollm"> 只检索</label>
+    </div>
+    <div id="ask-out"></div>
   </section>
 
   <section id="view-status" hidden>
@@ -297,6 +343,11 @@ async function api(path, params) {
     if (res.status === 401) { showFatal('会话已失效', '请回到终端重新运行 dsai ui，用新的一次性链接打开。'); }
     const msg = (body && body.error && body.error.message) || ('HTTP ' + res.status);
     throw new Error(msg);
+  }
+  // 服务端统一包成 {ok, data}；这里解包一次，所有视图都拿真实结构。
+  // （v0.7.0 忘了这一步，页面能开、数据区全空——HTTP 200 不等于渲染正确。）
+  if (body && body.ok === true && Object.prototype.hasOwnProperty.call(body, 'data')) {
+    return body.data;
   }
   return body;
 }
@@ -641,15 +692,73 @@ async function loadStatus() {
 
 /* ---------- 视图切换 ---------- */
 
+/* ---------- 问答 ---------- */
+
+function evCard(ev) {
+  const box = el('div', 'ev');
+  const head = el('div', 'ev-h');
+  head.appendChild(el('b', null, ev.name || ('<' + ev.ref8 + '>')));
+  head.appendChild(el('span', 'mut', ev.path || '/'));
+  head.appendChild(el('span', 'mut', (ev.channels || []).join(' + ')));
+  if (ev.score) head.appendChild(el('span', 'chip', 'score ' + ev.score.toFixed(3)));
+  box.appendChild(head);
+  const body = el('div', 'ev-b', (ev.summary || ev.excerpt || '（无摘要）').slice(0, 240));
+  box.appendChild(body);
+  box.onclick = () => openItem(ev.ref);
+  return box;
+}
+
+async function doAsk() {
+  const q = $('#ask-q').value.trim();
+  if (!q) { toast('先输入一个问题'); return; }
+  const out = $('#ask-out');
+  out.replaceChildren(el('div', 'empty', '检索中…'));
+  let data;
+  try {
+    data = await api('/api/ask', {
+      q: q, top_k: 8, no_llm: $('#ask-nollm').checked ? 1 : 0,
+    });
+  } catch (e) {
+    out.replaceChildren(el('div', 'warn', '请求失败：' + e.message));
+    return;
+  }
+  out.replaceChildren();
+  if (data.mode === 'generated' && data.answer) {
+    out.appendChild(el('div', 'answer', data.answer));
+    if ((data.claims || []).length) {
+      out.appendChild(el('div', 'sub', '依据'));
+      const box = el('div', 'claims');
+      data.claims.forEach((c) => {
+        const row = el('div', 'claim');
+        row.appendChild(el('span', 'ctext', c.text));
+        c.refs.forEach((r) => {
+          const b = el('button', 'chip', r.slice(0, 8));
+          b.onclick = () => openItem(r);
+          row.appendChild(b);
+        });
+        box.appendChild(row);
+      });
+      out.appendChild(box);
+    }
+  } else {
+    out.appendChild(el('div', 'sub', '检索结果（本机无生成模型，未生成任何文字）'));
+    const box = el('div', 'evidence');
+    (data.evidence || []).forEach((ev) => box.appendChild(evCard(ev)));
+    out.appendChild(box);
+  }
+  (data.warnings || []).forEach((w) => out.appendChild(el('div', 'warn', '⚠️ ' + w)));
+}
+
 function switchView(view) {
   state.view = view;
-  ['browse', 'timeline', 'status'].forEach((v) => {
+  ['browse', 'timeline', 'ask', 'status'].forEach((v) => {
     document.getElementById('view-' + v).hidden = (v !== view);
   });
   document.querySelectorAll('#tabs button').forEach((b) => {
     b.classList.toggle('active', b.dataset.view === view);
   });
   if (view === 'timeline') loadTimeline();
+  if (view === 'ask') $('#ask-q').focus();
   if (view === 'status') loadStatus();
   if (view === 'browse') loadDir(state.path);
 }
@@ -657,6 +766,9 @@ function switchView(view) {
 document.querySelectorAll('#tabs button').forEach((b) => {
   b.onclick = () => switchView(b.dataset.view);
 });
+
+$('#ask-go').addEventListener('click', doAsk);
+$('#ask-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') doAsk(); });
 
 loadDir('/');
 """

@@ -307,6 +307,16 @@ class UiServer:
             return self._status()
         if path == "/api/egress":
             return self._cmd("egress", "log", str(self._int(qs, "limit", 20, 1, 200)))
+        if path == "/api/ask":
+            # 只读视图里「提问」也是一次读：GET 带参数，不破「只有 GET」的约束。
+            # 返回结构和 shell 里的 dsai ask --json 完全一致。
+            q = (qs.get("q") or "").strip()
+            if not q:
+                raise ApiError(400, "E_USAGE", "问题不能为空")
+            args = ["ask", q, "--top-k", str(self._int(qs, "top_k", 8, 1, 50))]
+            if (qs.get("no_llm") or "") not in ("", "0", "false"):
+                args.append("--no-llm")
+            return self._cmd(*args)
         raise ApiError(404, "E_NOT_FOUND", f"未知接口: {path}")
 
     def _status(self) -> dict:
@@ -323,7 +333,18 @@ class UiServer:
             "sync": sync,
             "llm": llm,
             "models": self._models_snapshot(),
+            "entities": self._entity_snapshot(),
         }
+
+    def _entity_snapshot(self) -> dict:
+        """提炼层规模：实体/关系/纠正次数。取不到就给空字典，不打断整页。"""
+        vault = getattr(self.app, "vault", None)
+        if vault is None:
+            return {}
+        try:
+            return vault.entity_stats()
+        except Exception:
+            return {}
 
     def _sync_snapshot(self) -> dict:
         """同步状态：无远端时返回 ``configured: False``，不是错误。

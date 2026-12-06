@@ -240,6 +240,85 @@ class DataVault:
             )
         """)
 
+        # ---- 提炼层：实体、关系与抽取足迹（v0.8.0 M7）----
+        #
+        # 三张表的分工不许混：
+        #   entities        实体本身（去重后唯一），``norm`` 是合并口径
+        #   item_entities   条目 ↔ 实体 多对多，带 source 区分「规则抽的」与
+        #                   「人手工改的」——人工纠正必须能压过规则重抽
+        #   item_refs       条目正文里显式写下的 ``ref:`` 引用（显式边）
+        #
+        # entities 刻意不存 mentions：计数一旦物化就会和 item_entities 漂移
+        # （删条目、重抽、人工纠正都要同步减），而 COUNT 聚合在几千条量级
+        # 是毫秒级的。派生数据不落库，只落「事实」。
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS entities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                norm TEXT NOT NULL,
+                first_seen TEXT,
+                UNIQUE(kind, norm)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS item_entities (
+                ref TEXT NOT NULL,
+                entity_id INTEGER NOT NULL,
+                source TEXT DEFAULT 'rule',
+                confidence REAL DEFAULT 1.0,
+                PRIMARY KEY (ref, entity_id)
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_item_entities_entity "
+            "ON item_entities(entity_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_item_entities_ref "
+            "ON item_entities(ref)"
+        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS item_refs (
+                src TEXT NOT NULL,
+                dst TEXT NOT NULL,
+                source TEXT DEFAULT 'body',
+                PRIMARY KEY (src, dst)
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_item_refs_dst ON item_refs(dst)"
+        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS entity_corrections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ref TEXT,
+                entity_id INTEGER,
+                action TEXT,
+                detail TEXT,
+                ts TEXT
+            )
+        """)
+        # 抽取足迹：0 实体的条目也必须留痕，否则「没抽到」与「还没抽」
+        # 分不开，每次 ``extract --missing`` 都会把同一批空条目重扫一遍。
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS entity_extracted (
+                ref TEXT PRIMARY KEY,
+                at TEXT,
+                entities INTEGER DEFAULT 0
+            )
+        """)
+        # 人工否定：用户删掉的实体关系若只删 item_entities，下次重抽会原样
+        # 加回来——「我改过了」变成「改了也白改」。否定必须是持久事实。
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS entity_exclusions (
+                ref TEXT NOT NULL,
+                entity_id INTEGER NOT NULL,
+                ts TEXT,
+                PRIMARY KEY (ref, entity_id)
+            )
+        """)
+
         conn.commit()
         conn.close()
 
@@ -464,6 +543,10 @@ class DataVault:
         conn = sqlite3.connect(str(self.db_path))
         conn.execute("DELETE FROM items WHERE ref = ?", (ref,))
         conn.execute("DELETE FROM embeddings WHERE ref = ?", (ref,))
+        conn.execute("DELETE FROM item_entities WHERE ref = ?", (ref,))
+        conn.execute("DELETE FROM item_refs WHERE src = ? OR dst = ?", (ref, ref))
+        conn.execute("DELETE FROM entity_extracted WHERE ref = ?", (ref,))
+        conn.execute("DELETE FROM entity_exclusions WHERE ref = ?", (ref,))
         conn.commit()
         conn.close()
         self._log_access(ref, "SYNC_DELETE", "tombstone applied")
@@ -519,6 +602,414 @@ class DataVault:
         conn.commit()
         conn.close()
         return cur.rowcount > 0
+
+    # ---- 提炼层：实体与关系（v0.8.0 M7）----
+
+    def upsert_entity(self, kind: str, name: str, norm: str) -> int:
+        """写入实体并返回 id。``(kind, norm)`` 唯一——同一实体的不同写法
+        在归一化后落到一行，靠调用方给对 ``norm``，这里不猜。"""
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            row = conn.execute(
+                "SELECT id FROM entities WHERE kind = ? AND norm = ?",
+                (kind, norm),
+            ).fetchone()
+            if row:
+                return int(row[0])
+            cur = conn.execute(
+                "INSERT INTO entities (kind, name, norm, first_seen) "
+                "VALUES (?, ?, ?, ?)",
+                (kind, name, norm, now_ts()),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+    def link_entity(self, ref: str, entity_id: int,
+                    source: str = "rule", confidence: float = 1.0) -> None:
+        """建立条目↔实体关系。
+
+        ``source`` 有实质作用：重抽时只清理 ``source='rule'`` 的旧关系，
+        人工纠正（``manual``）必须留下来——否则用户改一次、下次抽取就抹一次。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO item_entities "
+                "(ref, entity_id, source, confidence) VALUES (?, ?, ?, ?)",
+                (ref, entity_id, source, float(confidence)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def unlink_entity(self, ref: str, entity_id: int) -> bool:
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            cur = conn.execute(
+                "DELETE FROM item_entities WHERE ref = ? AND entity_id = ?",
+                (ref, entity_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def clear_rule_links(self, ref: str) -> int:
+        """清掉某条目的全部规则关系（保留人工关系），供重抽前使用。"""
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            cur = conn.execute(
+                "DELETE FROM item_entities WHERE ref = ? AND source = 'rule'",
+                (ref,),
+            )
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+
+    def exclude_entity(self, ref: str, entity_id: int) -> None:
+        """记下「这条目不认这个实体」，重抽时按此表过滤。"""
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO entity_exclusions (ref, entity_id, ts) "
+                "VALUES (?, ?, ?)",
+                (ref, entity_id, now_ts()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def excluded_ids(self, ref: str) -> set:
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT entity_id FROM entity_exclusions WHERE ref = ?", (ref,)
+        ).fetchall()
+        conn.close()
+        return {int(r[0]) for r in rows}
+
+    def unexclude_entity(self, ref: str, entity_id: int) -> bool:
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            cur = conn.execute(
+                "DELETE FROM entity_exclusions WHERE ref = ? AND entity_id = ?",
+                (ref, entity_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def mark_extracted(self, ref: str, count: int) -> None:
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO entity_extracted (ref, at, entities) "
+                "VALUES (?, ?, ?)",
+                (ref, now_ts(), int(count)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def extracted_refs(self) -> set:
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute("SELECT ref FROM entity_extracted").fetchall()
+        conn.close()
+        return {r[0] for r in rows}
+
+    def missing_extraction(self, limit: Optional[int] = None) -> List[str]:
+        """尚未抽取过实体的条目（含「抽过但 0 实体」——它已有足迹）。"""
+        conn = sqlite3.connect(str(self.db_path))
+        sql = (
+            "SELECT i.ref FROM items i "
+            "LEFT JOIN entity_extracted e ON e.ref = i.ref "
+            "WHERE e.ref IS NULL ORDER BY i.created DESC"
+        )
+        if limit:
+            sql += f" LIMIT {int(limit)}"
+        rows = conn.execute(sql).fetchall()
+        conn.close()
+        return [r[0] for r in rows]
+
+    def record_item_ref(self, src: str, dst: str, source: str = "body") -> None:
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO item_refs (src, dst, source) VALUES (?, ?, ?)",
+                (src, dst, source),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def clear_item_refs(self, src: str) -> int:
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            cur = conn.execute("DELETE FROM item_refs WHERE src = ?", (src,))
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+
+    def item_refs_out(self, ref: str) -> List[str]:
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT dst FROM item_refs WHERE src = ? ORDER BY dst", (ref,)
+        ).fetchall()
+        conn.close()
+        return [r[0] for r in rows]
+
+    def item_refs_in(self, ref: str) -> List[str]:
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT src FROM item_refs WHERE dst = ? ORDER BY src", (ref,)
+        ).fetchall()
+        conn.close()
+        return [r[0] for r in rows]
+
+    def find_ref_by_prefix(self, token: str) -> Optional[str]:
+        """按前缀解析 ref：唯一命中才返回，歧义（多于一个）返回 ``None``。
+
+        ``ref`` 是 64 位十六进制，8 位前缀在实际量级下不会撞；但接口不假设
+        这一点，宁可返回「没有」也不替用户挑一个。
+        """
+        t = (token or "").strip().lower()
+        if not t:
+            return None
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT ref FROM items WHERE ref = ? OR ref LIKE ? LIMIT 3",
+            (t, t + "%"),
+        ).fetchall()
+        conn.close()
+        if not rows:
+            return None
+        for r in rows:
+            if r[0] == t:
+                return r[0]
+        return rows[0][0] if len(rows) == 1 else None
+
+    def find_entity(self, kind: str, norm: str) -> Optional[dict]:
+        conn = sqlite3.connect(str(self.db_path))
+        row = conn.execute(
+            "SELECT id, kind, name, norm, first_seen FROM entities "
+            "WHERE kind = ? AND norm = ?",
+            (kind, norm),
+        ).fetchone()
+        conn.close()
+        if not row:
+            return None
+        return {"id": row[0], "kind": row[1], "name": row[2],
+                "norm": row[3], "first_seen": row[4] or ""}
+
+    def resolve_entity(self, name: str, kind: str = None) -> List[dict]:
+        """按名称找实体：先精确，再忽略大小写与空白的包含匹配。
+
+        返回列表而不是单个：``张伟`` 可能同时是人名与公司名的一部分，
+        让调用方看到歧义，而不是替它选一个。
+        """
+        needle = (name or "").strip()
+        if not needle:
+            return []
+        conn = sqlite3.connect(str(self.db_path))
+        params = [needle]
+        cond = "(name = ? OR norm = ?)"
+        params = [needle, needle.lower()]
+        sql = (f"SELECT id, kind, name, norm, first_seen FROM entities "
+               f"WHERE {cond}")
+        if kind:
+            sql += " AND kind = ?"
+            params.append(kind)
+        rows = conn.execute(sql, tuple(params)).fetchall()
+        if not rows:
+            sql = ("SELECT id, kind, name, norm, first_seen FROM entities "
+                   "WHERE norm LIKE ?")
+            params = [f"%{needle.lower()}%"]
+            if kind:
+                sql += " AND kind = ?"
+                params.append(kind)
+            rows = conn.execute(sql + " LIMIT 20", tuple(params)).fetchall()
+        conn.close()
+        return [
+            {"id": r[0], "kind": r[1], "name": r[2], "norm": r[3],
+             "first_seen": r[4] or ""}
+            for r in rows
+        ]
+
+    def list_entities(self, kind: str = None, limit: int = 50,
+                      min_items: int = 1) -> List[dict]:
+        conn = sqlite3.connect(str(self.db_path))
+        sql = (
+            "SELECT e.id, e.kind, e.name, COUNT(ie.ref) AS n, e.first_seen "
+            "FROM entities e JOIN item_entities ie ON ie.entity_id = e.id "
+        )
+        params = []
+        if kind:
+            sql += "WHERE e.kind = ? "
+            params.append(kind)
+        sql += "GROUP BY e.id HAVING n >= ? ORDER BY n DESC, e.name LIMIT ?"
+        params.extend([int(min_items), int(limit)])
+        rows = conn.execute(sql, tuple(params)).fetchall()
+        conn.close()
+        return [
+            {"id": r[0], "kind": r[1], "name": r[2],
+             "item_count": r[3], "first_seen": r[4] or ""}
+            for r in rows
+        ]
+
+    def entity_items(self, entity_id: int, limit: int = 200) -> List[dict]:
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT i.ref, i.schema, i.size, i.classification, i.created, "
+            "i.tags, i.summary, i.name, i.path, ie.source, ie.confidence "
+            "FROM item_entities ie JOIN items i ON i.ref = ie.ref "
+            "WHERE ie.entity_id = ? ORDER BY i.created DESC LIMIT ?",
+            (entity_id, int(limit)),
+        ).fetchall()
+        conn.close()
+        return [
+            {"ref": r[0], "schema": r[1], "size": r[2], "classification": r[3],
+             "created": r[4], "tags": json.loads(r[5]) if r[5] else [],
+             "summary": r[6] or "", "name": r[7] or "", "path": r[8] or "/",
+             "source": r[9] or "rule", "confidence": r[10]}
+            for r in rows
+        ]
+
+    def entity_cooccurrence(self, entity_id: int, limit: int = 10) -> List[dict]:
+        """共现关系：与给定实体出现在同一条目里的其他实体，按共同条目数排序。"""
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT e.id, e.kind, e.name, COUNT(*) AS shared "
+            "FROM item_entities a "
+            "JOIN item_entities b ON b.ref = a.ref AND b.entity_id <> a.entity_id "
+            "JOIN entities e ON e.id = b.entity_id "
+            "WHERE a.entity_id = ? "
+            "GROUP BY e.id ORDER BY shared DESC, e.name LIMIT ?",
+            (entity_id, int(limit)),
+        ).fetchall()
+        conn.close()
+        return [
+            {"id": r[0], "kind": r[1], "name": r[2], "shared": r[3]}
+            for r in rows
+        ]
+
+    def top_cooccurrence(self, min_shared: int = 2, limit: int = 20) -> List[dict]:
+        """全局共现排行：哪两个实体最常在同一批条目里一起出现。
+
+        只统计 ``a < b`` 一侧，避免同一对出现两次；``min_shared`` 默认 2，
+        因为「一起出现过一次」几乎不构成关系。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT a.entity_id, b.entity_id, COUNT(*) AS n "
+            "FROM item_entities a "
+            "JOIN item_entities b ON b.ref = a.ref AND b.entity_id > a.entity_id "
+            "GROUP BY a.entity_id, b.entity_id HAVING n >= ? "
+            "ORDER BY n DESC LIMIT ?",
+            (int(min_shared), int(limit)),
+        ).fetchall()
+        out = []
+        for x, y, n in rows:
+            ea = conn.execute(
+                "SELECT kind, name FROM entities WHERE id = ?", (x,)
+            ).fetchone()
+            eb = conn.execute(
+                "SELECT kind, name FROM entities WHERE id = ?", (y,)
+            ).fetchone()
+            if not ea or not eb:
+                continue
+            out.append({
+                "shared": n,
+                "a": {"id": x, "kind": ea[0], "name": ea[1]},
+                "b": {"id": y, "kind": eb[0], "name": eb[1]},
+            })
+        conn.close()
+        return out
+
+    def prune_orphan_entities(self) -> int:
+        """删除没有任何条目引用的实体（条目被删/被纠正后留下的空壳）。
+
+        只删「零引用」的，不删「引用少」的：少不等于无效，可能是唯一一次
+        提及，正好是用户要找的那条。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            cur = conn.execute(
+                "DELETE FROM entities WHERE id NOT IN "
+                "(SELECT DISTINCT entity_id FROM item_entities)"
+            )
+            conn.execute(
+                "DELETE FROM entity_exclusions WHERE entity_id NOT IN "
+                "(SELECT id FROM entities)"
+            )
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+
+    def entity_stats(self) -> dict:
+        conn = sqlite3.connect(str(self.db_path))
+        total = conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+        by_kind = dict(conn.execute(
+            "SELECT kind, COUNT(*) FROM entities GROUP BY kind"
+        ).fetchall())
+        links = conn.execute("SELECT COUNT(*) FROM item_entities").fetchone()[0]
+        manual = conn.execute(
+            "SELECT COUNT(*) FROM item_entities WHERE source = 'manual'"
+        ).fetchone()[0]
+        refs = conn.execute("SELECT COUNT(*) FROM item_refs").fetchone()[0]
+        corrections = conn.execute(
+            "SELECT COUNT(*) FROM entity_corrections"
+        ).fetchone()[0]
+        extracted = conn.execute(
+            "SELECT COUNT(*) FROM entity_extracted"
+        ).fetchone()[0]
+        conn.close()
+        return {
+            "entities": total,
+            "by_kind": by_kind,
+            "links": links,
+            "manual_links": manual,
+            "explicit_refs": refs,
+            "corrections": corrections,
+            "extracted_items": extracted,
+        }
+
+    def record_correction(self, ref: str, entity_id: int, action: str,
+                          detail: dict) -> int:
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            cur = conn.execute(
+                "INSERT INTO entity_corrections (ref, entity_id, action, detail, ts) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (ref, entity_id, action,
+                 json.dumps(detail, ensure_ascii=False, sort_keys=True), now_ts()),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+    def list_corrections(self, limit: int = 50) -> List[dict]:
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT id, ref, entity_id, action, detail, ts FROM entity_corrections "
+            "ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        conn.close()
+        out = []
+        for r in rows:
+            try:
+                detail = json.loads(r[4]) if r[4] else {}
+            except Exception:
+                detail = {"raw": r[4]}
+            out.append({"id": r[0], "ref": r[1], "entity_id": r[2],
+                        "action": r[3], "detail": detail, "ts": r[5] or ""})
+        return out
 
     def apply_meta(self, item: dict) -> None:
         """写入一条来自远端的元数据（不改密文、不加 rev）。
@@ -610,6 +1101,13 @@ class DataVault:
         conn = sqlite3.connect(str(self.db_path))
         conn.execute("DELETE FROM items WHERE ref = ?", (ref,))
         conn.execute("DELETE FROM embeddings WHERE ref = ?", (ref,))
+        # 提炼层不留悬空关系：条目没了，指向它的实体链接、它自己的显式
+        # 引用、以及抽取足迹都该一起走（否则 ``entity show`` 会列出一堆
+        # 点不进去的 ref）。
+        conn.execute("DELETE FROM item_entities WHERE ref = ?", (ref,))
+        conn.execute("DELETE FROM item_refs WHERE src = ? OR dst = ?", (ref, ref))
+        conn.execute("DELETE FROM entity_extracted WHERE ref = ?", (ref,))
+        conn.execute("DELETE FROM entity_exclusions WHERE ref = ?", (ref,))
         conn.commit()
         conn.close()
 

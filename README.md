@@ -9,7 +9,7 @@
 ┌─────────────────────────────────────────┐
 │  版本：v0.7.0-maturity                  │
 │  状态：成熟期可交付产品                   │
-│  代码量：~7,000 行 Python（含测试）       │
+│  代码量：~27,000 行 Python（含测试）      │
 │  依赖：Python 3.10+ + cryptography + qrcode │
 │  存储：AES-256-GCM 加密 + SQLite 索引     │
 │  网络：本地 + 网络双活（密文托管 + 密钥分片）│
@@ -630,6 +630,86 @@ dsai ui --no-browser         # 只打印 URL，不开浏览器
 
 ---
 
+### 13. 提炼层：问答 / 实体 / 回顾
+
+v0.8.0 起，数据不只是「存着」，还能被问、被串、被回顾。三块能力都有命令，
+Web UI 里也有对应的「问答」页。
+
+**问答：宁可不答，也不编**
+
+```bash
+dsai ask "腾讯那份合同的金额是多少"
+dsai ask "上个月的体检报告结论" --top-k 12
+dsai ask "合同" --no-llm          # 强制只检索，不调模型
+dsai --json ask "合同金额"
+```
+
+- 召回三路：**实体**（问题里的词命中已知实体）、**关键词**（名称/标签/摘要）、**语义**（已存向量）。
+  三路用 RRF 按名次融合——三路分数量纲不同，直接加权要靠调参凑，换个库就崩。
+- 有本地模型才生成，且 prompt 里写明「只能依据资料、每句标 `[ref:xxxxxxxx]`」；
+  **没有模型就只给检索结果 + 各条目自带摘要，一个字都不生成**（`mode: "retrieval"`）。
+- 生成后做**回源审计**：答案里出现的 ref 必须在本次证据集合内，否则剔除并计入
+  `unsupported_refs`；没有任何 ref 的句子单列进 `unattributed`。这不是「修好了」，是**诚实标记**。
+
+```
+💡 合同金额为 15 万元。 [ref:1ffe0f80]
+   依据：
+   · 合同金额为 15 万元。  ← 1ffe0f80
+   ⚠️  1 个句子没有标注来源，请自行核对。
+```
+
+**实体与关系：先有规则，才谈得上纠正**
+
+```bash
+dsai entity extract              # 补抽未抽取的条目（put/import 已自动抽过）
+dsai entity extract --all        # 全量重抽（人工纠正不会被抹掉）
+dsai entity list --kind 组织
+dsai entity show 腾讯科技有限公司  # 提及它的条目 + 共现实体 + 显式引用
+dsai entity related 张伟
+dsai entity graph --min-shared 2 # 全局最强共现关系
+dsai entity correct <ref> --add 李娜:人 --remove 无关实体 --note "补录经办人"
+dsai entity corrections          # 纠正留痕
+```
+
+抽四类：**组织**（带机构后缀）、**金额**（带币种/单位，`1.5万元` 与 `¥15000` 归一为同一实体）、
+**日期**（ISO / 中文写法统一，无年份的只记 `--12-07`，**不猜年份**）、
+**人名**（只认「姓名 + 职务/称谓」强模式）。
+
+> **为什么用规则不用模型**：抽取结果是要给人纠正的。模型抽错时用户看不出「为什么这算人名」，
+> 换个模型版本整张实体表还会漂移。规则确定、可解释、可复现。
+
+> **关系是派生的，不物化**：共现 = 「两个实体出现在同一批条目里」，由 `item_entities` 自连接
+> 聚合得出；显式边 = 正文里写下的 `ref:<8+hex>`。物化成边表后，删条目、重抽、纠正都要同步维护，
+> 漏一处就是幽灵关系。
+
+纠正的两条硬规则：**加**的关系标 `manual`，重抽只清 `rule` 不清 `manual`；
+**删**的关系写进 `entity_exclusions`，否则下次重抽原样加回——「改了也白改」比「不能改」更伤人。
+
+**周期回顾：只看增量**
+
+```bash
+dsai review --week                    # 最近 7 天
+dsai review --month --out 月报.md     # 最近 30 天，导出 Markdown
+dsai review --days 3
+```
+
+报告含：新增条数与大小、分类/目录分布、新出现实体、最强关系、窗口内敏感条目、
+读得最多的条目、知识库概览。窗口是**滚动**的（7/30/90 天），不是自然周月——
+自然月在月初跑几乎全空。
+
+> 「最强关系」标注为**当前值、不受窗口限制**：共现关系是派生数据，没有时间戳，
+> 假装它有增量就是编数字。
+
+**边界（不假装做到）**
+
+- 人名只覆盖「姓名 + 职务」；「张伟说他明天来」这类散落人名不抽。
+- 机构只覆盖带后缀的写法；「腾讯」不会自动合并到「腾讯科技有限公司」。
+- 相对时间（「上周」「三个月前」）不抽——没有基准日就是不猜。
+- 语义通道依赖写入时已存向量；没有向量的库该通道为空，不会静默退化成全库。
+- 回源审计能拦住**假引用**，拦不住「引用对但结论错」——后者仍需人核对。
+
+---
+
 ## 命令参考
 
 ```
@@ -658,6 +738,12 @@ dsai ui --no-browser         # 只打印 URL，不开浏览器
   summarize <引用>        查看某条数据的摘要
   mask <引用> [输出路径]   脱敏导出（身份证/手机号/银行卡等打码）
   analyze                 深度分析（跨条目关联，可解释报告，含血缘）
+  ask <问题> [--top-k N] [--no-llm]
+                          知识库问答（实体+关键词+语义混合召回；无模型时只检索）
+  entity extract|list|show|related|graph|correct|corrections
+                          实体抽取（组织/金额/日期/人名）与关系查询、人工纠正
+  review [--week|--month|--quarter] [--days N] [--out 路径.md]
+                          周期回顾（增量摘要，可导出 Markdown）
   insights                个性化洞察（主动建议，可回源）
   model update               按当前能力阶梯补齐模型（联网，过出站闸门）
   model list/status          模型清单与就绪状态
@@ -743,7 +829,7 @@ dsai ui --no-browser         # 只打印 URL，不开浏览器
 │   └── identity.json        # 加密身份（DID + Ed25519 私钥加密存储）
 ├── .meta/
 │   ├── vault.enc            # 保险箱元数据（加密）
-│   ├── index.db             # SQLite 索引（明文元数据：ref/分类/标签/摘要/访问计数/PII 类型/名称/类型/目录/出站策略/版本三列；含 egress_log 审计表、sync_tombstones 墓碑、sync_conflicts 冲突副本）
+│   ├── index.db             # SQLite 索引（明文元数据：ref/分类/标签/摘要/访问计数/PII 类型/名称/类型/目录/出站策略/版本三列；含 egress_log 审计表、sync_tombstones 墓碑、sync_conflicts 冲突副本、提炼层六表：entities / item_entities / item_refs / entity_corrections / entity_extracted / entity_exclusions）
 │   ├── acl.json             # 本地权限分级 ACL（所有者私有策略）
 │   ├── revocations.json     # 已撤销凭证注册表
 │   └── usage.json           # 凭证使用次数计数（lease 限次）

@@ -114,6 +114,22 @@ def _lease_guard(broker):
     return guard
 
 
+_KIND_LABELS = {"person": "人", "org": "组织", "money": "金额", "date": "日期"}
+
+
+def kind_label(value: str, reverse: bool = False) -> str:
+    """实体类别的中英互转；两向都不认识的返回空串（调用方自己判空）。"""
+    if not value:
+        return ""
+    v = value.strip()
+    if reverse:
+        for code, label in _KIND_LABELS.items():
+            if v in (code, label):
+                return code
+        return ""
+    return _KIND_LABELS.get(v, v)
+
+
 class DSAIOS:
     """数据主权 AI 操作系统 — 成长期"""
 
@@ -132,6 +148,8 @@ class DSAIOS:
         self._prompt = "dsai> "
         self._egress = None
         self._egress_note_shown = False
+        # 提炼层（v0.8.0）：实体库按需构造，没有 ask/entity 命令就不付这份成本
+        self._kb = None
         # 非交互执行时收集的结构化结果（多数命令返回 None，由文本兜底）
         self._banner_stream = sys.stdout if not self.opts.command else sys.stderr
 
@@ -508,6 +526,12 @@ class DSAIOS:
             return self._cmd_analyze()
         elif action == "insights":
             return self._cmd_insights()
+        elif action == "ask":
+            return self._cmd_ask(cmd)
+        elif action == "entity":
+            return self._cmd_entity(cmd)
+        elif action == "review":
+            return self._cmd_review(cmd)
         elif action == "export":
             return self._cmd_export(cmd)
         elif action == "egress":
@@ -572,6 +596,14 @@ class DSAIOS:
   llm status                   本地 LLM 能力阶梯状态（随数据量自动解锁）
   analyze                      深度分析（跨条目关联，可解释报告，含血缘）
   insights                     个性化洞察（主动建议，可回源）
+  ask <问题> [--top-k N] [--no-llm]
+                          知识库问答（语义+实体+关键词混合召回；无模型时只检索）
+  entity extract [--all] [--ref <引用>] [--dry-run]
+                          抽取实体（组织/金额/日期/人名强模式）
+  entity list|show|related|graph|correct|corrections
+                          实体列表 / 全貌 / 关联 / 关系图 / 人工纠正 / 纠正记录
+  review [--week|--month|--quarter] [--days N] [--out 路径.md]
+                          周期回顾（增量摘要，可导出 Markdown）
   stats                    数据统计
   export <引用> [路径]      单条导出（有原名则恢复原名）
   export --tree <目录> [--from /子目录]   按虚拟目录还原真实目录树
@@ -692,6 +724,19 @@ class DSAIOS:
         # 数据量变化后刷新 AI 能力阶梯（决策 #1：随数据量自动解锁）
         self._refresh_ai()
 
+        # 提炼层：入库即抽实体（规则，毫秒级）。不抽的话实体表永远是空壳，
+        # 「提炼」就得等用户想起手动补跑——那不是产品行为。
+        extracted = None
+        if "--no-extract" not in cmd:
+            try:
+                one = self._kbget().extract_ref(ref)
+                extracted = len(one.get("entities") or [])
+                if extracted:
+                    print(f"   🧩 识别 {extracted} 个实体"
+                          f"（dsai entity show <名称> 查看关联）")
+            except Exception:
+                extracted = None      # 抽取失败不影响入库结果
+
         return {
             "ref": ref,
             "name": doc_name,
@@ -704,6 +749,7 @@ class DSAIOS:
             "size": len(data),
             "pii": pii_types,
             "masked_ref": masked_ref,
+            "entities": extracted,
         }
 
 
@@ -1002,6 +1048,18 @@ class DSAIOS:
             for f in result["failed"][:10]:
                 print(f"   ❌ {f['src']}: {f['error']}")
 
+        # 提炼层：批量导入后补抽实体（只处理没有抽取足迹的条目）
+        extracted = None
+        if "--no-extract" not in cmd:
+            try:
+                summary = self._kbget().extract_missing()
+                extracted = summary["entities"]
+                if summary["extracted"]:
+                    print(f"   🧩 抽取实体：{summary['extracted']} 条条目，"
+                          f"{extracted} 个实体")
+            except Exception:
+                extracted = None
+
         return {
             "dry_run": False,
             "root": result["root"],
@@ -1014,6 +1072,7 @@ class DSAIOS:
             "elapsed": result["elapsed"],
             "rate": result["rate"],
             "items": result["imported"],
+            "entities": extracted,
         }
 
     def _print_import_plan(self, plan):
@@ -2582,6 +2641,373 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         text = analyzer.format_insights(insights)
         print("\n" + text)
         return insights
+
+    # ---- v0.8.0 提炼层：问答 / 实体 / 周期回顾 ----
+    #
+    # 三块能力都先有命令、再有视图（UI 走 /api/ask 调同一入口）。命令层不认识
+    # 规则细节，规则在 dsai.ai.kg / qa / review 里，这里只做参数解析与排版。
+
+    def _require_vault(self):
+        if self.udi is None:
+            raise auth_error("请先登录")
+
+    def _kbget(self):
+        """实体库懒加载：不用 ask/entity 的人不该为它付构造成本。"""
+        if self._kb is None:
+            from dsai.ai.kg import KnowledgeBase
+            self._kb = KnowledgeBase(self.vault)
+        return self._kb
+
+    @staticmethod
+    def _collect_flag(cmd, flag):
+        """收集可重复出现的 flag（``--add A --add B``）。"""
+        out = []
+        for i, tok in enumerate(cmd):
+            if tok == flag and i + 1 < len(cmd):
+                out.append(cmd[i + 1])
+            elif tok.startswith(flag + "="):
+                out.append(tok.split("=", 1)[1])
+        return out
+
+    def _cmd_ask(self, cmd):
+        """知识库问答：语义 + 实体 + 关键词混合召回；有模型才生成。"""
+        self._require_vault()
+        positionals = self._positionals(cmd, valued_flags=("--top-k",))
+        question = " ".join(positionals).strip()
+        if not question:
+            raise usage_error("用法: ask <问题> [--top-k N] [--no-llm]",
+                              hint='例：dsai ask "腾讯那份合同的金额是多少"')
+        raw_k = self._flag_value(cmd, "--top-k", "8") or "8"
+        try:
+            top_k = int(raw_k)
+        except ValueError:
+            raise usage_error(f"--top-k 需要整数: {raw_k}")
+        if not 1 <= top_k <= 50:
+            raise usage_error("--top-k 取值 1-50")
+
+        from dsai.ai.qa import AskEngine
+
+        engine = AskEngine(self.vault, llm=self.ai, embedder=self.embedder,
+                           kb=self._kbget(), top_k=top_k)
+        result = engine.ask(question, top_k=top_k,
+                            allow_llm=("--no-llm" not in cmd))
+        if not result.get("ok"):
+            raise not_found(result.get("note") or "无法回答这个问题",
+                            hint="先导入一些数据：dsai import <目录>")
+        self._print_ask(result)
+        return result
+
+    def _print_ask(self, r):
+        print()
+        if r["mode"] == "generated":
+            print(f"💡 {r['answer']}\n")
+            if r["claims"]:
+                print("   依据：")
+                for c in r["claims"]:
+                    srcs = ", ".join(x[:8] for x in c["refs"])
+                    print(f"   · {c['text'][:80]}  ← {srcs}")
+                print()
+        else:
+            print("📚 检索结果（本机无生成模型，未生成任何文字）：")
+            print("")
+            print(r["digest"] or "   （没有匹配的条目）")
+            print("")
+
+        for w in r["warnings"]:
+            print(f"   ⚠️  {w}")
+
+        if r["evidence"]:
+            print(f"   证据 {len(r['evidence'])} 条：")
+            for ev in r["evidence"]:
+                ch = "/".join(ev["channels"])
+                print(f"   [{ev['ref8']}] {ev['name'] or '(未命名)'}"
+                      f"  {ev['path']}  ← {ch}")
+            print("")
+
+    # ---- entity ----
+
+    def _cmd_entity(self, cmd):
+        self._require_vault()
+        if len(cmd) < 2:
+            self._entity_help()
+            return None
+        sub = cmd[1].lower()
+        # 子命令保留在首位：``_positionals`` 一律跳过 cmd[0]，传 ``cmd[2:]``
+        # 会把真正的第一个位置参数也一起跳过。
+        rest = cmd[1:]
+
+        if sub == "extract":
+            return self._entity_extract(rest)
+        if sub in ("list", "ls"):
+            return self._entity_list(rest)
+        if sub in ("show", "info"):
+            return self._entity_show(rest)
+        if sub in ("related", "rel"):
+            return self._entity_related(rest)
+        if sub == "graph":
+            return self._entity_graph(rest)
+        if sub in ("correct", "fix"):
+            return self._entity_correct(rest)
+        if sub in ("corrections", "log"):
+            return self._entity_corrections(rest)
+        raise usage_error(f"未知 entity 子命令: {sub}",
+                          hint="extract / list / show / related / graph / correct / corrections")
+
+    def _entity_help(self):
+        print("""
+实体与关系（提炼层）：
+  entity extract [--all] [--ref <引用>] [--dry-run]
+                          抽取实体（默认只补未抽取的条目，--all 全量重抽）
+  entity list [--kind 人|组织|金额|日期] [--limit N]
+                          列出实体（按关联条目数排序）
+  entity show <名称> [--kind K] [--limit N]
+                          一个实体的全貌：提及它的条目 + 共现实体 + 显式引用
+  entity related <名称> [--limit N]      与它最常一起出现的实体
+  entity graph [--limit N] [--min-shared N]   全局最强共现关系
+  entity correct <引用> [--add 名称[:类别]] [--remove 名称] [--note 说明]
+                          人工纠正（加/删关系，全部留痕；删过的不会被重抽加回）
+  entity corrections [--limit N]          查看纠正记录
+""")
+
+    def _entity_extract(self, rest):
+        kb = self._kbget()
+        dry = "--dry-run" in rest
+        raw_limit = self._flag_value(rest, "--limit", "") or ""
+        limit = int(raw_limit) if raw_limit.isdigit() else None
+
+        if "--ref" in rest or any(t.startswith("--ref=") for t in rest):
+            ref_arg = self._flag_value(rest, "--ref", "") or ""
+            ref = self._resolve_ref(ref_arg) if ref_arg else None
+            if ref is None:
+                raise not_found(f"数据不存在: {ref_arg}")
+            one = kb.extract_ref(ref, dry_run=dry)
+            if dry:
+                print(f"\n引用: {ref[:16]}...")
+                print("  " + ("、".join(
+                    f"{e['name']}({kind_label(e['kind'])})"
+                    for e in one["entities"]) or "（未识别到实体）"))
+            else:
+                print(f"\n✅ 已抽取: {ref[:16]}...  "
+                      f"实体 {one.get('linked', 0)} 个，显式引用 {len(one.get('refs') or [])} 个")
+                if one.get("dangling_refs"):
+                    print(f"   ⚠️  {one['dangling_refs']} 处引用指向不存在的条目，已跳过")
+            return one
+
+        if "--all" in rest:
+            refs = [it["ref"] for it in self.vault.query()]
+            results = [kb.extract_ref(r, dry_run=dry) for r in refs]
+            summary = {
+                "scanned": len(refs),
+                "extracted": sum(1 for r in results if r.get("reason") == "extracted"),
+                "skipped_non_text": sum(
+                    1 for r in results if r.get("reason") == "not_textual"),
+                "entities": sum(len(r.get("entities") or []) for r in results),
+                "dry_run": dry,
+            }
+            if not dry:
+                self.vault.prune_orphan_entities()
+        else:
+            summary = kb.extract_missing(limit=limit, dry_run=dry)
+
+        stats = self.vault.entity_stats()
+        print(f"\n🧩 抽取{'预演' if dry else '完成'}：扫描 {summary['scanned']} 条，"
+              f"识别 {summary['entities']} 个实体"
+              + (f"，跳过非文本 {summary['skipped_non_text']} 条"
+                 if summary["skipped_non_text"] else ""))
+        if dry:
+            for row in summary.get("details") or []:
+                if row.get("entities"):
+                    names = "、".join(f"{e['name']}" for e in row["entities"])
+                    print(f"   {row['ref'][:8]}: {names}")
+        else:
+            kinds = "、".join(f"{kind_label(k)} {v}"
+                             for k, v in stats["by_kind"].items())
+            print(f"   实体库：{stats['entities']} 个（{kinds or '空'}），"
+                  f"关系 {stats['links']} 条")
+        summary["stats"] = stats
+        return summary
+
+    def _entity_list(self, rest):
+        kind = self._kind_arg(self._flag_value(rest, "--kind", "") or "")
+        raw = self._flag_value(rest, "--limit", "50") or "50"
+        limit = int(raw) if raw.isdigit() else 50
+        rows = self.vault.list_entities(kind=kind, limit=limit)
+        stats = self.vault.entity_stats()
+        print(f"\n🧩 实体 {stats['entities']} 个 / 关系 {stats['links']} 条"
+              f"（人工 {stats['manual_links']}）"
+              + (f" / 纠正 {stats['corrections']} 次" if stats["corrections"] else ""))
+        if not rows:
+            print("   （还没有实体，先跑 dsai entity extract）")
+        for ent in rows:
+            print(f"   {kind_label(ent['kind']):<4} {ent['name']:<24} "
+                  f"{ent['item_count']} 条")
+        return {"entities": rows, "stats": stats}
+
+    def _entity_show(self, rest):
+        if not rest:
+            raise usage_error("用法: entity show <名称>")
+        name = self._positionals(rest, valued_flags=("--kind", "--limit"))[0]
+        kind = self._kind_arg(self._flag_value(rest, "--kind", "") or "")
+        raw = self._flag_value(rest, "--limit", "50") or "50"
+        limit = int(raw) if raw.isdigit() else 50
+        res = self._kbget().show(name, kind=kind, limit=limit)
+        if not res.get("ok"):
+            if res.get("reason") == "ambiguous":
+                msg = "、".join(f"{c['name']}({kind_label(c['kind'])})"
+                               for c in res["candidates"])
+                raise usage_error(f"实体名有歧义：{msg}", hint="用 --kind 指定类别")
+            raise not_found(f"未找到实体: {name}", hint="先跑 dsai entity extract")
+        ent = res["entity"]
+        print(f"\n🧩 {ent['name']}  （{kind_label(ent['kind'])}，"
+              f"{res['item_count']} 条）")
+        if res["items"]:
+            print("\n   提及它的条目：")
+            for it in res["items"]:
+                mark = "✎" if it.get("source") == "manual" else " "
+                print(f"  {mark} [{it['ref'][:8]}] {it['name'] or '(未命名)'}"
+                      f"  {it['path']}  {it['created'][:10]}")
+        if res["related"]:
+            print("\n   常一起出现：")
+            for r in res["related"]:
+                print(f"   · {r['name']}（{kind_label(r['kind'])}）"
+                      f"  共同条目 {r['shared']}")
+        if res["out_refs"]:
+            print("\n   它引用了：")
+            for r in res["out_refs"]:
+                print(f"   · {(r['from_name'] or r['from'][:8])} → {r['to'][:8]}")
+        if res["in_refs"]:
+            print("\n   引用它的：")
+            for r in res["in_refs"]:
+                print(f"   · {r['from'][:8]} → {(r['to_name'] or r['to'][:8])}")
+        print()
+        return res
+
+    def _entity_related(self, rest):
+        if not rest:
+            raise usage_error("用法: entity related <名称>")
+        name = self._positionals(rest, valued_flags=("--kind", "--limit"))[0]
+        kind = self._kind_arg(self._flag_value(rest, "--kind", "") or "")
+        raw = self._flag_value(rest, "--limit", "10") or "10"
+        limit = int(raw) if raw.isdigit() else 10
+        res = self._kbget().related(name, kind=kind, limit=limit)
+        if not res.get("ok"):
+            if res.get("reason") == "ambiguous":
+                msg = "、".join(c["name"] for c in res["candidates"])
+                raise usage_error(f"实体名有歧义：{msg}", hint="用 --kind 指定类别")
+            raise not_found(f"未找到实体: {name}")
+        print(f"\n🧩 {res['entity']['name']} 的关联实体：")
+        if not res["related"]:
+            print("   （没有共现实体——这条数据可能只被提及一次）")
+        for r in res["related"]:
+            print(f"   · {r['name']}（{kind_label(r['kind'])}）共同条目 {r['shared']}")
+        print()
+        return res
+
+    def _entity_graph(self, rest):
+        raw = self._flag_value(rest, "--limit", "20") or "20"
+        limit = int(raw) if raw.isdigit() else 20
+        raw_min = self._flag_value(rest, "--min-shared", "2") or "2"
+        min_shared = int(raw_min) if raw_min.isdigit() else 2
+        rows = self._kbget().graph(limit=limit, min_shared=min_shared)
+        print(f"\n🕸️  共现关系（≥{min_shared} 条共同条目）：")
+        if not rows:
+            print("   （没有达到阈值的关系；可用 --min-shared 1 放宽）")
+        for r in rows:
+            print(f"   {r['a']['name']}（{kind_label(r['a']['kind'])}）"
+                  f" ⟷ {r['b']['name']}（{kind_label(r['b']['kind'])}）"
+                  f"  {r['shared']} 条")
+        print()
+        return {"relations": rows, "min_shared": min_shared}
+
+    def _entity_correct(self, rest):
+        if not rest:
+            raise usage_error("用法: entity correct <引用> --add 名称[:类别] [--remove 名称]")
+        ref_arg = self._positionals(rest, valued_flags=("--add", "--remove", "--note"))[0]
+        ref = self._resolve_ref(ref_arg)
+        if ref is None:
+            raise not_found(f"数据不存在: {ref_arg}")
+        adds = self._collect_flag(rest, "--add")
+        removes = self._collect_flag(rest, "--remove")
+        note = self._flag_value(rest, "--note", "") or ""
+        if not adds and not removes:
+            raise usage_error("至少给一个 --add 或 --remove")
+
+        res = self._kbget().correct(ref, add=adds, remove=removes, note=note)
+        print(f"\n✎ 已纠正 {ref[:16]}...")
+        for a in res["added"]:
+            print(f"   + {a['name']}（{kind_label(a['kind'])}）")
+        for r in res["removed"]:
+            print(f"   - {r['name']}（{kind_label(r['kind'])}）")
+        for e in res["errors"]:
+            print(f"   ⚠️  {e}")
+        if note:
+            print(f"   备注：{note}")
+        print("   （已留痕，可用 dsai entity corrections 查看）")
+        return res
+
+    def _entity_corrections(self, rest):
+        raw = self._flag_value(rest, "--limit", "50") or "50"
+        limit = int(raw) if raw.isdigit() else 50
+        rows = self.vault.list_corrections(limit=limit)
+        print(f"\n📝 纠正记录 {len(rows)} 条：")
+        if not rows:
+            print("   （暂无）")
+        for r in rows:
+            d = r.get("detail") or {}
+            action = "＋" if r["action"] == "add" else "－"
+            print(f"   {action} {d.get('name', '?')}（{kind_label(d.get('kind', ''))}）"
+                  f"  ref {str(r['ref'])[:8]}  {r['ts']}"
+                  + (f"  「{d.get('note')}」" if d.get("note") else ""))
+        print()
+        return {"corrections": rows}
+
+    @staticmethod
+    def _kind_arg(value: str):
+        if not value:
+            return None
+        v = value.strip()
+        return kind_label(v, reverse=True) or (v if v in
+                                                    ("person", "org", "money", "date")
+                                                    else None)
+
+    # ---- review ----
+
+    def _cmd_review(self, cmd):
+        """周期回顾：一段时间内的增量摘要，可导出 Markdown。"""
+        self._require_vault()
+        from dsai.ai.review import ReviewBuilder
+
+        period = "week"
+        if "--month" in cmd:
+            period = "month"
+        elif "--quarter" in cmd:
+            period = "quarter"
+
+        raw_days = self._flag_value(cmd, "--days", "") or ""
+        days = int(raw_days) if raw_days.isdigit() else None
+        if days is not None:
+            period = f"{days}d"
+
+        builder = ReviewBuilder(self.vault, kb=self._kbget())
+        report = builder.build(period=period, days=days)
+        md = builder.to_markdown(report)
+
+        out = self._flag_value(cmd, "--out", "") or ""
+        if out:
+            target = Path(out).expanduser()
+            if target.parent and not target.parent.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(md, encoding="utf-8")
+            print(f"\n📄 已导出：{target}")
+            print(f"   窗口 {report['start']} → {report['end']}，"
+                  f"新增 {report['added']} 条")
+        else:
+            print("\n" + md)
+
+        result = dict(report)
+        result["out"] = str(out) if out else ""
+        result["markdown_chars"] = len(md)
+        return result
 
 
     def _cmd_classify(self, cmd):
