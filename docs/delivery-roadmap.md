@@ -1,6 +1,6 @@
 # DSAI-OS 下一步规划：目录 · 文件操作 · 图形化 · 数据交互 · 同步 · 模型
 
-> 版本：V2.6　|　状态：v0.5.2 已发布；**v0.6.0 M1–M4 全部完成**（F1–F7），版本号待 M5 收尾后统一 bump　|　日期：2026-12-07
+> 版本：V2.7　|　状态：**v0.6.0 已发布**（M1–M5 完成，F1–F7 全部落地）　|　日期：2026-12-07
 
 ---
 
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 变更内容 | 章节定位 |
 |---|---|---|---|
+| V2.7 | 2026-12-07 | **M5 发布收尾**：版本号 bump 到 `0.6.0`（`__init__.py` / `setup.py` / README / SECURITY）；三平台二进制由 tag 触发 CI 构建；Release 附 `dsai-models-zh-lite.zip`（bge-small-zh）与 `dsai-models-qwen05.zip`（qwen2.5-0.5b）两个官方离线包 + `SHA256SUMS`；发布说明写明三处契约变更（`--offline model update` 退出 1→6、`rm` 写墓碑、`export` 恢复原名）与两处诚实边界（M3 无凭证层、模型 sha256 未逐文件固定） | 5.10 / 11 |
 | V2.6 | 2026-12-07 | **M4/F6–F7 落地**。F6：`model export` / `model import`（zip 或目录，`MANIFEST.json` + `MANIFEST.sha256`，先校验后落盘、拒绝 `../` 穿越、`sha256sum -c` 可独立复核，全程不出站）；注册表支持 `sha256` 字段（声明即强制，尚未逐文件填写）。F7：`items` 补 `rev`/`updated_at`/`origin_device`，新增 `sync_tombstones` / `sync_conflicts`；新增 `dsai/core/sync_merge.py`（纯函数合并规则，push/pull 共用）；`rm` 销毁时写同步墓碑，删除随清单跨设备传播；**修掉 M2 遗留缺陷**——`_insert_item` 未写 `name`/`mime`/`path`，pull 后文件名与目录丢失。三处与规划不同的实现已据实记录（§3.5/§3.6 注记） | 3.5 / 3.6 / 5.1 / 5.9 / 10 / 11 |
 | V2.5 | 2026-12-06 | **M3/F5 落地**：`items` 补 `egress_policy`（open/gated/never，按分类回填，`never` 不由迁移自动给）；新增 `dsai/core/egress.py`（策略判定 + `egress_log`，日志只存 `HMAC(master_key, ref)` 摘要、不含明文 ref）；三动作收编——`export` 单条/批量（批量跳过 never 并报出，全跳过才整体拒绝）、`sync push`（never 档不上传、不进清单、撤回历史密文）、`model update`（域名白名单在发请求前回调校验，拒绝不触发镜像回退）；退出码新增 **6 = 策略拒绝**。**诚实边界**：M3 无凭证层，`gated` 放行但日志 `enforced=0` / `E_OK_UNENFORCED`，不宣称「无凭证不放行」已成立 | 3.4 / 5.1 / 5.3 / 5.8 / 10 |
 | V2.4 | 2026-12-06 | **M2/F2–F4 落地**：`items` 补 `name`/`mime`/`path` 三列（幂等迁移，旧条目回填 `/`）；新增 `vpath.py`（路径规范化，拒绝 `..` 穿越与超深）与 `dirs` 表（容纳空目录）；`import` 递归 + 内容指纹去重 + dry-run 报告，1000 文件 24.5s、二次新增 0；`ls` 改目录视图（裸词仍按 schema 兼容）、新增 `mkdir`/`mv`/`paths`；`export --tree`/`--flat`、`get --out` 恢复原名。实测修正 `mv` 语义：目标不存在时是「改名 + 移动」，不是「搬进同名子目录」 | 3.1 / 3.2 / 5.1 / 5.7 |
@@ -383,7 +384,7 @@ A push -> blocked=True   reason=stale        <- 拦住了
 | 版本 | 主题 | 核心交付 |
 |---|---|---|
 | **v0.5.2** | 止血 ✅ **已发布** | 同步拒绝跨设备覆盖：默认不删远端、并集写清单、版本向量不倒退、状态报设备与条数；消亡期改精确销毁 |
-| **v0.6.0** | 地基 | **M1 ✅** 非交互入口（F1）／**M2 ✅** 元数据三列 + 批量导入 + 虚拟目录（F2–F4）／**M3 ✅** 出站策略字段与最小收编（F5）／**M4 ✅** 同步合并语义 + 模型离线包（F6–F7） |
+| **v0.6.0** | 地基 ✅ **已发布** | **M1 ✅** 非交互入口（F1）／**M2 ✅** 元数据三列 + 批量导入 + 虚拟目录（F2–F4）／**M3 ✅** 出站策略字段与最小收编（F5）／**M4 ✅** 同步合并语义 + 模型离线包（F6–F7）／**M5 ✅** 收尾（bump 三平台二进制、官方离线包、发布说明） |
 | **v0.7.0** | 门面 | 本地 Web UI v1（只读：目录树 / 搜索 / 时间线 / 详情） |
 | **v0.8.0** | 提炼 | 知识库问答（RAG）+ 实体与关系 + 周期回顾 |
 | **v0.9.0** | 闸门与协议 | `EgressGate` 完整实现 + 双身份闭环 + bundle 规范 |
@@ -535,7 +536,28 @@ dsai --version / --help
 | `sync gc` | 墓碑覆盖且无条目的本地密文文件在此清理。`rm` 本身是即时密码学销毁，不会留下孤儿；孤儿只出现在「别的设备删了、本机 pull 落地」的路径 | 可加定时化（automation） |
 | 离线包 | `ModelStore.export_package` / `import_package`；`MANIFEST.json` + `MANIFEST.sha256`；先落临时文件、全量校验后 `replace`；拒绝 `../` 与绝对路径；未知模型前向兼容（导入但不宣称可用） | 权重上游哈希固定（填 `MODEL_REGISTRY[*].files[*].sha256`） |
 | 修掉的旧缺陷 | `NetworkSync._insert_item` 自 M2 起漏写 `name`/`mime`/`path`，导致 pull 回来的条目「有内容、没名字、全在根目录」。M4 改为统一走 `vault.apply_meta`，并加回归测试 | — |
-| 版本号 | 仍是 `0.5.2`。M4 只补能力，不做发布；bump 与三平台二进制留给收尾里程碑 | v0.6.0 发布时统一 bump |
+| 版本号 | **已 bump 到 `0.6.0`**（M5 收尾）。M1–M4 期间刻意停在 `0.5.2`，避免文档宣称的能力超前于实际代码 | — |
+
+---
+
+### 5.10 M5 发布收尾（v0.6.0）
+
+| 项 | 内容 |
+|---|---|
+| 版本号 | `0.5.2 → 0.6.0`，改 5 处：`dsai/__init__.py`、`setup.py`、README（框 / 首次运行示例 / 结尾）、`SECURITY.md`。Banner、`--version`、`debug --system-info` 都读 `__version__`，无第二份版本源 |
+| 三平台二进制 | tag `v0.6.0` 触发 `.github/workflows/build.yml`，PyInstaller 6.22.3 + Python 3.13 + `requirements-lock.txt`；产出 `dsai-windows-x64.exe` / `dsai-macos-arm64` / `dsai-linux-x64` |
+| 官方离线包 | `model export` 生成：`dsai-models-zh-lite.zip`（bge-small-zh，96 MB，语义搜索基线）、`dsai-models-qwen05.zip`（qwen2.5-0.5b，1.0 GB，L1/L2 轻量神经档）。附 `SHA256SUMS` 供 `sha256sum -c` 校验 |
+| 发布说明 | `docs/release-notes-v0.6.0.md`，同时作为 Release 正文 |
+| 未附带 | `qwen2.5-1.5b` / `qwen2.5-7b` 权重（本地未就绪，不伪造资产）；需要者用 `model update` 或自行 `model export` |
+
+**升级须知（契约变更，脚本要跟着改）**
+
+| 变更 | 旧行为 | 新行为 |
+|---|---|---|
+| `--offline model update` | 退出 1（通用错误） | 退出 **6**（策略拒绝，`E_OFFLINE`），提示改用 `model import` |
+| `rm` | 只删本地密文 | 仍即时销毁，但**额外写同步墓碑**，删除随 `sync push` 传播到其他设备 |
+| `export` 产物名 | 一律 `export_<ref8>.bin` | 有 `name` 时恢复原名与扩展名；旧条目仍退回 `export_<ref8>.bin` |
+| 数据库迁移 | — | `items` 增 `name/mime/path/egress_policy/rev/updated_at/origin_device`，自动幂等迁移，旧条目 `rev=1`、`updated_at=created`、`path=/`、`egress_policy` 按分类回填 |
 
 ---
 
