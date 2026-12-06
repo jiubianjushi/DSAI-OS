@@ -400,9 +400,14 @@ dsai> sync pull --remote /mnt/network-drive/dsai
   trade broker demo [--type lease|copy] [--purpose X] [--ttl H] [--limit N]  交易编排器演示（合规→挂牌→撮合→清算→交付全闭环）
   trade fed demo           联邦学习演示（横向 FedAvg，数据不出本地 + 联合建模授权校验）
 
-消亡（冷数据识别 + 不可逆销毁，遗忘权）
+消亡（冷数据识别 / 遗忘建议 / 冷归档 / 不可逆销毁，遗忘权）
   oblivion scan              扫描冷数据（连续 180 天未访问）
   oblivion mark <引用>       标记冷数据（进入 cold 态）
+  oblivion suggest           遗忘建议（冷数据 + 低价值 + 无活跃授权，可追溯）
+  oblivion archive <引用> [--yes]  冷归档（密文打包，本地+网络冷存储，须 --yes）
+  oblivion restore <引用> [--yes]  从归档恢复（须 --yes）
+  oblivion archives          列出冷归档
+  oblivion obliterate <引用> [--reason 理由] [--yes]  端到端遗忘（清理依赖 + 不可逆销毁）
   oblivion destroy <引用> [--reason 理由] [--yes]  不可逆销毁（高风险，须 --yes 二次确认）
   oblivion tombstones [条数] 查看删除审计（指纹留痕，不存原文）
 
@@ -480,7 +485,7 @@ dsai> sync pull --remote /mnt/network-drive/dsai
 ```
 种子期 ──────► 成长期 ──────► 成熟期 ──────► 自愈期 ──────► 交易期 ──────► 消亡期
 v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
-(已完成)      (已完成)      (已完成)      (已完成)      (已完成)      (实现中)
+(已完成)      (已完成)      (已完成)      (已完成)      (已完成)      (已完成)
 
 各阶段 AI 角色随数据增长而增强：
   🌱 规则分类      🌿 摘要/标签/去重/审计/监控   🌳 本地 LLM/语义搜索/深度分析
@@ -489,7 +494,7 @@ v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
   → 成熟期：本地 LLM、语义搜索、深度分析、安全评估常态化、网络双活（见 docs/maturity-phase-boundary.md）
   → 自愈期（成熟期二期）：存储一致性自检、同步失败自恢复、规则化自主执行（见 docs/self-healing-phase-boundary.md）
   → 交易期：中心化市场平台、隐私计算、授权凭证/脱敏副本交易（见 docs/trading-phase-boundary.md）
-  → 消亡期：冷数据识别、遗忘建议、不可逆销毁（见 docs/extinction-phase-boundary.md）
+  → 消亡期：冷数据识别、遗忘建议、冷归档、不可逆销毁（见 docs/extinction-phase-boundary.md）
 ```
 
 ---

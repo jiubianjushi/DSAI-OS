@@ -37,7 +37,13 @@ from dsai.trading.compliance import ComplianceReviewer
 from dsai.trading.market import Order, MarketPlatform
 from dsai.trading.federated import LinearModel, FedClient, FedServer
 from dsai.trading.broker import TradeBroker
-from dsai.extinction import LifecycleStage, Shredder, STAGE_COLD
+from dsai.extinction import (
+    LifecycleStage,
+    Shredder,
+    ColdArchive,
+    Oblivion,
+    STAGE_COLD,
+)
 from dsai.ai.llm import LocalLLM
 from dsai.ai.embedding import LocalEmbedder
 from dsai.ai.model_store import ModelStore
@@ -1725,6 +1731,16 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
             self._oblivion_scan()
         elif sub == "mark":
             self._oblivion_mark(cmd[2:])
+        elif sub == "suggest":
+            self._oblivion_suggest()
+        elif sub == "archive":
+            self._oblivion_archive(cmd[2:])
+        elif sub == "restore":
+            self._oblivion_restore(cmd[2:])
+        elif sub == "archives":
+            self._oblivion_archives()
+        elif sub == "obliterate":
+            self._oblivion_obliterate(cmd[2:])
         elif sub == "destroy":
             self._oblivion_destroy(cmd[2:])
         elif sub == "tombstones":
@@ -1734,9 +1750,15 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
 
     def _oblivion_help(self):
         print("""
-oblivion 用法（消亡期 — 冷数据识别 + 不可逆销毁，遗忘权）：
+oblivion 用法（消亡期 — 冷数据识别/遗忘建议/冷归档/不可逆销毁，遗忘权）：
   oblivion scan              扫描冷数据（连续 180 天未访问）
   oblivion mark <引用>       标记冷数据（进入 cold 态）
+  oblivion suggest           遗忘建议（冷数据 + 低价值 + 无活跃授权，可追溯）
+  oblivion archive <引用> [--yes]   冷归档（密文打包，本地+网络冷存储，须 --yes）
+  oblivion restore <引用> [--yes]   从归档恢复（须 --yes）
+  oblivion archives          列出冷归档
+  oblivion obliterate <引用> [--reason 理由] [--yes]
+                            端到端遗忘（清理依赖 + 不可逆销毁，须 --yes）
   oblivion destroy <引用> [--reason 理由] [--yes]
                             不可逆销毁（高风险，须 --yes 二次确认）
   oblivion tombstones [条数] 查看删除审计（指纹留痕，不存原文）
@@ -1766,6 +1788,99 @@ oblivion 用法（消亡期 — 冷数据识别 + 不可逆销毁，遗忘权）
             print(f"❌ {e}")
             return
         print(f"✅ 已标记冷数据 {args[0][:16]}…")
+
+    def _oblivion_suggest(self):
+        ob = Oblivion(self.vault)
+        lm = self._broker().lease_manager
+        suggestions = ob.suggest(lease_manager=lm)
+        print("\n💡 遗忘建议（冷数据 + 低价值 + 无活跃授权，来源可追溯）")
+        if not suggestions:
+            print("   ✅ 无可遗忘建议")
+            return
+        for s in suggestions:
+            print(f"   🧊 {s['ref'][:16]}…  [{s['schema']}] "
+                  f"{s['classification']} 得分={s['score']}")
+            for r in s["reasons"]:
+                print(f"       · {r}")
+        print(f"\n   共 {len(suggestions)} 条，可 oblivion obliterate <引用> --yes 遗忘")
+
+    def _oblivion_archive(self, args):
+        if not args:
+            print("用法: oblivion archive <引用> [--yes]")
+            return
+        ref = args[0]
+        if "--yes" not in args:
+            print(f"⚠️  冷归档 {ref[:16]}… 将把密文打包移出活跃存储（可恢复）")
+            print("   确认请追加 --yes 再次执行")
+            return
+        ca = ColdArchive(self.vault)
+        try:
+            r = ca.archive(ref, authorized=True)
+        except (PermissionError, KeyError, RuntimeError) as e:
+            print(f"❌ {e}")
+            return
+        print(f"📦 已冷归档 {ref[:16]}…（本地+网络冷存储，checksum={r['checksum'][:16]}…）")
+        print(f"   可 oblivion restore {ref[:16]}… --yes 恢复")
+
+    def _oblivion_restore(self, args):
+        if not args:
+            print("用法: oblivion restore <引用> [--yes]")
+            return
+        ref = args[0]
+        if "--yes" not in args:
+            print(f"⚠️  从归档恢复 {ref[:16]}…（校验 checksum 后解密恢复）")
+            print("   确认请追加 --yes 再次执行")
+            return
+        ca = ColdArchive(self.vault)
+        try:
+            r = ca.restore(ref, authorized=True)
+        except (PermissionError, KeyError, ValueError) as e:
+            print(f"❌ {e}")
+            return
+        print(f"♻️  已从归档恢复 {ref[:16]}…（回到 active）")
+
+    def _oblivion_archives(self):
+        ca = ColdArchive(self.vault)
+        archives = ca.list_archives()
+        if not archives:
+            print("\n（暂无冷归档）")
+            return
+        print(f"\n📦 冷归档（共 {len(archives)} 份）")
+        for a in archives:
+            print(f"   {a['ref'][:16]}…  checksum={a['checksum'][:16]}…")
+
+    def _oblivion_obliterate(self, args):
+        if not args:
+            print("用法: oblivion obliterate <引用> [--reason 理由] [--yes]")
+            return
+        ref = args[0]
+        reason = ""
+        confirmed = "--yes" in args
+        for i, a in enumerate(args):
+            if a == "--reason":
+                if i + 1 < len(args):
+                    reason = args[i + 1]
+            elif a.startswith("--reason="):
+                reason = a.split("=", 1)[1]
+
+        if not confirmed:
+            print(f"⚠️  端到端遗忘 {ref[:16]}… 将撤销授权+下架挂牌并不可逆销毁！")
+            print("   确认请追加 --yes 再次执行（二次确认）")
+            return
+
+        ob = Oblivion(self.vault)
+        lm = self._broker().lease_manager
+        try:
+            r = ob.obliterate(ref, reason=reason, authorized=True,
+                              lease_manager=lm)
+        except (PermissionError, KeyError, ValueError, RuntimeError) as e:
+            print(f"❌ {e}")
+            return
+        deps = r["dependencies"]
+        print(f"🗑️  已遗忘 {ref[:16]}…（撤销 {len(deps['revoked_leases'])} 张凭证、"
+              f"下架 {len(deps['cancelled_listings'])} 个挂牌）")
+        if r.get("tombstone") and r["tombstone"].get("fingerprint"):
+            print(f"   审计指纹: {r['tombstone']['fingerprint'][:24]}…")
 
     def _oblivion_destroy(self, args):
         if not args:
