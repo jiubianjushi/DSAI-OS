@@ -443,6 +443,93 @@ def main():
                             f"{type(e).__name__}: {e}"))
             print(f"[FAIL] 提炼层       提炼层整体                 {type(e).__name__}: {e}")
 
+        # ---- 闸门协议层：凭证 / 三端口 / bundle（v0.9.0）----
+        try:
+            remote_g = tmp / "gate-remote"
+            denied_code = None
+            try:
+                app._cmd_sync(["sync", "push", "--remote", str(remote_g)])
+            except Exception as e:
+                denied_code = getattr(e, "code", type(e).__name__)
+            ok = denied_code == "E_NO_CAP"
+            results.append(("PASS" if ok else "FAIL", "闸门层", "无凭证拒绝",
+                            "" if ok else str(denied_code)))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'闸门层':12} {'无凭证拒绝':32} "
+                  f"{'' if ok else denied_code}")
+
+            cap = app.gate.issue_device_cap(app.identity, ttl_hours=1) \
+                if hasattr(app.gate, "issue_device_cap") else None
+            ok = cap is not None and app.gate.load_device_cap() is not None
+            results.append(("PASS" if ok else "FAIL", "闸门层", "设备凭证签发"))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'闸门层':12} {'设备凭证签发':32}")
+
+            app._cmd_sync(["sync", "push", "--remote", str(remote_g)])
+            rows = [r for r in app.gate.entries(20)
+                    if r["action"] == "sync_push" and r["decision"] == "allow"]
+            ok = bool(rows) and rows[0]["cap_id"] and rows[0]["enforced"]
+            results.append(("PASS" if ok else "FAIL", "闸门层", "放行留痕",
+                            "" if ok else "no allow row"))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'闸门层':12} {'放行留痕':32} "
+                  f"cap_id={bool(rows and rows[0]['cap_id'])}")
+
+            # 双身份 bundle：A（本机）→ B（临时身份），B 侧入站隔离落库
+            from dsai.core.identity import SovereignIdentity as _SID
+            from dsai.core.ports import IngressPort as _Ing, InternalPort as _Int
+            from dsai.core.udi import UDI as _UDI3
+            from dsai.core.vault import DataVault as _V3
+            from dsai.trading.bundle import export_bundle as _exp, import_bundle as _imp
+
+            peer = _SID(str(tmp / "peer-ident"))
+            peer.register("pw-peer-smoke9")
+            src_ref = list(app.vault.query())[0]["ref"]
+            src_meta = app.vault.get_meta(src_ref) or {}
+            body = app.vault.get(src_ref)[:800]
+            bout = tmp / "smoke-bundle"
+            _exp(bout, [{"ref8": src_ref[:8], "name": src_meta.get("name") or "x.txt",
+                         "mime": "text/plain", "path": "/", "summary": "smoke",
+                         "data": body,
+                         "proof": {"mode": "text", "pii_masked": 0, "pii_types": [],
+                                   "reversible": True, "risk_level": "medium"}}],
+                 sender_did=app.identity.did, recipient_did=peer.did,
+                 master_key=app.identity.get_master_key(),
+                 license_terms={"purpose": "analysis", "no_reshare": True})
+            from dsai.trading.bundle import inspect_bundle as _insp
+            ok = _insp(bout)["sums_ok"]
+            results.append(("PASS" if ok else "FAIL", "闸门层", "bundle 摘要校验"))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'闸门层':12} {'bundle 摘要校验':32}")
+
+            res = _imp(bout, peer.get_master_key(), peer.did)
+            pv = _V3(tmp / "peer-vault", peer.get_master_key())
+            pi = _UDI3(pv)
+            ing = _Ing(pv, _Int(pi), local_did=peer.did)
+            written = ing.accept(res["envelope"], res["payloads"])
+            meta_b = pv.get_meta(written[0]["ref"])
+            ok = (meta_b["path"].startswith("/ingress/")
+                  and meta_b["classification"] == "shared"
+                  and meta_b["egress_policy"] == "gated"
+                  and pi.read(written[0]["ref"]) == body)
+            results.append(("PASS" if ok else "FAIL", "闸门层", "双身份入站隔离",
+                            "" if ok else str(meta_b.get("path"))))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'闸门层':12} "
+                  f"{'双身份入站隔离':32} {meta_b.get('path')}")
+
+            # 撤销后立刻失效
+            app._egress_cap(["revoke", cap.id()])
+            revoked_code = None
+            try:
+                app._cmd_sync(["sync", "push", "--remote", str(remote_g)])
+            except Exception as e:
+                revoked_code = getattr(e, "code", type(e).__name__)
+            ok = revoked_code == "E_CAP_REVOKED"
+            results.append(("PASS" if ok else "FAIL", "闸门层", "撤销即失效",
+                            "" if ok else str(revoked_code)))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'闸门层':12} {'撤销即失效':32} "
+                  f"{'' if ok else revoked_code}")
+        except Exception as e:
+            results.append(("FAIL", "闸门层", "闸门协议整体",
+                            f"{type(e).__name__}: {e}"))
+            print(f"[FAIL] 闸门层       闸门协议整体               {type(e).__name__}: {e}")
+
         # ---- 汇总 ----
         print("\n" + "=" * 90)
         total = len(results)

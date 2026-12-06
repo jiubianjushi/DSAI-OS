@@ -75,9 +75,11 @@ from dsai.core.egress import (
     ACTION_EXPORT,
     ACTION_MODEL_UPDATE,
     ACTION_SYNC_PUSH,
+    ACTION_BUNDLE_EXPORT,
     TARGET_HUMAN,
     TARGET_MODEL,
     TARGET_STORAGE,
+    TARGET_TRADE,
     normalize_policy,
 )
 
@@ -176,20 +178,30 @@ class DSAIOS:
         msg = decision.get("polreason") or f"{action} 被出站策略拒绝"
         if target:
             msg = f"{msg}（目标: {target}）"
-        return policy_denied(
-            msg, code=decision.get("reason_code") or "E_POLICY_NEVER",
-            hint="egress policy 查看/调整档位；never 档需先改为 gated 才能放行",
-        )
+        code = decision.get("reason_code") or "E_POLICY_NEVER"
+        if code in ("E_NO_CAP", "E_CAP_INVALID", "E_CAP_EXPIRED",
+                    "E_CAP_REVOKED", "E_USES_EXCEEDED", "E_CAP_SCOPE",
+                    "E_RESHARE_FORBIDDEN"):
+            hint = ("用 `dsai egress cap issue` 签发设备凭证，或 `dsai trade lease` "
+                    "给对方签发一张 lease；`dsai egress cap list` 查看现有凭证")
+        else:
+            hint = "egress policy 查看/调整档位；never 档需先改为 gated 才能放行"
+        return policy_denied(msg, code=code, hint=hint)
 
     def _egress_guard(self, action, ref: str = "", target_type: str = TARGET_HUMAN,
-                      purpose: str = "", policy: str = None) -> dict:
+                      purpose: str = "", policy: str = None,
+                      target_id: str = "", cap=None,
+                      needs_reshare: bool = False) -> dict:
         """判定；拒绝即抛 ``E_POLICY_*``（退出码 6），并留一条 deny 记录。"""
         d = self.gate.judge(action, ref=ref, policy=policy,
-                            target_type=target_type, purpose=purpose)
+                            target_type=target_type, purpose=purpose,
+                            target_id=target_id, cap=cap,
+                            needs_reshare=needs_reshare)
         if not d["allowed"]:
             self.gate.record(action, d, ref=ref, target_type=target_type,
+                             target_id=target_id,
                              purpose=purpose, result="denied")
-            raise self._deny(d, action)
+            raise self._deny(d, action, target=target_id)
         # 「gated 放行但没凭证」这件事必须让人看见，不能只藏在日志里。
         # 交互时提示一次即可；JSON 模式下这条信息在返回结构和日志里。
         if d.get("note") and not self.non_interactive and not self._egress_note_shown:
@@ -2117,6 +2129,13 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         sync = ResilientSync(NetworkSync(
             self.vault, remote, self.identity.get_master_key()
         ))
+        # 整体闸门（v0.9.0）：密文出站也是数据出站，必须持凭证。
+        # 逐条判定留给 ``plan()`` 处理 never 档——凭证是「一次授权整次同步」，
+        # 一张设备凭证不该被逐条重复校验（那只是把限制变成噪音）。
+        sync_decision = self._egress_guard(
+            ACTION_SYNC_PUSH, target_type=TARGET_STORAGE, purpose="sync_push",
+            target_id=str(getattr(remote, "root", "") or "sync-target"),
+        )
         try:
             r = sync.push_resilient(allow_prune=prune)
         except Exception as e:
@@ -2150,6 +2169,17 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
                 ref=ref, target_type=TARGET_STORAGE,
                 purpose="sync_push", result="retracted",
             )
+
+        # 放行也要留痕：只记拒绝的话，审计里就只剩「没出去的那些」，
+        # 而真正该被追问的恰恰是「出去的那些」。
+        self._egress_done(
+            ACTION_SYNC_PUSH, sync_decision, target_type=TARGET_STORAGE,
+            target_id=str(getattr(remote, "root", "") or "sync-target"),
+            purpose="sync_push",
+            size=sum((self.vault.get_meta(x) or {}).get("size") or 0
+                     for x in (r.get("uploaded") or [])),
+            result="ok",
+        )
 
         print("\n☁️  已同步到远端（仅密文 + 加密清单）")
         print(f"   上传: {len(r['uploaded'])} 条   删除: {len(r['deleted'])} 条")
@@ -3211,15 +3241,107 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
 
     # ---------------------------------------------------------------- 出站策略
     def _cmd_egress(self, cmd):
-        """出站策略与审计：egress policy / egress log"""
+        """出站策略、凭证与审计：egress policy / cap / log"""
         sub = cmd[1].lower() if len(cmd) > 1 else "policy"
         if sub == "policy":
             return self._egress_policy(cmd[2:])
         if sub in ("log", "logs"):
             return self._egress_log(cmd[2:])
+        if sub in ("cap", "caps"):
+            return self._egress_cap(cmd[2:])
         raise usage_error(
-            "用法: egress policy [引用] [open|gated|never] | egress log [条数]"
+            "用法: egress policy [引用] [open|gated|never] | "
+            "egress cap issue|list|revoke | egress log [条数]"
         )
+
+    def _egress_cap(self, args):
+        """设备凭证：同身份多设备同步的「一次授权整次同步」。
+
+        凭证只能由用户执行签发（第 2 条硬规矩），闸门不代劳。``aud`` 默认是
+        自己的 DID——同步是同一身份的一致性问题，不是交易。
+        """
+        sub = args[0].lower() if args else "list"
+        gate = self.gate
+
+        if sub == "issue":
+            ttl = int(self._flag_value(args, "--ttl") or 0) or None
+            limit = int(self._flag_value(args, "--limit") or 0) or None
+            aud = self._flag_value(args, "--aud") or None
+            cap = gate.issue_device_cap(self.identity, ttl_hours=ttl,
+                                        limit=limit, audience=aud)
+            path = gate._device_cap_path
+            print("\n✅ 设备凭证已签发（sync push 将自动携带）")
+            print(f"   凭证 ID:  {cap.id()}")
+            print(f"   收件方:   {cap.aud[:24]}…（本机身份）")
+            print(f"   覆盖范围: 全部条目（res_type=all）")
+            print(f"   有效期:   {ttl} 小时" if ttl else "   有效期:   不限时")
+            print(f"   次数上限: {limit} 次" if limit else "   次数上限: 不限次")
+            print(f"   存放:     {path}")
+            print("   撤销:     egress cap revoke <凭证ID>")
+            return {"cap_id": cap.id(), "aud": cap.aud, "exp": cap.exp,
+                    "limit": cap.limit, "path": str(path)}
+
+        if sub in ("list", "ls"):
+            cap = gate.load_device_cap()
+            leases = self._active_leases()
+            out = {"device_cap": None, "leases": leases}
+            print("\n🔑 出站凭证")
+            if cap is None:
+                print("   设备凭证: （未签发）")
+                print("   ⚠️  sync push 会被拒绝（E_NO_CAP）。"
+                      "运行 `dsai egress cap issue` 签发一张。")
+            else:
+                ok = self.gate.verifier.verify(cap)
+                state = "有效" if ok else "无效/已过期/已撤销"
+                out["device_cap"] = {"cap_id": cap.id(), "aud": cap.aud,
+                                     "exp": cap.exp, "limit": cap.limit,
+                                     "valid": ok}
+                print(f"   设备凭证: {cap.id()[:24]}…  {state}")
+                print(f"     res=*  有效期至 {cap.exp or '不限'}"
+                      f"  次数 {cap.limit or '不限'}")
+            if leases:
+                print(f"\n   lease 凭证 {len(leases)} 张：")
+                for l in leases[:10]:
+                    print(f"     {l['id'][:16]}…  → {l.get('aud','')[:16]}…  "
+                          f"{l.get('purpose')}  exp={l.get('exp') or '不限'}")
+            else:
+                print("\n   lease 凭证: （无）")
+            return out
+
+        if sub in ("revoke", "rm"):
+            if len(args) < 2:
+                raise usage_error("用法: egress cap revoke <凭证ID>")
+            cid = args[1]
+            reg = RevocationRegistry(
+                self.identity.data_dir / ".meta" / "revocations.json"
+            )
+            reg.revoke(cid)
+            print(f"\n✅ 已撤销凭证 {cid[:24]}…（下一次出站即拒：E_CAP_REVOKED）")
+            return {"cap_id": cid, "revoked": True}
+
+        if sub in ("show", "status"):
+            cap = gate.load_device_cap()
+            if cap is None:
+                raise not_found("尚未签发设备凭证", hint="运行 egress cap issue")
+            return {"cap": cap.to_dict(), "valid": gate.verifier.verify(cap)}
+
+        raise usage_error(
+            "用法: egress cap issue [--ttl 小时] [--limit 次数] [--aud DID] | "
+            "egress cap list | egress cap revoke <凭证ID>"
+        )
+
+    def _active_leases(self):
+        """读交易期 lease 台账里的活跃项（缺依赖时返回空表，不炸主流程）。"""
+        try:
+            from dsai.trading.lease import LeaseManager
+            lm = LeaseManager(
+                self.identity,
+                revocation_path=self.identity.data_dir / ".meta" / "revocations.json",
+                ledger_path=self.identity.data_dir / ".meta" / "leases.json",
+            )
+            return lm.list_active()
+        except Exception:
+            return []
 
     def _egress_policy(self, args):
         gate = self.gate
@@ -3492,6 +3614,12 @@ heal 用法（自愈期 — 规则化自主执行，中低风险自动、高风�
             self._trade_review(cmd[2:])
         elif sub == "lease":
             self._trade_lease(cmd[2:])
+        elif sub in ("export-bundle", "bundle-export"):
+            return self._trade_export_bundle(cmd[2:])
+        elif sub in ("import-bundle", "bundle-import"):
+            return self._trade_import_bundle(cmd[2:])
+        elif sub in ("inspect-bundle", "bundle-inspect"):
+            return self._trade_inspect_bundle(cmd[2:])
         elif sub == "anonymize":
             self._trade_anonymize(cmd[2:])
         elif sub == "revoke":
@@ -3516,6 +3644,11 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
   trade lease <引用> --to <DID> --purpose <用途>
      [--ttl 小时] [--limit 次数] [--amount 钻]   签发使用权凭证（lease）
   trade anonymize <引用>                  生成脱敏副本（附可逆性证明报告）
+  trade export-bundle <引用...> --to <DID> --purpose <用途> --cap <凭证文件>
+     [--out 目录] [--uses N] [--expires ISO] [--no-reshare] [--note 说明]
+                                          打包脱敏副本 bundle（先过闸门，再脱敏加密）
+  trade inspect-bundle <目录>             只读校验 bundle（清单摘要 + 条目数，不解密）
+  trade import-bundle <目录>              验包→解密→入站复核→隔离落库（/ingress/<did8>）
   trade revoke <凭证ID>                   撤销使用权凭证
   trade leases                            查看活跃 lease
   trade market demo                       数据市场撮合演示（零知识托管，走 TradeBroker 闭环）
@@ -3585,14 +3718,16 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
 
     def _trade_lease(self, args):
         if not args or "--to" not in args or "--purpose" not in args:
-            print("用法: trade lease <引用> --to <DID> --purpose <用途> [--ttl H] [--limit N] [--amount 钻]")
+            print("用法: trade lease <引用> --to <DID> --purpose <用途> "
+                  "[--ttl H] [--limit N] [--amount 钻] [--save 凭证文件]")
             return
-        ref = args[0]
+        ref = self._resolve_ref(args[0]) or args[0]
         buyer = args[args.index("--to") + 1]
         purpose = args[args.index("--purpose") + 1]
         ttl = int(args[args.index("--ttl") + 1]) if "--ttl" in args else None
         limit = int(args[args.index("--limit") + 1]) if "--limit" in args else None
         amount = int(args[args.index("--amount") + 1]) if "--amount" in args else None
+        save = args[args.index("--save") + 1] if "--save" in args else None
 
         # 合规审查先行：使用权交易须限定用途
         reviewer = ComplianceReviewer(self.vault)
@@ -3624,7 +3759,213 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
         print(f"   次数上限: {limit} 次" if limit else "   次数上限: 不限次")
         if amount:
             print(f"   交易对价: {amount} 钻")
+        if save:
+            # 凭证要交给对方（或自己留着打包用），只打印 ID 就没法交付
+            p = Path(save)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(cred.to_json(), encoding="utf-8")
+            print(f"   已保存:   {p}（交给对方，或 export-bundle --cap 指定）")
         print(f"   （买家凭凭证经 UDI.read_with 受控读取，全程审计、可撤销）")
+        return {"cap_id": cred.id(), "aud": buyer, "res": ref,
+                "purpose": purpose, "exp": cred.exp, "limit": limit,
+                "path": str(save) if save else None}
+
+    # ---------------------------------------------------------------- bundle
+    @staticmethod
+    def _split_flags(args, valued=()):
+        """拆 ``[位置参数...] + [--flag [值]]``。
+
+        不用 ``_positionals``：它按约定跳过 ``cmd[0]``，而这里是子命令之后的
+        参数（第一个就是真正的 ref），跳过去会把第一条数据丢掉。
+        """
+        pos, opts = [], {}
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a.startswith("--"):
+                key = a.split("=", 1)[0]
+                if "=" in a:
+                    opts[key] = a.split("=", 1)[1]
+                    i += 1
+                elif key in valued and i + 1 < len(args):
+                    opts[key] = args[i + 1]
+                    i += 2
+                else:
+                    opts[key] = True
+                    i += 1
+            else:
+                pos.append(a)
+                i += 1
+        return pos, opts
+
+    def _trade_export_bundle(self, args):
+        """把脱敏副本打成 bundle。
+
+        顺序不能动：**先过闸门，再读明文，再脱敏，最后加密**。
+        先脱敏后过闸门看起来更省事，但那意味着被拒绝时明文已经进了内存。
+        """
+        refs_in, opts = self._split_flags(
+            args, valued=("--to", "--purpose", "--cap", "--out", "--uses",
+                          "--expires", "--note"))
+        to_did = opts.get("--to")
+        purpose = opts.get("--purpose")
+        cap_path = opts.get("--cap")
+        if not refs_in or not to_did or not purpose or not cap_path:
+            raise usage_error(
+                "用法: trade export-bundle <引用...> --to <DID> --purpose <用途> "
+                "--cap <凭证文件> [--out 目录] [--uses N] [--expires ISO] "
+                "[--no-reshare]",
+                hint="凭证用 `trade lease <引用> --to <DID> --purpose <用途> "
+                     "--save cap.json` 签发",
+            )
+        if purpose not in PURPOSES:
+            raise usage_error(
+                f"用途非法: {purpose!r}（可选: {', '.join(PURPOSES)}）")
+
+        try:
+            cap = Capability.from_json(Path(cap_path).read_text("utf-8"))
+        except FileNotFoundError:
+            raise not_found(f"凭证文件不存在: {cap_path}")
+        except Exception as exc:
+            raise usage_error(f"凭证文件无法解析: {exc}")
+
+        if cap.aud != to_did:
+            raise usage_error(
+                f"凭证收件方是 {cap.aud[:24]}…，与 --to {to_did[:24]}… 不一致")
+
+        no_reshare = bool(opts.get("--no-reshare"))
+        out_dir = opts.get("--out") or f"bundle-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        anon = Anonymizer()
+        from dsai.core.ports import EgressPort, EgressDenied
+        from dsai.core.egress import ACTION_BUNDLE_EXPORT, TARGET_TRADE
+        from dsai.trading.bundle import export_bundle
+
+        port = EgressPort(self.udi, self.gate, target_type=TARGET_TRADE,
+                          target_id=to_did, purpose=purpose)
+        packed = []
+        for token in refs_in:
+            ref = self._resolve_ref(token)
+            if ref is None:
+                raise not_found(f"数据不存在: {token}")
+            meta = self.vault.get_meta(ref) or {}
+            try:
+                raw, decision = port.fetch(ref, ACTION_BUNDLE_EXPORT, cap=cap,
+                                           purpose=purpose,
+                                           needs_reshare=not no_reshare)
+            except EgressDenied as exc:
+                raise self._deny(exc.decision, ACTION_BUNDLE_EXPORT,
+                                 target=to_did)
+
+            mime = (meta.get("mime") or "application/octet-stream")
+            if mime.startswith("text/") or mime in ("application/json",
+                                                    "application/xml"):
+                copy = anon.sanitize_text(raw.decode("utf-8", errors="ignore"),
+                                          source_ref=ref)
+                data, proof = copy.data, dict(copy.proof)
+            else:
+                data = raw
+                proof = {"mode": "binary", "pii_masked": 0, "pii_types": [],
+                         "reversible": True, "risk_level": "medium",
+                         "note": "二进制未做字段级脱敏，交付前请自行确认内容"}
+
+            # 逐条留痕：整包一条会让「到底哪条出去了」查不出来
+            port.record_done(ACTION_BUNDLE_EXPORT, decision, ref=ref,
+                             size=len(data))
+            packed.append({
+                "ref8": ref[:8], "name": meta.get("name") or f"{ref[:8]}.bin",
+                "mime": mime, "path": meta.get("path") or "/",
+                "summary": meta.get("summary") or "", "data": data,
+                "proof": proof,
+            })
+
+        license_terms = {
+            "purpose": purpose,
+            "no_reshare": no_reshare,
+            "issued_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        if opts.get("--uses"):
+            license_terms["uses"] = int(opts["--uses"])
+        if opts.get("--expires"):
+            license_terms["expires"] = str(opts["--expires"])
+        if opts.get("--note"):
+            license_terms["note"] = str(opts["--note"])
+        license_terms["cap_id"] = cap.id()
+
+        result = export_bundle(
+            out_dir, packed, sender_did=self.identity.did,
+            recipient_did=to_did, master_key=self.identity.get_master_key(),
+            license_terms=license_terms, cap=cap,
+            overwrite=bool(opts.get("--overwrite")),
+        )
+
+        print("\n📦 bundle 已生成")
+        print(f"   目录:     {result['path']}")
+        print(f"   条目:     {result['items']} 条（脱敏后共 {result['bytes']} 字节）")
+        print(f"   收件人:   {to_did[:24]}…")
+        print(f"   用途:     {purpose}   再分发: {'禁止' if no_reshare else '允许'}")
+        print(f"   清单摘要: 见 {out_dir}/MANIFEST.sha256（`sha256sum -c` 可独立复核）")
+        print(f"   交付前请确认 {out_dir}/items/*.enc 只含脱敏副本")
+        result["cap_id"] = cap.id()
+        return result
+
+    def _trade_inspect_bundle(self, args):
+        path = args[0] if args else ""
+        if not path:
+            raise usage_error("用法: trade inspect-bundle <目录>")
+        from dsai.trading.bundle import inspect_bundle
+        try:
+            info = inspect_bundle(path)
+        except FileNotFoundError as exc:
+            raise not_found(str(exc))
+        except ValueError as exc:
+            raise CliError(f"bundle 校验失败: {exc}", code="E_BUNDLE_INVALID")
+        m = info["manifest"]
+        print("\n📦 bundle 校验")
+        print(f"   格式:     {m.get('format')}")
+        print(f"   标识:     {m.get('bundle_id', '')[:24]}…")
+        print(f"   发件人:   {(m.get('sender_did') or '')[:24]}…")
+        print(f"   收件人:   {(m.get('recipient_did') or '')[:24]}…")
+        print(f"   条目:     {len(m.get('items') or [])} 条")
+        print(f"   用途:     {(m.get('license') or {}).get('purpose')}")
+        print(f"   清单摘要: {'✅ 一致' if info['sums_ok'] else '❌ ' + info['sums_detail']}")
+        return {"manifest": m, "sums_ok": info["sums_ok"]}
+
+    def _trade_import_bundle(self, args):
+        path = args[0] if args else ""
+        if not path:
+            raise usage_error("用法: trade import-bundle <目录>")
+        from dsai.trading.bundle import import_bundle
+        from dsai.core.ports import (IngressPort, InternalPort,
+                                     IngressRejected, short_did)
+
+        try:
+            result = import_bundle(path, self.identity.get_master_key(),
+                                   self.identity.did)
+        except FileNotFoundError as exc:
+            raise not_found(str(exc))
+        except ValueError as exc:
+            raise CliError(f"bundle 校验失败: {exc}", code="E_BUNDLE_INVALID")
+
+        ingress = IngressPort(self.vault, InternalPort(self.udi),
+                              local_did=self.identity.did)
+        try:
+            written = ingress.accept(result["envelope"], result["payloads"],
+                                     source_label=str(path))
+        except IngressRejected as exc:
+            raise CliError(f"入站复核拒绝: {exc}", code="E_INGRESS_REJECTED",
+                           hint="让发送方补齐脱敏证明/许可条款后重发")
+
+        env = result["envelope"]
+        print("\n📥 bundle 已入站（隔离落库）")
+        print(f"   来源:   {env['source_did'][:24]}…")
+        print(f"   用途:   {(env.get('license') or {}).get('purpose')}")
+        print(f"   条目:   {len(written)} 条 → /ingress/{short_did(env['source_did'])}")
+        print(f"   策略:   全部 gated（对方声明不作数，需你自己改档才能再导出）")
+        if (env.get("license") or {}).get("no_reshare"):
+            print("   再分发: 禁止（凭证带 no_reshare）")
+        return {"imported": written, "source_did": env["source_did"],
+                "purpose": (env.get("license") or {}).get("purpose"),
+                "bytes": result["bytes"]}
 
     def _trade_anonymize(self, args):
         ref = args[0] if args else ""

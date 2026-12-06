@@ -92,13 +92,28 @@ class TestSyncCLI:
         app.udi.create(UDIPacket(schema="note", payload=b"hello sync"))
 
         remote_dir = tmp_path / "remote"
+        # v0.9.0 起 push 必须持设备凭证（无凭证不放行，退出码 6）
+        app._egress_cap(["issue"])
         app._sync_push(["--remote", str(remote_dir)])
         app._sync_status(["--remote", str(remote_dir)])
 
-        # 拉取到新身份（同主密钥）
+        # 拉取到新身份（同主密钥）——pull 是入站，不需要出站凭证
         app2 = _make_app(tmp_path, owner)
         app2._sync_pull(["--remote", str(remote_dir)])
         assert app2.vault.stats()["total_items"] == 1
+
+    def test_push_without_device_cap_is_denied(self, tmp_path):
+        """没有设备凭证时 push 必须失败，且错误码是 E_NO_CAP。"""
+        import pytest
+        from dsai.cli_contract import CliError
+
+        owner = _register(tmp_path, "owner", "pw-owner")
+        app = _make_app(tmp_path, owner)
+        app.udi.create(UDIPacket(schema="note", payload=b"no cap"))
+        with pytest.raises(CliError) as exc:
+            app._sync_push(["--remote", str(tmp_path / "remote")])
+        assert exc.value.code == "E_NO_CAP"
+        assert exc.value.exit_code == 6
 
     def test_remote_store_default(self, tmp_path, monkeypatch):
         owner = _register(tmp_path, "owner", "pw-owner")

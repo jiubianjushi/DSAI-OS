@@ -31,6 +31,15 @@ _CODE_TO_EXIT = {
     "E_POLICY_INVALID": EXIT_POLICY,
     "E_OFFLINE": EXIT_POLICY,
     "E_HOST_NOT_ALLOWED": EXIT_POLICY,
+    # v0.9.0 凭证层：这些同样是「不做这件事」，不是「做不了」——
+    # 落到 E_ERROR(1) 会让脚本把它当临时失败去重试，重试一万次也不会有凭证。
+    "E_NO_CAP": EXIT_POLICY,
+    "E_CAP_INVALID": EXIT_POLICY,
+    "E_CAP_SCOPE": EXIT_POLICY,
+    "E_CAP_EXPIRED": EXIT_POLICY,
+    "E_CAP_REVOKED": EXIT_POLICY,
+    "E_USES_EXCEEDED": EXIT_POLICY,
+    "E_RESHARE_FORBIDDEN": EXIT_POLICY,
 }
 
 

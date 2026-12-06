@@ -29,6 +29,7 @@ from dsai.core.egress import (
     POLICY_OPEN,
     default_policy,
     normalize_policy,
+    TARGET_STORAGE,
 )
 from dsai.core.sync import FilesystemRemoteStore, NetworkSync
 from dsai.core.vault import DataVault
@@ -107,10 +108,21 @@ def test_gate_denies_never_and_offline(tmp_path):
     ref = v.put("note", b"alpha")
     gate = EgressGate(v, KEY)
 
+    # v0.9.0 起语义变了：gated + 人向导出按 §3.4「留痕 + 提示，不拦」。
+    # 判定是完整的（enforced=1），但该目标本就不需要凭证（cap_required=0）。
+    # M3 时期的 E_OK_UNENFORCED 只应出现在历史日志里，新判定不再产生。
     ok = gate.judge(ACTION_EXPORT, ref=ref)
-    assert ok["allowed"] and ok["reason_code"] == "E_OK_UNENFORCED"
-    assert ok["enforced"] is False          # M3 没凭证层，不许自称已强制
+    assert ok["allowed"] and ok["reason_code"] == "E_OK"
+    assert ok["enforced"] is True
+    assert ok["cap_required"] is False     # 人向导出：不留痕以外的要求
     assert ok["cap_id"] is None
+
+    # 同一档位换到外部系统目标，凭证层立刻生效：无凭证不放行
+    external = gate.judge(ACTION_SYNC_PUSH, ref=ref,
+                          target_type=TARGET_STORAGE, target_id="remote")
+    assert not external["allowed"]
+    assert external["reason_code"] == "E_NO_CAP"
+    assert external["cap_required"] is True
 
     v.set_egress_policy(ref, POLICY_NEVER)
     denied = gate.judge(ACTION_EXPORT, ref=ref)

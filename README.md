@@ -9,7 +9,7 @@
 ┌─────────────────────────────────────────┐
 │  版本：v0.8.0-maturity                  │
 │  状态：成熟期可交付产品                   │
-│  代码量：~27,000 行 Python（含测试）      │
+│  代码量：~29,000 行 Python（含测试）      │
 │  依赖：Python 3.10+ + cryptography + qrcode │
 │  存储：AES-256-GCM 加密 + SQLite 索引     │
 │  网络：本地 + 网络双活（密文托管 + 密钥分片）│
@@ -137,6 +137,7 @@ dsai egress policy                       # 各档条目数 + 非默认档清单
 dsai egress policy a3f2b8c9 open         # 允许直接出（仅留痕）
 dsai egress policy a3f2b8c9 never        # 任何凭证都拒绝，密文也不出本机
 dsai egress log 20                       # 出站审计（只存 ref 摘要，不含明文）
+dsai egress cap issue                    # 设备凭证：sync push 没有它会被拒（E_NO_CAP）
 ```
 
 **退出码**
@@ -149,7 +150,7 @@ dsai egress log 20                       # 出站审计（只存 ref 摘要，�
 | 3 | 数据不存在 / 引用无法解析 |
 | 4 | 认证失败（含拿不到主密码） |
 | 5 | 部分成功（批量操作有失败项） |
-| 6 | 策略拒绝（`never` 档 / `--offline` / 域名不在白名单） |
+| 6 | 策略拒绝（`never` 档 / `--offline` / 域名不在白名单 / 凭证缺失·无效·过期·撤销·越界·次数用尽·禁再分发） |
 
 **JSON 形状**
 
@@ -514,7 +515,7 @@ dsai> export --flat ~/flat                # 全部平铺（v0.5 行为）
 | 档 | 适用 | 行为 |
 |---|---|---|
 | `open` | 公开笔记、非敏感资料 | 直接出，仅留痕 |
-| `gated` | **默认**，绝大多数个人数据 | 逐次授权 + 凭证（凭证层 v0.9 才实现，见下） |
+| `gated` | **默认**，绝大多数个人数据 | 外部目标（远端/交易）**必须持凭证**；本机导出留痕 + 提示 |
 | `never` | 主密钥、私钥、原始 PII 明文、未脱敏健康数据 | 任何凭证都拒绝；不上传、不导出 |
 
 档位在入库时按分类落定（`public`/`shareable` → `open`，其余 → `gated`），
@@ -526,6 +527,9 @@ dsai> egress policy a3f2b8c9 never         # 冻结某条
 dsai> export a3f2b8c9 ~/out.txt            # → 拒绝，退出码 6，提示改档
 dsai> export --flat ~/all                  # 跳过 never 并列表报出，其余照常导出
 dsai> egress log 20                        # 谁、何时、以什么策略、被放过还是被拒
+dsai> egress cap issue --ttl 720           # 签发设备凭证（同身份多设备同步用）
+dsai> egress cap list                      # 设备凭证状态 + 活跃 lease
+dsai> egress cap revoke <凭证ID>           # 撤销后下一次出站即 E_CAP_REVOKED
 ```
 
 三个动作被收编：`export`（单条/批量）、`sync push`、`model update`。
@@ -536,13 +540,41 @@ dsai> egress log 20                        # 谁、何时、以什么策略、�
   的地址根本不会建立连接，且拒绝不会触发「换下一个镜像再试」。
 - **`--offline`**：挡住所有联网动作，本机导出不受影响。
 
-> **诚实边界**：本次落的是**策略与留痕**，不是完整闸门。`gated` 档当前放行，日志里
-> `enforced=0` 表示「放行但没有凭证」——所以「无凭证不放行」这条在 `gated` 上**尚未
-> 成立**，兑现点是 v0.9 的 `EgressGate`。`never` 与 `--offline` 是硬拦截，即刻生效。
-> 审计表只存 `HMAC(master_key, ref)` 摘要而不是明文 ref：本机能反查，日志本身泄露不出
-> 条目身份。
+**凭证层（v0.9.0 起）**。外部目标没有有效 `Capability` 就是 `E_NO_CAP`，七类拒绝码
+各自对应可操作的原因（无凭证 / 验签失败 / 范围不符 / 过期 / 已撤销 / 次数用尽 / 禁再分发），
+全部退出码 6：
+
+| 目标 | 凭证要求 |
+|---|---|
+| 人（`export` 落本地盘） | 不要求。按对象三分法「留痕 + 提示，不拦」——数据没离开本机 |
+| 外部系统（`sync push` / bundle 交付） | **要求**。`sync push` 用设备凭证（`egress cap issue`，一次授权覆盖全部条目） |
+| 外部 AI（`model update` 下载） | 不要求导出凭证。下载是入站，只做域名白名单硬校验 |
+
+> **本次的边界**：人向导出仍不拦（规范如此，不是漏做）；撤销表不同步——跨设备撤销只对
+> 签发的那台生效；许可条款的 `uses`/`expires` 靠双方自觉，强制力只在凭证撤销。
+> 完整规范见 `docs/egress-gate-spec.md`，bundle 协议见 `docs/trade-protocol.md`。
 >
-> 尚未收编：`get --out`（内部端口，与出站端口要分开处理）、`trade lease`
+> 审计表只存 `HMAC(master_key, ref)` 摘要而不是明文 ref：本机能反查，日志本身泄露不出
+> 条目身份。历史日志里的 `enforced=0` 保留原样——那是「当时确实没拦」的证据。
+
+### 10.1 脱敏副本 bundle（两个身份之间的交付）
+
+同步是**同一身份**的多设备一致；交付是**两个不同身份**之间的事。两者不混用。
+
+```bash
+# 卖方 A：先签发使用权凭证（发给 B 的 DID），再打包
+dsai trade lease <引用> --to <B的DID> --purpose analysis --limit 3 --save cap.json
+dsai trade export-bundle <引用> --to <B的DID> --purpose analysis --cap cap.json --out ./bundle
+
+# 买方 B：先验包（不解密），再入站
+dsai trade inspect-bundle ./bundle
+dsai trade import-bundle ./bundle        # → 隔离落 /ingress/<A的did8>，分类 shared，策略 gated
+```
+
+- 每条出站**先过闸门再解密**，然后脱敏（PII 打码）并加密（AES-256-GCM）。
+- 密钥交换不需要额外交付加密公钥：由双方 Ed25519 DID 直接换算 X25519（双向可验的测试向量在协议文档里）。
+- 清单摘要算的是**规范化 JSON**，`sha256sum -c` 之外也能用任意实现复核。
+- 入站一律 `gated`——**对方声明「可公开」不作数**，要再出去必须自己重新签凭证。
 > （本来就是凭证层的上游）。清单见 `docs/delivery-roadmap.md` §5.8。
 
 ---
@@ -761,7 +793,15 @@ dsai review --days 3
 
 出站策略（数据怎么离开本机）
   egress policy [引用] [open|gated|never]  查看概览 / 查看单条 / 改档
-  egress log [条数]       出站审计（只存 ref 摘要，不含明文）
+  egress cap issue [--ttl 小时] [--limit 次] [--aud DID]
+                          签发设备凭证（同身份多设备同步；闸门不代发）
+  egress cap list         设备凭证状态 + 活跃 lease
+  egress cap revoke <凭证ID>  撤销凭证
+  egress log [条数]       出站审计（只存 ref 摘要，不含明文；放行与拒绝都记）
+  trade export-bundle <引用...> --to <DID> --purpose <用途> --cap <凭证文件> [--out 目录] [--no-reshare]
+                          打包脱敏副本 bundle（先过闸门→再解密→脱敏→加密）
+  trade inspect-bundle <目录>  只读校验清单摘要与条目（不解密、不动库）
+  trade import-bundle <目录>   验包→解密→入站复核→隔离落库 /ingress/<did8>
   export <引用> [路径]    单条导出（过策略判定 + 留痕；never 档拒绝，退出码 6）
   export --tree <目录> [--from /子目录]   按虚拟目录还原真实目录树（跳过 never 并报出）
   export --flat <目录>    全部平铺导出
@@ -831,8 +871,10 @@ dsai review --days 3
 │   ├── vault.enc            # 保险箱元数据（加密）
 │   ├── index.db             # SQLite 索引（明文元数据：ref/分类/标签/摘要/访问计数/PII 类型/名称/类型/目录/出站策略/版本三列；含 egress_log 审计表、sync_tombstones 墓碑、sync_conflicts 冲突副本、提炼层六表：entities / item_entities / item_refs / entity_corrections / entity_extracted / entity_exclusions）
 │   ├── acl.json             # 本地权限分级 ACL（所有者私有策略）
-│   ├── revocations.json     # 已撤销凭证注册表
-│   └── usage.json           # 凭证使用次数计数（lease 限次）
+│   ├── revocations.json     # 已撤销凭证注册表（跨实例按 mtime 自动重载）
+│   ├── usage.json           # 凭证使用次数计数（lease 限次）
+│   ├── egress-device-cap.json  # 设备凭证（同身份多设备同步用；只能由用户签发）
+│   └── leases.json          # 交易 lease 台账（签发 → 使用 → 撤销）
 ├── .rules/
 │   └── classification.json  # 用户自定义分类规则
 └── raw/                     # 原始数据（全部加密）
@@ -946,7 +988,7 @@ v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
 > `./venv/Scripts/python.exe -m pytest -q`。后端可用性探测用 `importlib.util.find_spec`（只查模块规格、不加载原生 DLL），因此 onnxruntime / llama.cpp 未安装或 DLL 异常时不会拖垮测试进程——探测与加载分离，真正的 DLL 加载推迟到模型实际使用时。若在同一会话反复运行导致 pytest 旧临时目录累积、被环境安全策略拦截（表现为收尾 EXIT=1 但测试全绿），可加 `--basetemp=<空目录>` 把临时目录固定到项目内（已 gitignore）。
 
 **Q: 如何快速验收六阶段全套能力？**
-> 运行 `./venv/Scripts/python.exe tests/smoke_cli.py`（独立脚本，不进 pytest 套件）。它在隔离临时目录里复用生产初始化路径，逐条跑种子期→成长期→成熟期→自愈期→交易期→消亡期共 67 条代表性 CLI 命令，覆盖交易全闭环、消亡期归档守卫/归档→恢复闭环、非交互退出码与墓碑跨设备传播，逐条打印 PASS/FAIL 并汇总。当前 67/67 全通过。
+> 运行 `./venv/Scripts/python.exe tests/smoke_cli.py`（独立脚本，不进 pytest 套件）。它在隔离临时目录里复用生产初始化路径，逐条跑种子期→成长期→成熟期→自愈期→交易期→消亡期→提炼层→闸门协议层共 78 条代表性 CLI 命令，覆盖交易全闭环、消亡期归档守卫/归档→恢复闭环、非交互退出码与墓碑跨设备传播，逐条打印 PASS/FAIL 并汇总。当前 78/78 全通过。
 
 ---
 

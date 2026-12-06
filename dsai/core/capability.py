@@ -169,6 +169,7 @@ class RevocationRegistry:
     def __init__(self, path: Optional[str] = None):
         self._path = Path(path) if path else None
         self._revoked: set = set()
+        self._mtime = None
         if self._path and self._path.exists():
             self._load()
 
@@ -178,6 +179,10 @@ class RevocationRegistry:
         self._save()
 
     def is_revoked(self, credential_id: str) -> bool:
+        # 撤销是低频、判定是高频，但不能为了省一次 stat 让「撤销」在别的
+        # 实例里看不见：v0.9 实测过——同一进程里刚 revoke 完，闸门拿着自己
+        # 那份旧快照继续放行（还报了个「次数用尽」的误导性原因）。
+        self._reload_if_changed()
         return credential_id in self._revoked
 
     def list_revoked(self) -> List[str]:
@@ -188,8 +193,20 @@ class RevocationRegistry:
         try:
             with open(self._path, "r", encoding="utf-8") as f:
                 self._revoked = set(json.load(f))
+            self._mtime = self._path.stat().st_mtime_ns
         except (json.JSONDecodeError, OSError):
             self._revoked = set()
+
+    def _reload_if_changed(self):
+        """文件被别的实例（或另一个进程）改过就重读。"""
+        if not self._path:
+            return
+        try:
+            mtime = self._path.stat().st_mtime_ns
+        except OSError:
+            return
+        if mtime != self._mtime:
+            self._load()
 
     def _save(self):
         if self._path:
