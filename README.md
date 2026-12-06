@@ -89,11 +89,19 @@ dsai> help
 ```bash
 # 一次性执行
 dsai stats
-dsai ls note
-dsai get a3f2b8c9d0e1f2a3      # 支持 ls 显示的短前缀
+dsai ls                          # 根目录视图（子目录 + 直属条目）
+dsai ls /notes                   # 目录视图
+dsai ls note                     # 按类型过滤（v0.5 起的旧用法，保留）
+dsai get a3f2b8c9d0e1f2a3        # 支持 ls 显示的短前缀
+dsai get a3f2b8c9d0e1f2a3 --out ~/restore/   # 落盘并恢复原文件名与扩展名
+
+# 批量导入：先看报告，确认后加 --yes 才写库
+dsai import ~/Documents --into /docs
+dsai import ~/Documents --into /docs --yes
 
 # JSON 模式：stdout 只含一个 JSON 文档，可直接管道给 jq
-dsai --json ls | jq '.data.items[].ref'
+dsai --json ls /docs | jq '.data.items[].name'
+dsai --json import ~/Documents --into /docs --yes | jq '.data.imported'
 dsai --json stats | jq '.data.total_items'
 
 # 密码来源（按优先级）
@@ -130,8 +138,9 @@ dsai --offline model update
 
 错误码：`E_ERROR` / `E_USAGE` / `E_NOT_FOUND` / `E_AUTH` / `E_PARTIAL`。
 `ls` / `stats` / `get` / `search` / `summarize` / `audit` / `monitor` / `sec` /
-`llm status` / `model list` / `sync status` / `debug` 已返回结构化数据；
-其余命令暂以 `data.text` 给出文本，随版本逐步替换。
+`llm status` / `model list` / `sync status` / `debug` / `import` / `mkdir` /
+`mv` / `paths` / `export` 已返回结构化数据；其余命令暂以 `data.text` 给出文本，
+随版本逐步替换。
 
 ---
 
@@ -399,15 +408,79 @@ dsai> sync pull --remote /mnt/network-drive/dsai
 
 ---
 
+### 9. 批量导入与虚拟目录
+
+**先补的是一笔旧账**：v0.5 的 `items` 表只有 schema/大小/标签，**没有文件名、
+内容类型、所在目录**。于是「存进去就认不出是什么」「导出得到 `export_a3f2b8c9.bin`」。
+v0.6.0 起三列补齐，旧库打开即自动迁移（`path` 回填 `/`，`name` 留空、显示回退到
+ref 前缀——不编造假文件名）。
+
+**导入是幂等的**：去重权威是内容指纹（`HMAC-SHA256(master_key, 明文)`），
+不是路径、也不是 `ref`（每次加密 nonce 不同，同一份明文会有不同 `ref`）。
+同一目录重复导入，新增数恒为 0。
+
+```bash
+# 先出预览报告（不写库）
+dsai> import ~/Documents --into /docs
+📥 扫描 /home/me/Documents
+   目标目录 /docs（保留源目录结构）
+   共 1001 个文件：新增 1000 / 重复 0 / 跳过 1
+   PII 命中：MOBILE 1000（已标记，未脱敏）
+   目录跳过 1 个（噪声/隐藏/符号链接），如 .git/
+   跳过明细：
+     - 不支持的类型 .png: img.png
+
+# 确认后加 --yes 才写库；非交互下不给 --yes 直接 E_USAGE 退出 2
+dsai> import ~/Documents --into /docs --yes
+✅ 导入完成：新增 1000 / 重复 0 / 跳过 1 / 失败 0
+   耗时 24.5s，40.8 文件/秒
+```
+
+| 规则 | 行为 |
+|---|---|
+| 支持类型 | `.md` `.txt` `.rst` `.log` `.org` → `note`；`.csv` `.tsv` → `table`；`.json` `.jsonl` `.ndjson` → `json` |
+| 其它类型 | **显式计入「跳过」并给出原因**，不静默丢弃（图片/音视频/PDF 均属此类） |
+| PDF | 未内置解析器（单文件分发不引 pypdf），报「可用 `put` 单文件原样存入」 |
+| 扩展名对但内容是二进制 | 计入「跳过（非 UTF-8 文本）」，不入库一坨乱码 |
+| 噪声目录 | `.git` / `node_modules` / `__pycache__` / `venv` 等默认不递归，报告里明示 |
+| 超大文件 | > 100 MB 跳过 |
+
+**虚拟目录是元数据投影，不是内核文件系统**：`path` 只是 `items` 上的一列，
+`ref` 与内容寻址存储完全不变——改路径不改变条目身份。因此：
+
+```bash
+dsai> mkdir /work/2026                    # 建目录（自动建祖先）
+dsai> mv /work/2026 /archive/2026         # 目标不存在 → 改名 + 移动一步完成
+dsai> mv /docs /archive                   # 目标已存在 → 搬进该目录
+dsai> ls /archive                         # 子目录 + 直属条目
+dsai> paths                               # 全部目录树
+dsai> export --tree ~/restore             # 按 path 还原真实目录
+dsai> export --flat ~/flat                # 全部平铺（v0.5 行为）
+```
+
+> **导出命名变更**：有 `name` 时恢复原名与扩展名；旧数据没有 `name` 才退回
+> `export_<ref8>.bin`。既有脚本里写死的 `export_*.bin` 不会突然消失。
+> 路径里出现同名条目（不同内容）时自动加 `-2` 后缀，不覆盖。
+
+---
+
 ## 命令参考
 
 ```
 基础操作
-  put <文件> [schema]     存入文件（自动分类 + 摘要 + 标签，--mask 存脱敏副本）
-  get <引用>              读取解密数据（支持 ls 显示的短引用前缀）
-  ls [schema]             列出数据（--sensitive 仅看敏感）
+  put <文件> [schema] [--path 目录] [--name 名称] [--mask]
+                          存入文件（自动分类 + 摘要 + 标签，保留文件名/类型/目录）
+  get <引用> [--out 路径]  读取解密数据（--out 落盘并恢复原名与扩展名）
+  ls [目录|类型] [--sensitive]  列出数据（/ 开头为目录视图；裸词按类型过滤）
   rm <引用>               安全删除（3次覆写）
 
+导入与目录
+  import <路径> [--into 目录] [--flat] [--include-hidden] [--yes]
+                          批量递归导入（内容指纹去重，默认先出预览报告再确认）
+  mkdir <目录> [...]      创建虚拟目录（自动建祖先）
+  mv <引用|目录> <目标>    移动/改名（目标是已有目录则搬入，否则末段视为新名）
+  paths                   列出全部虚拟目录
+  
 搜索与AI
   search <关键词>         搜索（启用本地 embedding 后为语义检索，附 score）
   classify <文本>         测试 AI 分类能力
@@ -469,7 +542,9 @@ dsai> sync pull --remote /mnt/network-drive/dsai
   oblivion tombstones [条数] 查看删除审计（指纹留痕，不存原文）
 
 系统
-  export <引用> [路径]    导出数据
+  export <引用> [路径]    单条导出（有原名则恢复原名与扩展名）
+  export --tree <目录> [--from /子目录]  按虚拟目录还原真实目录树
+  export --flat <目录>    全部平铺到一个目录
   debug --system-info     系统信息
   help                    显示帮助
   quit                    安全退出（锁定保险箱）

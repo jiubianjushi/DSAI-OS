@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Optional, Iterator, List
 from dataclasses import dataclass
 
+from dsai.core import vpath
+
 
 @dataclass
 class DataItem:
@@ -74,6 +76,40 @@ class DataVault:
         if "pii" not in cols:
             conn.execute("ALTER TABLE items ADD COLUMN pii TEXT")
 
+        # v0.6.0 M2：元数据三列。没有这三列，入库即丢失「它是什么文件、
+        # 放在哪」，列表认不出、导出还原不了、更无法组织成目录。
+        added_name = "name" not in cols
+        if added_name:
+            conn.execute("ALTER TABLE items ADD COLUMN name TEXT")
+        if "mime" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN mime TEXT")
+        if "path" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN path TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_path ON items(path)")
+
+        # 旧条目回填：name 保持空（显示与导出回退到 ref 前缀，不编造假文件名），
+        # mime 用通用二进制类型，path 落根目录。
+        conn.execute(
+            "UPDATE items SET path = ? WHERE path IS NULL OR path = ''", ("/",)
+        )
+        conn.execute(
+            "UPDATE items SET mime = 'application/octet-stream' "
+            "WHERE mime IS NULL OR mime = ''"
+        )
+
+        # 虚拟目录表：只记录「显式存在但可能没有条目」的目录。有父无子、
+        # 有子无父都算坏状态，因此 ensure_dir 会把祖先一并登记。
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS dirs (
+                path TEXT PRIMARY KEY,
+                created TEXT
+            )
+        """)
+        conn.execute(
+            "INSERT OR IGNORE INTO dirs (path, created) VALUES (?, datetime('now'))",
+            ("/",),
+        )
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS access_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -99,8 +135,16 @@ class DataVault:
             classification: str = "personal",
             tags: List[str] = None,
             summary: str = "",
-            pii: List[str] = None) -> str:
-        """存入数据：分类 → 加密 → 哈希寻址 → 索引"""
+            pii: List[str] = None,
+            name: str = "",
+            mime: str = "",
+            path: str = "/") -> str:
+        """存入数据：分类 → 加密 → 哈希寻址 → 索引
+
+        ``name`` / ``mime`` / ``path`` 是 v0.6.0 起记录的来源信息：文件名、
+        内容类型、所在虚拟目录。它们只是元数据，不参与 ``ref`` 计算——
+        内容寻址的权威始终是密文哈希，改路径不会改变条目身份。
+        """
         if tags is None:
             tags = []
         if pii is None:
@@ -109,6 +153,8 @@ class DataVault:
         encrypted = self._encrypt(raw_data)
         ref = hashlib.sha256(encrypted).hexdigest()
         fingerprint = self._content_fingerprint(raw_data)
+
+        dirpath = vpath.normalize(path)
 
         subdir = self.raw_dir / ref[:2]
         subdir.mkdir(exist_ok=True)
@@ -120,10 +166,18 @@ class DataVault:
         conn = sqlite3.connect(str(self.db_path))
         conn.execute("""
             INSERT OR REPLACE INTO items
-            (ref, schema, size, classification, created, tags, summary, fingerprint, pii)
-            VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?)
+            (ref, schema, size, classification, created, tags, summary, fingerprint,
+             pii, name, mime, path)
+            VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?)
         """, (ref, schema, len(raw_data), classification, json.dumps(tags),
-              summary, fingerprint, json.dumps(pii)))
+              summary, fingerprint, json.dumps(pii),
+              name or "", mime or "application/octet-stream", dirpath))
+        # 目录登记与写入同一事务连接：否则并发下会出现「有父无子」的悬空目录
+        for ancestor in vpath.ancestors(dirpath):
+            conn.execute(
+                "INSERT OR IGNORE INTO dirs (path, created) "
+                "VALUES (?, datetime('now'))", (ancestor,),
+            )
         conn.commit()
         conn.close()
 
@@ -164,8 +218,8 @@ class DataVault:
         """
         conn = sqlite3.connect(str(self.db_path))
         row = conn.execute(
-            "SELECT ref, schema, size, classification, created, tags, summary, pii "
-            "FROM items WHERE ref = ?", (ref,),
+            "SELECT ref, schema, size, classification, created, tags, summary, pii, "
+            "name, mime, path FROM items WHERE ref = ?", (ref,),
         ).fetchone()
         conn.close()
 
@@ -180,6 +234,9 @@ class DataVault:
             "tags": json.loads(row[5]) if row[5] else [],
             "summary": row[6] or "",
             "pii": json.loads(row[7]) if row[7] else [],
+            "name": row[8] or "",
+            "mime": row[9] or "application/octet-stream",
+            "path": row[10] or "/",
         }
 
     def set_embedding(self, ref: str, vector: List[float]) -> None:
@@ -246,8 +303,13 @@ class DataVault:
 
     def query(self, schema: str = None,
               classification: str = None,
-              tag: str = None) -> Iterator[dict]:
-        """查询数据（仅返回元数据）"""
+              tag: str = None,
+              path: str = None) -> Iterator[dict]:
+        """查询数据（仅返回元数据）。
+
+        ``path`` 为``None`` 时全库；给值则只返回该目录**直属**条目（不含
+        子目录），目录浏览由 :meth:`list_dir` 组装，两者语义不同不混用。
+        """
         conn = sqlite3.connect(str(self.db_path))
 
         conditions = []
@@ -262,12 +324,16 @@ class DataVault:
         if tag:
             conditions.append("tags LIKE ?")
             params.append(f"%{tag}%")
+        if path is not None:
+            conditions.append("path = ?")
+            params.append(vpath.normalize(path))
 
         where = " AND ".join(conditions) if conditions else "1=1"
 
         cursor = conn.execute(
             f"SELECT ref, schema, size, classification, created, tags, summary, pii, "
-            f"fingerprint FROM items WHERE {where} ORDER BY created DESC",
+            f"fingerprint, name, mime, path FROM items WHERE {where} "
+            f"ORDER BY created DESC",
             params
         )
 
@@ -282,9 +348,192 @@ class DataVault:
                 "summary": row[6] or "",
                 "pii": json.loads(row[7]) if row[7] else [],
                 "fingerprint": row[8],
+                "name": row[9] or "",
+                "mime": row[10] or "application/octet-stream",
+                "path": row[11] or "/",
             }
 
         conn.close()
+
+    def find_by_fingerprint(self, fingerprint: str) -> Optional[dict]:
+        """按内容指纹找已存在的条目（导入去重用）。
+
+        去重权威是**内容指纹**，不是 ``ref``：``ref`` 每次加密都用新 nonce，
+        同一份明文两次入库得到不同 ``ref``，但指纹相同。也不是 ``path``——
+        同一内容出现在不同路径仍算重复。
+        """
+        if not fingerprint:
+            return None
+        conn = sqlite3.connect(str(self.db_path))
+        row = conn.execute(
+            "SELECT ref, name, path FROM items WHERE fingerprint = ? LIMIT 1",
+            (fingerprint,),
+        ).fetchone()
+        conn.close()
+        if not row:
+            return None
+        return {"ref": row[0], "name": row[1] or "", "path": row[2] or "/"}
+
+    def ensure_dir(self, path) -> List[str]:
+        """创建目录（含全部祖先），返回本次新建的路径列表。"""
+        target = vpath.normalize(path)
+        conn = sqlite3.connect(str(self.db_path))
+        created = []
+        for ancestor in vpath.ancestors(target):
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO dirs (path, created) VALUES (?, datetime('now'))",
+                (ancestor,),
+            )
+            if cur.rowcount > 0:
+                created.append(ancestor)
+        conn.commit()
+        conn.close()
+        return created
+
+    def has_dir(self, path) -> bool:
+        conn = sqlite3.connect(str(self.db_path))
+        row = conn.execute(
+            "SELECT 1 FROM dirs WHERE path = ?", (vpath.normalize(path),)
+        ).fetchone()
+        conn.close()
+        return row is not None
+
+    def list_dirs(self) -> List[str]:
+        """全部目录（排序后），供 ``paths`` 展示。"""
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute("SELECT path FROM dirs").fetchall()
+        conn.close()
+        return sorted({vpath.normalize(r[0] or "/") for r in rows})
+
+    def item_counts(self) -> dict:
+        """每个目录的**直属**条目数（不含子目录）。"""
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT path, COUNT(*) FROM items GROUP BY path"
+        ).fetchall()
+        conn.close()
+        return {vpath.normalize(p or "/"): c for p, c in rows}
+
+    def list_dir(self, path: str = "/") -> dict:
+        """列目录：直属条目 + 直属子目录（含子树条目数）。
+
+        子目录来源是 ``dirs`` 表与 ``items.path`` 的并集再补祖先——只信一边
+        都会漏：``dirs`` 可能被手工清理过，旧数据也可能没有对应 ``dirs`` 行。
+        """
+        target = vpath.normalize(path)
+        counts = self.item_counts()
+
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT ref, schema, size, classification, created, name, mime, path, pii "
+            "FROM items WHERE path = ? ORDER BY name, created DESC", (target,)
+        ).fetchall()
+        conn.close()
+
+        items = [
+            {
+                "ref": r[0],
+                "schema": r[1],
+                "size": r[2],
+                "classification": r[3],
+                "created": r[4],
+                "name": r[5] or "",
+                "mime": r[6] or "application/octet-stream",
+                "path": r[7] or "/",
+                "pii": json.loads(r[8]) if r[8] else [],
+            }
+            for r in rows
+        ]
+
+        tree = set(self.list_dirs()) | set(counts)
+        for p in list(tree):
+            tree.update(vpath.ancestors(p))
+        children = sorted(
+            p for p in tree if p != target and vpath.parent(p) == target
+        )
+
+        def subtree_count(directory: str) -> int:
+            prefix = directory.rstrip("/") + "/"
+            return sum(
+                c for p, c in counts.items()
+                if p == directory or p.startswith(prefix)
+            )
+
+        return {
+            "path": target,
+            "dirs": [
+                {"path": d, "name": vpath.basename(d), "item_count": subtree_count(d)}
+                for d in children
+            ],
+            "items": items,
+            "item_count": len(items),
+        }
+
+    def set_path(self, ref: str, path: str) -> bool:
+        """单条条目改所在目录（不改内容、不改 ref）。"""
+        target = vpath.normalize(path)
+        conn = sqlite3.connect(str(self.db_path))
+        cur = conn.execute("UPDATE items SET path = ? WHERE ref = ?", (target, ref))
+        for ancestor in vpath.ancestors(target):
+            conn.execute(
+                "INSERT OR IGNORE INTO dirs (path, created) VALUES (?, datetime('now'))",
+                (ancestor,),
+            )
+        conn.commit()
+        conn.close()
+        return cur.rowcount > 0
+
+    def rename(self, ref: str, name: str) -> bool:
+        """单条条目改名（name 是展示名，不参与寻址）。"""
+        conn = sqlite3.connect(str(self.db_path))
+        cur = conn.execute("UPDATE items SET name = ? WHERE ref = ?", (name, ref))
+        conn.commit()
+        conn.close()
+        return cur.rowcount > 0
+
+    def move_path(self, src: str, dst: str) -> dict:
+        """移动整棵子树：把 ``src`` 及其下所有条目/子目录改挂到 ``dst`` 下。"""
+        s = vpath.normalize(src)
+        d = vpath.normalize(dst)
+        if s == vpath.ROOT:
+            raise ValueError("不能移动根目录")
+        if vpath.is_under(d, s):
+            raise ValueError(f"不能把 {s} 移动到它自己的子目录 {d}")
+
+        conn = sqlite3.connect(str(self.db_path))
+        dir_rows = [r[0] for r in conn.execute("SELECT path FROM dirs")]
+        item_rows = conn.execute("SELECT ref, path FROM items").fetchall()
+
+        moving_dirs = [p for p in dir_rows if p and vpath.is_under(p, s)]
+        moving_items = [(ref, p) for ref, p in item_rows
+                        if vpath.is_under(p or vpath.ROOT, s)]
+
+        # 先删再插：目标路径可能与源子树内某路径重合（如 /a 移入 /a/b）
+        for p in moving_dirs:
+            conn.execute("DELETE FROM dirs WHERE path = ?", (p,))
+        for p in moving_dirs:
+            conn.execute(
+                "INSERT OR IGNORE INTO dirs (path, created) VALUES (?, datetime('now'))",
+                (vpath.rebase(p, s, d),),
+            )
+        for ancestor in vpath.ancestors(d):
+            conn.execute(
+                "INSERT OR IGNORE INTO dirs (path, created) VALUES (?, datetime('now'))",
+                (ancestor,),
+            )
+        for ref, p in moving_items:
+            conn.execute(
+                "UPDATE items SET path = ? WHERE ref = ?",
+                (vpath.rebase(p or vpath.ROOT, s, d), ref),
+            )
+        conn.commit()
+        conn.close()
+        return {
+            "src": s,
+            "dst": d,
+            "dirs": len(moving_dirs),
+            "items": len(moving_items),
+        }
 
     def stats(self) -> dict:
         """数据统计"""

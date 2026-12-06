@@ -61,6 +61,8 @@ from dsai.ai.llm import LocalLLM
 from dsai.ai.embedding import LocalEmbedder
 from dsai.ai.model_store import ModelStore
 from dsai.ai.insights import DeepAnalyzer
+from dsai.core import vpath
+from dsai.core.importer import BulkImporter, infer_mime
 
 
 def _lease_guard(broker):
@@ -365,10 +367,18 @@ class DSAIOS:
             return None
         elif action == "put":
             return self._cmd_put(cmd)
+        elif action == "import":
+            return self._cmd_import(cmd)
         elif action == "get":
             return self._cmd_get(cmd)
         elif action == "ls":
             return self._cmd_list(cmd)
+        elif action == "mkdir":
+            return self._cmd_mkdir(cmd)
+        elif action == "mv":
+            return self._cmd_mv(cmd)
+        elif action == "paths":
+            return self._cmd_paths(cmd)
         elif action == "rm":
             return self._cmd_delete(cmd)
         elif action == "stats":
@@ -429,9 +439,16 @@ class DSAIOS:
     def _show_help(self):
         print("""
 命令：
-  put <file> [schema]     存入文件（自动分类 + 摘要，--mask 存脱敏副本）
-  get <引用>               读取数据
-  ls [schema]             列出数据（--sensitive 仅看敏感）
+  put <file> [schema] [--path 目录] [--name 名称] [--mask]
+                          存入单个文件（保留文件名/类型/所在目录，--mask 存脱敏副本）
+  import <路径> [--into 目录] [--flat] [--include-hidden] [--yes]
+                          批量递归导入（指纹去重，默认先出预览再确认）
+  get <引用> [--out 路径]   读取数据（--out 落盘并恢复原名与扩展名）
+  ls [目录|类型] [--sensitive]
+                          列出数据（/ 开头为目录视图；裸词按类型过滤）
+  mkdir <目录>             创建虚拟目录（自动建祖先）
+  mv <引用|目录> <目标>     移动/改名（目标是已存在目录则搬入，否则末段视为新名）
+  paths                    列出全部虚拟目录
   rm <引用>               删除数据
   search <关键词>          搜索（按标签/分类）
   classify <文本>          AI分类测试
@@ -453,7 +470,9 @@ class DSAIOS:
   analyze                      深度分析（跨条目关联，可解释报告，含血缘）
   insights                     个性化洞察（主动建议，可回源）
   stats                    数据统计
-  export <引用> [路径]      导出数据
+  export <引用> [路径]      单条导出（有原名则恢复原名）
+  export --tree <目录> [--from /子目录]   按虚拟目录还原真实目录树
+  export --flat <目录>      全部平铺导出
   debug --system-info     系统信息
   help                     显示帮助
   quit                     退出
@@ -472,16 +491,21 @@ class DSAIOS:
 
     def _cmd_put(self, cmd):
         """存入数据"""
-        if len(cmd) < 2:
-            raise usage_error("用法: put <文件路径> [模式] [--mask]")
+        positionals = self._positionals(cmd, valued_flags=("--path", "--name"))
+        if not positionals:
+            raise usage_error("用法: put <文件路径> [模式] [--mask] [--path <目录>]")
 
-        file_path = Path(cmd[1])
+        file_path = Path(positionals[0])
         if not file_path.exists():
             raise not_found(f"文件不存在: {file_path}")
 
-        schema = cmd[2] if len(cmd) > 2 and not cmd[2].startswith("--") else "file"
+        schema = positionals[1] if len(positionals) > 1 else "file"
         want_mask = "--mask" in cmd
-
+        target_dir = self._flag_value(cmd, "--path") or "/"
+        try:
+            target_dir = vpath.normalize(target_dir)
+        except vpath.PathError as exc:
+            raise usage_error(str(exc))
         with open(file_path, "rb") as f:
             data = f.read()
 
@@ -502,6 +526,11 @@ class DSAIOS:
         tags = self.ai.suggest_tags(text_preview)
         summary = self.ai.summarize(text_preview)
 
+        # 文件名与类型是 v0.6.0 起必须记住的：没有它们，列表认不出、
+        # 导出还原不了、目录也组织不起来。
+        doc_name = self._flag_value(cmd, "--name") or file_path.name
+        mime = infer_mime(doc_name)
+
         packet = UDIPacket(
             schema=schema,
             payload=data,
@@ -509,10 +538,15 @@ class DSAIOS:
             tags=tags,
             summary=summary,
             pii=pii_types,
+            name=doc_name,
+            mime=mime,
+            path=target_dir,
         )
 
         ref = self.udi.create(packet)
         print(f"✅ 已存储: {ref[:16]}...")
+        print(f"   文件: {doc_name}  ({mime})")
+        print(f"   目录: {target_dir}")
         print(f"   分类: {detected_class}")
         print(f"   标签: {', '.join(tags)}")
         if summary and summary != text_preview.strip():
@@ -541,6 +575,9 @@ class DSAIOS:
                     tags=tags + ["masked", "derived"],
                     summary=f"脱敏副本（源自 {ref[:16]}...）",
                     pii=[],
+                    name=f"{Path(doc_name).stem}-masked{Path(doc_name).suffix}",
+                    mime=mime,
+                    path=target_dir,
                 ))
                 print(f"🛡️  已存脱敏副本: {masked_ref[:16]}...（{len(sensitive)} 处打码，分类=public）")
             except (UnicodeDecodeError, ValueError):
@@ -551,6 +588,9 @@ class DSAIOS:
 
         return {
             "ref": ref,
+            "name": doc_name,
+            "mime": mime,
+            "path": target_dir,
             "schema": schema,
             "classification": detected_class,
             "tags": tags,
@@ -560,6 +600,41 @@ class DSAIOS:
             "masked_ref": masked_ref,
         }
 
+
+    @staticmethod
+    def _flag_value(cmd, flag, default=None):
+        """取 ``--flag value`` 或 ``--flag=value`` 的值。
+
+        同时支持两种写法不是讲究，是必要：``--path=/a`` 在 shell 里不需要
+        引号，用户更常这么写；只认一种就得报「参数不对」教用户改。
+        """
+        for i, arg in enumerate(cmd):
+            if arg == flag and i + 1 < len(cmd):
+                return cmd[i + 1]
+            if arg.startswith(flag + "="):
+                return arg[len(flag) + 1:]
+        return default
+
+    @staticmethod
+    def _positionals(cmd, valued_flags=()):
+        """取非开关的位置参数（``--flag value`` 的 value 会被跳过）。
+
+        不做这一步，``get --out a.txt <ref>`` 里 ``a.txt`` 会被当成引用，
+        ``put --path /docs f.md`` 里 ``/docs`` 会被当成 schema。
+        """
+        out = []
+        skip = False
+        for arg in cmd[1:]:
+            if skip:
+                skip = False
+                continue
+            if arg in valued_flags:
+                skip = True
+                continue
+            if any(arg.startswith(f + "=") for f in valued_flags):
+                continue
+            out.append(arg)
+        return out
 
     def _resolve_ref(self, ref: str):
         """把完整引用或短前缀解析为完整引用。
@@ -586,22 +661,42 @@ class DSAIOS:
         return matches[0]
 
     def _cmd_get(self, cmd):
-        """读取数据"""
-        if len(cmd) < 2:
-            raise usage_error("用法: get <引用>", hint="支持完整引用或 ls 显示的短前缀")
+        """读取数据。``--out <路径>`` 落盘并恢复原文件名，不打印正文。"""
+        positionals = self._positionals(cmd, valued_flags=("--out",))
+        if not positionals:
+            raise usage_error("用法: get <引用> [--out <路径>]",
+                              hint="支持完整引用或 ls 显示的短前缀")
 
-        ref = self._resolve_ref(cmd[1])
+        out_path = self._flag_value(cmd, "--out")
+        ref = self._resolve_ref(positionals[0])
         if ref is None:
-            raise not_found(f"数据不存在: {cmd[1]}")
+            raise not_found(f"数据不存在: {positionals[0]}")
 
         data = self.udi.read(ref)
 
         if data is None:
-            raise not_found(f"数据不存在: {cmd[1]}")
+            raise not_found(f"数据不存在: {positionals[0]}")
+
+        meta = self.vault.get_meta(ref) or {}
+
+        if out_path:
+            target = Path(out_path)
+            # 用户给的是目录 → 用元数据里的原名，扩展名不丢
+            if target.is_dir() or out_path.endswith(("/", "\\")):
+                target = target / self._export_name(meta, ref)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            print(f"✅ 已写出: {target}（{len(data)} bytes）")
+            return {
+                "ref": ref,
+                "name": meta.get("name") or "",
+                "path": str(target),
+                "size": len(data),
+                "mime": meta.get("mime"),
+            }
 
         # PII 提示：读取含敏感信息的数据时，提醒可生成脱敏副本
-        meta = self.vault.get_meta(ref)
-        if meta and meta.get("pii"):
+        if meta.get("pii"):
             print(f"⚠️  该数据含敏感信息: {', '.join(meta['pii'])}")
             print(f"   提示：可用 mask {ref[:16]}... 生成脱敏副本")
 
@@ -627,31 +722,355 @@ class DSAIOS:
             }
 
     def _cmd_list(self, cmd):
-        """列出数据"""
+        """列出数据。
+
+        三种目标，判定规则必须**可预测**（同一个词不能这周当目录、下周当类型）：
+
+        - 无参数 → 根目录视图（子目录 + 直属条目）
+        - 以 ``/`` 开头 → 目录视图
+        - 其它裸词 → 按 ``schema`` 过滤（v0.5 起的旧行为，不破坏既有脚本）
+
+        裸词没匹配到类型、但存在同名目录时给出提示，而不是干巴巴「暂无数据」。
+        """
         if "--sensitive" in cmd:
             items = list(self.udi.find(classification="sensitive"))
-        else:
-            schema = cmd[1] if len(cmd) > 1 else None
-            items = list(self.udi.find(schema=schema))
+            return self._render_items(items, title="敏感数据（全库）")
 
+        positionals = self._positionals(cmd, valued_flags=("--path",))
+        target = self._flag_value(cmd, "--path")
+        if target is None:
+            target = positionals[0] if positionals else None
+
+        if target is None:
+            return self._render_dir(vpath.ROOT)
+        if target.startswith("/") or target.startswith("\\"):
+            return self._render_dir(target)
+
+        items = list(self.udi.find(schema=target))
+        if items:
+            return self._render_items(items, title=f"类型 {target}")
+
+        guess = "/" + target
+        try:
+            view = self.vault.list_dir(guess)
+        except vpath.PathError as exc:
+            raise usage_error(str(exc))
+        if view["items"] or view["dirs"]:
+            print(f"ℹ️  '{target}' 不是数据类型，按目录处理；下次可直接写 {guess}")
+            return self._render_dir(guess)
+
+        raise not_found(f"没有类型为 '{target}' 的数据，也没有目录 {guess}",
+                        hint="ls 查看根目录")
+
+    def _render_dir(self, path):
+        """目录视图：先子目录，再直属条目。"""
+        try:
+            view = self.vault.list_dir(path)
+        except vpath.PathError as exc:
+            raise usage_error(str(exc))
+
+        print(f"\n📂 {view['path']}   （{view['item_count']} 条，"
+              f"{len(view['dirs'])} 个子目录）")
+        if not view["dirs"] and not view["items"]:
+            print("   （空目录）")
+            return {"path": view["path"], "dirs": [], "items": [], "count": 0}
+
+        for d in view["dirs"]:
+            print(f"   📁 {d['name']}/  {d['item_count']} 条")
+
+        if view["items"]:
+            if view["dirs"]:
+                print()
+            self._print_item_rows(view["items"])
+
+        return {
+            "path": view["path"],
+            "dirs": view["dirs"],
+            "items": view["items"],
+            "count": view["item_count"],
+        }
+
+    def _render_items(self, items, title: str = ""):
+        """平铺条目视图（类型过滤 / 敏感过滤用）。"""
+        if title:
+            print(f"\n🗂  {title}：{len(items)} 条")
         if not items:
             print("暂无数据")
             return {"items": [], "count": 0}
-
-        print(f"\n{'引用':<18} {'类型':<10} {'分类':<10} {'大小':<9} {'时间':<10} PII")
-        print("-" * 82)
-
-        for item in items:
-            ref_short = item['ref'][:16] + "..."
-            size = self._format_size(item['size'])
-            pii = item.get('pii') or []
-            pii_str = ",".join(pii) if pii else "-"
-            print(f"{ref_short:<18} {item['schema']:<10} "
-                  f"{item['classification']:<10} {size:<9} "
-                  f"{item['created'][:10]:<10} {pii_str}")
-
+        self._print_item_rows(items)
         return {"items": items, "count": len(items)}
 
+    def _print_item_rows(self, items):
+        header = (f"   {'名称':<24} {'类型':<9} {'分类':<10} {'大小':<9} "
+                  f"{'目录':<16} 引用")
+        print(header)
+        print("   " + "-" * 86)
+        for item in items:
+            name = item.get("name") or f"<{item['ref'][:8]}>"
+            if len(name) > 23:
+                name = name[:22] + "…"
+            directory = item.get("path") or "/"
+            if len(directory) > 15:
+                directory = "…" + directory[-14:]
+            size = self._format_size(item["size"])
+            pii = item.get("pii") or []
+            pii_mark = f" [PII:{','.join(pii)}]" if pii else ""
+            print(f"   {name:<24} {item['schema']:<9} {item['classification']:<10} "
+                  f"{size:<9} {directory:<16} {item['ref'][:16]}…{pii_mark}")
+
+
+    # ---------------------------------------------------------------- 批量导入
+    def _cmd_import(self, cmd):
+        """批量导入：递归扫描 → 指纹去重 → 默认先出报告再确认。"""
+        positionals = self._positionals(cmd, valued_flags=("--into",))
+        if not positionals:
+            raise usage_error(
+                "用法: import <路径> [--into <目录>] [--flat] [--include-hidden] [--yes]",
+                hint="不带 --yes 时先出预览报告，确认后才写库",
+            )
+
+        root = positionals[0]
+        if not Path(root).expanduser().exists():
+            raise not_found(f"路径不存在: {root}")
+
+        into = self._flag_value(cmd, "--into") or vpath.ROOT
+        try:
+            into = vpath.normalize(into)
+        except vpath.PathError as exc:
+            raise usage_error(str(exc))
+
+        keep_tree = "--flat" not in cmd
+        importer = BulkImporter(self.vault, self.udi, self.ai)
+        plan = importer.plan(
+            root, into=into, keep_tree=keep_tree,
+            include_hidden="--include-hidden" in cmd,
+        )
+
+        self._print_import_plan(plan)
+
+        if not plan["counts"]["import"]:
+            print("没有需要导入的文件（全部重复或跳过）。")
+            return {
+                "dry_run": True,
+                "scanned": plan["scanned"],
+                "imported": 0,
+                "duplicate": plan["counts"]["duplicate"],
+                "skipped": plan["counts"]["skipped"],
+                "items": [],
+            }
+
+        confirmed = self.opts.assume_yes or "--yes" in cmd
+        if not confirmed:
+            if self.non_interactive or self.opts.no_prompt:
+                raise usage_error(
+                    "非交互模式下 import 需要 --yes",
+                    hint="先看报告：dsai import <路径>；确认后加 --yes 再跑一次",
+                )
+            answer = input(f"\n确认导入 {plan['counts']['import']} 个文件? [y/N] ")
+            confirmed = answer.strip().lower() == "y"
+
+        if not confirmed:
+            print("已取消，未写入任何数据。")
+            return {
+                "dry_run": True,
+                "cancelled": True,
+                "scanned": plan["scanned"],
+                "would_import": plan["counts"]["import"],
+            }
+
+        # 只在整批结束时刷新一次能力阶梯：放在循环里是 O(n²) 全表统计
+        progress = self._import_progress if self._is_tty() else None
+        result = importer.run(plan, progress=progress)
+        if progress is not None:
+            print()
+        self._refresh_ai()
+
+        counts = result["counts"]
+        print(f"\n✅ 导入完成：新增 {counts['imported']} / 重复 {counts['duplicate']} / "
+              f"跳过 {counts['skipped']} / 失败 {counts['failed']}")
+        print(f"   耗时 {result['elapsed']}s，{result['rate']} 文件/秒")
+        if result["failed"]:
+            for f in result["failed"][:10]:
+                print(f"   ❌ {f['src']}: {f['error']}")
+
+        return {
+            "dry_run": False,
+            "root": result["root"],
+            "scanned": result["scanned"],
+            "imported": counts["imported"],
+            "duplicate": counts["duplicate"],
+            "skipped": counts["skipped"],
+            "failed": counts["failed"],
+            "pii_hits": result["pii_hits"],
+            "elapsed": result["elapsed"],
+            "rate": result["rate"],
+            "items": result["imported"],
+        }
+
+    def _print_import_plan(self, plan):
+        """预览报告：数字必须与真正执行后一致，否则等于骗用户点确认。"""
+        counts = plan["counts"]
+        scope = "保留源目录结构" if plan["keep_tree"] else "全部平铺"
+        print(f"\n📥 扫描 {plan['root']}")
+        print(f"   目标目录 {plan['into']}（{scope}）")
+        print(f"   共 {plan['scanned']} 个文件：新增 {counts['import']} / "
+              f"重复 {counts['duplicate']} / 跳过 {counts['skipped']}")
+
+        if plan["pii_hits"]:
+            hits = "、".join(f"{k} {v}" for k, v in sorted(plan["pii_hits"].items()))
+            print(f"   PII 命中：{hits}（已标记，未脱敏）")
+
+        skipped_dirs = plan["skipped_dirs"]
+        if skipped_dirs:
+            print(f"   目录跳过 {len(skipped_dirs)} 个（噪声/隐藏/符号链接），"
+                  f"如 {Path(skipped_dirs[0][0]).name}/")
+
+        skipped = [it for it in plan["items"] if it["action"] == "skipped"]
+        if skipped:
+            # 按原因归并：20 个 png 逐个列一遍是噪声，用户要的是「为什么」
+            reasons = {}
+            for it in skipped:
+                reasons.setdefault(it["reason"], []).append(it["name"])
+            print("   跳过明细：")
+            for reason, names in reasons.items():
+                sample = "、".join(names[:3])
+                more = f" 等 {len(names)} 个" if len(names) > 3 else ""
+                print(f"     - {reason}: {sample}{more}")
+
+    @staticmethod
+    def _is_tty() -> bool:
+        try:
+            return sys.stdout.isatty()
+        except (AttributeError, ValueError):
+            return False
+
+    @staticmethod
+    def _import_progress(index, total, name):
+        """每 50 个刷一行，避免 1000 行刷屏也避免静默十几秒像卡死。"""
+        if index % 50 == 0 or index == total:
+            shown = name if len(name) <= 24 else name[:23] + "…"
+            sys.stdout.write(f"\r   导入中 {index}/{total}  {shown:<26}")
+            sys.stdout.flush()
+
+    # ---------------------------------------------------------------- 目录
+    def _cmd_mkdir(self, cmd):
+        """创建虚拟目录（含祖先）。"""
+        positionals = self._positionals(cmd)
+        if not positionals:
+            raise usage_error("用法: mkdir <目录> [...]")
+
+        created_all = []
+        for raw in positionals:
+            try:
+                target = vpath.normalize(raw)
+            except vpath.PathError as exc:
+                raise usage_error(str(exc))
+            created = self.vault.ensure_dir(target)
+            created_all.extend(created)
+            if created:
+                print(f"✅ 已创建 {target}"
+                      + (f"（含上级 {len(created) - 1} 层）" if len(created) > 1 else ""))
+            else:
+                print(f"ℹ️  已存在 {target}")
+
+        return {"created": created_all}
+
+    def _cmd_mv(self, cmd):
+        """移动：``mv <引用|目录> <目标目录>`` 或 ``mv <引用> <目录>/<新名>``。"""
+        positionals = self._positionals(cmd)
+        if len(positionals) < 2:
+            raise usage_error("用法: mv <引用|目录> <目标目录 | 目录/新名>")
+
+        src, dst = positionals[0], positionals[1]
+
+        # 目录源：整棵子树搬走
+        if src.startswith("/"):
+            try:
+                src_dir = vpath.normalize(src)
+            except vpath.PathError as exc:
+                raise usage_error(str(exc))
+            if src_dir != vpath.ROOT and self.vault.has_dir(src_dir):
+                try:
+                    dst_path = vpath.normalize(dst)
+                except vpath.PathError as exc:
+                    raise usage_error(str(exc))
+
+                # 目标已存在（是目录或有条目）→ 搬进去保持原名；
+                # 不存在 → 目标就是新路径，即「移动 + 改名」一步完成。
+                # 这正是 shell 的 mv 语义，也是用户说「移成 /archive/demo」的本意。
+                if self.vault.has_dir(dst_path) or self.vault.list_dir(dst_path)["items"]:
+                    final = vpath.join(dst_path, vpath.basename(src_dir))
+                else:
+                    final = dst_path
+
+                self.vault.ensure_dir(vpath.parent(final))
+                result = self.vault.move_path(src_dir, final)
+                print(f"✅ 已移动 {result['src']} → {result['dst']}"
+                      f"（{result['items']} 条，{result['dirs']} 个目录）")
+                return result
+
+        ref = self._resolve_ref(src)
+        if ref is None:
+            raise not_found(f"既不是引用也不是目录: {src}")
+
+        try:
+            dir_part, new_name = self._move_target(dst)
+        except vpath.PathError as exc:
+            raise usage_error(str(exc))
+
+        meta = self.vault.get_meta(ref) or {}
+        self.vault.ensure_dir(dir_part)
+        self.vault.set_path(ref, dir_part)
+        if new_name:
+            self.vault.rename(ref, new_name)
+        final_name = new_name or meta.get("name") or ref[:16]
+        print(f"✅ 已移动 {meta.get('name') or ref[:8]}… → {vpath.join(dir_part, final_name)}")
+        return {
+            "ref": ref,
+            "path": dir_part,
+            "name": final_name,
+        }
+
+    def _move_target(self, dst):
+        """解析 mv 的目标，返回 ``(目录路径, 新名字或 None)``。
+
+        规则与 shell 的 mv 一致：目标已是目录 → 搬进去保持原名；否则最后一段
+        带扩展名 → 前面是目录、最后一段是新名（改名 + 移动一起做）。
+        """
+        d = vpath.normalize(dst)
+        if self.vault.has_dir(d) or self.vault.list_dir(d)["items"]:
+            return d, None
+        base = vpath.basename(d)
+        if "." in base and not base.startswith("."):
+            return vpath.parent(d), base
+        return d, None
+
+    def _cmd_paths(self, cmd):
+        """列出全部虚拟目录（树形）。"""
+        counts = self.vault.item_counts()
+        dirs = self.vault.list_dirs()
+        if not dirs:
+            print("暂无目录")
+            return {"dirs": []}
+
+        rows = []
+        for d in dirs:
+            depth = 0 if d == vpath.ROOT else len(vpath.split(d))
+            rows.append({
+                "path": d,
+                "depth": depth,
+                "item_count": counts.get(d, 0),
+            })
+
+        print(f"\n🌳 虚拟目录（{len(rows)} 个）")
+        for row in rows:
+            if row["path"] == vpath.ROOT:
+                print(f"   /   直属 {row['item_count']} 条")
+                continue
+            indent = "   " + "  " * (row["depth"] - 1)
+            print(f"{indent}📁 {vpath.basename(row['path'])}/  直属 {row['item_count']} 条")
+
+        return {"dirs": rows}
 
     def _cmd_delete(self, cmd):
         """删除数据（不可逆销毁，统一走消亡期 Shredder 留 tombstone 审计）。"""
@@ -1613,23 +2032,128 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         summary = self.ai.summarize(text)
         print(f"\n摘要: {summary}")
 
-    def _cmd_export(self, cmd):
-        """导出数据"""
-        if len(cmd) < 2:
-            raise usage_error("用法: export <引用> [路径]")
+    def _export_name(self, meta, ref):
+        """导出时的文件名：有原名用原名，没有才退回 ``export_<ref8>.bin``。
 
-        ref = cmd[1]
-        path = cmd[2] if len(cmd) > 2 else f"export_{ref[:8]}.bin"
+        旧数据没有 ``name`` 列——不能凭空编一个，否则导出结果看起来像新数据。
+        保持旧命名还有个隐性好处：既有脚本里写死的 ``export_*.bin`` 不会突然
+        消失（路线图 §3.2 明确要求不破坏旧脚本）。
+        """
+        name = (meta or {}).get("name") or ""
+        if name:
+            return vpath.safe_segment(name, fallback=f"export_{ref[:8]}.bin")
+        return f"export_{ref[:8]}.bin"
+
+    def _cmd_export(self, cmd):
+        """导出数据。
+
+        - ``export <引用> [路径|--out 路径]``：单条，有原名则恢复原名与扩展名
+        - ``export --tree <目录> [--from /子目录]``：按 ``path`` 还原真实目录树
+        - ``export --flat <目录>``：全部平铺到一个目录（v0.5 行为）
+        """
+        tree_out = self._flag_value(cmd, "--tree")
+        flat_out = self._flag_value(cmd, "--flat")
+        if tree_out or flat_out:
+            return self._export_bulk(
+                tree_out or flat_out,
+                tree=bool(tree_out),
+                from_path=self._flag_value(cmd, "--from"),
+            )
+
+        positionals = self._positionals(cmd, valued_flags=("--out",))
+        if not positionals:
+            raise usage_error(
+                "用法: export <引用> [路径] | export --tree <目录> [--from /子目录] | "
+                "export --flat <目录>"
+            )
+
+        ref = self._resolve_ref(positionals[0])
+        if ref is None:
+            raise not_found(f"数据不存在: {positionals[0]}")
 
         data = self.udi.read(ref)
         if data is None:
-            raise not_found(f"数据不存在: {ref}")
+            raise not_found(f"数据不存在: {positionals[0]}")
 
-        with open(path, "wb") as f:
-            f.write(data)
+        meta = self.vault.get_meta(ref) or {}
+        raw_out = positionals[1] if len(positionals) > 1 else self._flag_value(cmd, "--out")
 
-        print(f"✅ 已导出到: {path}")
-        return {"ref": ref, "path": path, "size": len(data)}
+        if raw_out:
+            target = Path(raw_out)
+            if target.is_dir() or raw_out.endswith(("/", "\\")):
+                target = target / self._export_name(meta, ref)
+        else:
+            target = Path(self._export_name(meta, ref))
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+        print(f"✅ 已导出到: {target}")
+        return {
+            "ref": ref,
+            "name": meta.get("name") or "",
+            "path": str(target),
+            "size": len(data),
+            "mime": meta.get("mime"),
+        }
+
+    def _export_bulk(self, out_dir, tree: bool = True, from_path=None):
+        """批量导出。目录结构来自 ``path`` 元数据，不是真实文件系统。"""
+        base = Path(out_dir).expanduser()
+        if base.exists() and not base.is_dir():
+            raise usage_error(f"目标已存在且不是目录: {base}")
+
+        scope = vpath.ROOT
+        if from_path:
+            try:
+                scope = vpath.normalize(from_path)
+            except vpath.PathError as exc:
+                raise usage_error(str(exc))
+
+        items = list(self.vault.query())
+        if scope != vpath.ROOT:
+            items = [it for it in items if vpath.is_under(it["path"], scope)]
+
+        if not items:
+            raise not_found(f"{scope} 下没有可导出的条目")
+
+        used = set()
+        written = []
+        for it in items:
+            relative = it["path"]
+            if scope != vpath.ROOT and relative != scope:
+                relative = relative[len(scope):] or vpath.ROOT
+
+            parts = [] if (not tree or relative == vpath.ROOT) else [
+                vpath.safe_segment(seg) for seg in vpath.split(relative)
+            ]
+            name = self._export_name(it, it["ref"])
+
+            target = base.joinpath(*parts, name)
+            # 同目录同名（不同内容、不同 ref）只能加序号，覆盖等于丢数据
+            counter = 2
+            while str(target) in used:
+                stem, dot, ext = name.rpartition(".")
+                target = base.joinpath(*parts, f"{stem}-{counter}.{ext}")
+                counter += 1
+            used.add(str(target))
+
+            data = self.udi.read(it["ref"])
+            if data is None:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            written.append({"ref": it["ref"], "path": str(target), "size": len(data)})
+
+        print(f"✅ 已导出 {len(written)} 条到 {base}"
+              f"（{'按目录还原' if tree else '平铺'}）")
+        return {
+            "out": str(base),
+            "tree": tree,
+            "from": scope,
+            "exported": len(written),
+            "paths": [w["path"] for w in written],
+        }
 
 
     def _cmd_heal(self, cmd):

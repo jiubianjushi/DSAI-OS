@@ -40,6 +40,12 @@ class UDIPacket:
     source: str = "user"
     summary: str = ""
     pii: List[str] = field(default_factory=list)
+    #: 原文件名（含扩展名）。空表示来源不明，展示与导出回退到 ref 前缀。
+    name: str = ""
+    #: 内容类型。空由 vault 落通用二进制类型。
+    mime: str = ""
+    #: 所在虚拟目录（绝对路径，``/`` 为根）。
+    path: str = "/"
 
     def __post_init__(self):
         if self.tags is None:
@@ -89,6 +95,9 @@ class UDI:
             tags=processed.tags,
             summary=processed.summary,
             pii=processed.pii,
+            name=processed.name,
+            mime=processed.mime,
+            path=processed.path,
         )
 
         # 语义向量：若启用 embedder，则随写入存储向量（供语义搜索/去重）
@@ -226,9 +235,10 @@ class UDI:
 
     def find(self, schema: str = None,
              classification: str = None,
-             tag: str = None) -> Iterator[dict]:
-        """发现数据（仅元数据）"""
-        return self.vault.query(schema, classification, tag)
+             tag: str = None,
+             path: str = None) -> Iterator[dict]:
+        """发现数据（仅元数据）。``path`` 给值则只返回该目录直属条目。"""
+        return self.vault.query(schema, classification, tag, path)
 
     def search(self, query: str, top_k: int = 10) -> Iterator[dict]:
         """搜索：启用 embedder 时语义检索，否则关键词匹配（向后兼容）。"""

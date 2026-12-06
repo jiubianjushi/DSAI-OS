@@ -98,6 +98,32 @@ def main():
         run("种子期", "stats 统计", app._cmd_stats)
         run("种子期", "get 读数据", app._cmd_get, ["get", ref])
 
+        # ============ 文件与目录（v0.6.0 M2）============
+        run("目录层", "mkdir 建目录", app._cmd_mkdir, ["mkdir", "/demo/2026"])
+        run("目录层", "put --path 指定目录", app._cmd_put,
+            ["put", str(data_file), "health", "--path", "/demo/2026"])
+        run("目录层", "ls 目录视图", app._cmd_list, ["ls", "/demo"])
+        run("目录层", "paths 目录树", app._cmd_paths, ["paths"])
+        run("目录层", "mv 移动子树", app._cmd_mv, ["mv", "/demo", "/archive/demo"])
+        run("目录层", "ls 移动后", app._cmd_list, ["ls", "/archive/demo/2026"])
+        import_src = tmp / "import_src"
+        (import_src / "notes").mkdir(parents=True)
+        (import_src / "notes" / "a.md").write_text("# a\n联系 13800138000\n", encoding="utf-8")
+        (import_src / "notes" / "b.md").write_text("# b\n第二篇\n", encoding="utf-8")
+        (import_src / "table.csv").write_text("x,y\n1,2\n", encoding="utf-8")
+        (import_src / "skip.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        run("目录层", "import 批量导入", app._cmd_import,
+            ["import", str(import_src), "--into", "/bulk", "--yes"])
+        run("目录层", "import 幂等复跑", app._cmd_import,
+            ["import", str(import_src), "--into", "/bulk", "--yes"])
+        (tmp / "restored").mkdir()
+        run("目录层", "get --out 恢复原名", app._cmd_get,
+            ["get", ref, "--out", str(tmp / "restored")])
+        run("目录层", "export --tree", app._cmd_export,
+            ["export", "--tree", str(tmp / "tree_out")])
+        run("目录层", "export --flat", app._cmd_export,
+            ["export", "--flat", str(tmp / "flat_out")])
+
         # ============ 成长期 ============
         run("成长期", "search 搜索", app._cmd_search, ["search", "health"])
         run("成长期", "classify 分类", app._cmd_classify, ["classify", "高血压患者就诊记录"])
