@@ -12,6 +12,15 @@ DSAI-OS 消亡期 — 冷归档 / 恢复（ColdArchive）
 - **销毁连同归档包**（决策 #12）：``destroy_archive`` 删除本地 + 网络冷存储
   的归档包，并写入删除审计 tombstone（指纹留痕，不存原文）。
 
+**数据移出活跃清单**：归档后数据从 ``items`` 表移出，写入独立的 ``archives``
+表（含元数据 + checksum + archived_at）。这样：
+
+    - ``query()`` / ``NetworkSync`` manifest 不再包含归档 ref（归档数据已移出
+      活跃同步清单，密文改由冷存储承载）——避免「未同步过的数据直接归档后
+      push 崩掉」「归档数据仍出现在活跃清单」的断裂。
+    - 归档态由 ``archives`` 表的存在性体现，``has_archive`` 是判断「是否归档」
+      的权威来源（不依赖 ``items.stage``）。
+
 归档包结构（密文，不含明文元数据）：
 
     {"version": 1, "checksum": "<sha256(ct)>", "nonce_b64": "...", "ct_b64": "..."}
@@ -32,12 +41,6 @@ from typing import Any, Dict, List, Optional
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from dsai.extinction.state import (
-    ensure_stage_column,
-    STAGE_ACTIVE,
-    STAGE_ARCHIVED,
-    STAGE_DESTROYED,
-)
 from dsai.extinction.destroy import ensure_tombstone_table
 
 # 归档密钥派生盐（与主密钥派生，归档包只能用主密钥解密）
@@ -56,8 +59,32 @@ def _archive_rel_path(ref: str) -> str:
     return f"{_ARCHIVE_PREFIX}{ref[:2]}/{ref[2:]}.arc"
 
 
-def _snapshot_meta(vault, ref: str) -> Optional[Dict[str, Any]]:
-    """抓取完整索引行（含 fingerprint，供归档/恢复），不碰明文。"""
+def ensure_archives_table(vault) -> None:
+    """建 archives 表（归档索引，归档数据从 items 移出后落这里）。"""
+    conn = sqlite3.connect(str(vault.db_path))
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS archives (
+                ref TEXT PRIMARY KEY,
+                schema TEXT,
+                size INTEGER,
+                classification TEXT,
+                created TEXT,
+                tags TEXT,
+                summary TEXT,
+                fingerprint TEXT,
+                pii TEXT,
+                checksum TEXT,
+                archived_at TEXT
+            )
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _read_item_meta(vault, ref: str) -> Optional[Dict[str, Any]]:
+    """抓取 items 表完整元数据（含 fingerprint，供归档时打包），不碰明文。"""
     conn = sqlite3.connect(str(vault.db_path))
     try:
         row = conn.execute(
@@ -85,11 +112,105 @@ def _snapshot_meta(vault, ref: str) -> Optional[Dict[str, Any]]:
     }
 
 
-def _delete_item_row(vault, ref: str) -> None:
+def _read_archive_meta(vault, ref: str) -> Optional[Dict[str, Any]]:
+    """读取 archives 表元数据（含 fingerprint + checksum）。"""
+    conn = sqlite3.connect(str(vault.db_path))
+    try:
+        row = conn.execute(
+            """
+            SELECT ref, schema, size, classification, created, tags,
+                   summary, fingerprint, pii, checksum, archived_at
+            FROM archives WHERE ref = ?
+            """,
+            (ref,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    return {
+        "ref": row[0],
+        "schema": row[1],
+        "size": row[2],
+        "classification": row[3],
+        "created": row[4],
+        "tags": json.loads(row[5]) if row[5] else [],
+        "summary": row[6] or "",
+        "fingerprint": row[7],
+        "pii": json.loads(row[8]) if row[8] else [],
+        "checksum": row[9],
+        "archived_at": row[10],
+    }
+
+
+def _remove_item_row(vault, ref: str) -> None:
+    """从活跃清单移除数据（items + embeddings）。"""
     conn = sqlite3.connect(str(vault.db_path))
     try:
         conn.execute("DELETE FROM items WHERE ref = ?", (ref,))
         conn.execute("DELETE FROM embeddings WHERE ref = ?", (ref,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_archive_row(vault, meta: Dict[str, Any], checksum: str) -> None:
+    conn = sqlite3.connect(str(vault.db_path))
+    try:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO archives
+            (ref, schema, size, classification, created, tags, summary,
+             fingerprint, pii, checksum, archived_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                meta["ref"], meta["schema"], meta["size"],
+                meta["classification"], meta["created"],
+                json.dumps(meta.get("tags", [])),
+                meta.get("summary", ""), meta.get("fingerprint"),
+                json.dumps(meta.get("pii", [])), checksum,
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _remove_archive_row(vault, ref: str) -> None:
+    conn = sqlite3.connect(str(vault.db_path))
+    try:
+        conn.execute("DELETE FROM archives WHERE ref = ?", (ref,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_item_row(vault, meta: Dict[str, Any], embedding=None) -> None:
+    conn = sqlite3.connect(str(vault.db_path))
+    try:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO items
+            (ref, schema, size, classification, created, tags, summary,
+             fingerprint, pii)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                meta["ref"], meta["schema"], meta["size"],
+                meta["classification"], meta["created"],
+                json.dumps(meta.get("tags", [])),
+                meta.get("summary", ""), meta.get("fingerprint"),
+                json.dumps(meta.get("pii", [])),
+            ),
+        )
+        if embedding is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO embeddings (ref, vector, dim) "
+                "VALUES (?, ?, ?)",
+                (meta["ref"], json.dumps(embedding), len(embedding)),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -101,18 +222,22 @@ class ColdArchive:
     Args:
         vault: DataVault（提供 raw_dir / db_path / master_key / get_meta）。
         remote: 可选，网络冷存储方（RemoteStore），提供则归档包双份落盘。
+        guards: 可选，可调用对象列表，每个 ``guard(ref) -> (allowed, reason)``，
+            用于注入「交易中互斥」等外部约束（有活跃 lease / open 挂牌的数据
+            禁止归档），任一返回 False 即拒绝归档。
     """
 
-    def __init__(self, vault, remote=None):
+    def __init__(self, vault, remote=None, guards: Optional[List] = None):
         self.vault = vault
         self.remote = remote
         ensure_tombstone_table(vault)
-        ensure_stage_column(vault)
+        ensure_archives_table(vault)
+        self._guards = list(guards) if guards else []
         self._local_root = Path(vault.data_dir) / "archive"
         self._local_root.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
-    # 归档包读写（本地）
+    # 归档包读写（本地 + 网络冷存储）
     # ------------------------------------------------------------------
     def _local_path(self, ref: str) -> Path:
         return self._local_root / ref[:2] / (ref[2:] + ".arc")
@@ -171,21 +296,30 @@ class ColdArchive:
         if self.remote is not None:
             self.remote.delete(_archive_rel_path(ref))
 
+    def _check_guards(self, ref: str) -> None:
+        """归档前守卫校验（交易中互斥等，对齐 LifecycleStage.guards 机制）。"""
+        for guard in self._guards:
+            ok, reason = guard(ref)
+            if not ok:
+                raise ValueError(reason)
+
     # ------------------------------------------------------------------
     # 归档
     # ------------------------------------------------------------------
     def archive(self, ref: str, *, authorized: bool = False) -> Dict[str, Any]:
-        """冷归档：密文打包 → 本地 + 网络冷存储 → 移除活跃密文。
+        """冷归档：密文打包 → 本地 + 网络冷存储 → 移出活跃清单。
 
         决策 #5/#12：归档属高风险，须 ``authorized=True``。
+        归档前执行守卫（有活跃授权/交易中则拒绝）。
 
         Returns:
             ``{ref, checksum, stage, local, remote}``。
         """
         if not authorized:
             raise PermissionError("冷归档须显式授权（authorized=True）")
+        self._check_guards(ref)
 
-        meta = _snapshot_meta(self.vault, ref)
+        meta = _read_item_meta(self.vault, ref)
         if meta is None:
             raise KeyError(f"数据不存在: {ref}")
 
@@ -207,14 +341,15 @@ class ColdArchive:
         arc = self._encrypt_payload(payload)
         self._write(ref, arc)
 
-        # 移除活跃密文（索引保留，stage 置 archived）
+        # 移出活跃清单：删密文文件 + items/embeddings，写入 archives 表
         cipher_path.unlink()
-        self._set_stage(ref, STAGE_ARCHIVED)
+        _remove_item_row(self.vault, ref)
+        _insert_archive_row(self.vault, meta, arc["checksum"])
 
         return {
             "ref": ref,
             "checksum": arc["checksum"],
-            "stage": STAGE_ARCHIVED,
+            "stage": "archived",
             "local": self._local_path(ref).is_file(),
             "remote": self.remote is not None,
         }
@@ -243,49 +378,24 @@ class ColdArchive:
         cipher_path.parent.mkdir(parents=True, exist_ok=True)
         cipher_path.write_bytes(ciphertext)
 
-        # 恢复索引
-        conn = sqlite3.connect(str(self.vault.db_path))
-        try:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO items
-                (ref, schema, size, classification, created, tags, summary,
-                 fingerprint, pii)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    meta["ref"], meta["schema"], meta["size"],
-                    meta["classification"], meta["created"],
-                    json.dumps(meta.get("tags", [])),
-                    meta.get("summary", ""), meta.get("fingerprint"),
-                    json.dumps(meta.get("pii", [])),
-                ),
-            )
-            if payload.get("embedding") is not None:
-                vec = payload["embedding"]
-                conn.execute(
-                    "INSERT OR REPLACE INTO embeddings (ref, vector, dim) "
-                    "VALUES (?, ?, ?)",
-                    (meta["ref"], json.dumps(vec), len(vec)),
-                )
-            conn.commit()
-        finally:
-            conn.close()
+        # 恢复索引（items + embeddings），回到 active
+        _insert_item_row(self.vault, meta, payload.get("embedding"))
 
-        # 删除归档包（本地 + 网络），回到 active
+        # 删除归档包（本地 + 网络）与 archives 行
         self._delete(ref)
-        self._set_stage(ref, STAGE_ACTIVE)
+        _remove_archive_row(self.vault, ref)
 
-        return {"ref": ref, "stage": STAGE_ACTIVE, "restored": True}
+        return {"ref": ref, "stage": "active", "restored": True}
 
     # ------------------------------------------------------------------
     # 销毁归档（决策 #12：销毁连同归档包一起）
     # ------------------------------------------------------------------
     def destroy_archive(self, ref: str, *, reason: str = "",
                         authorized: bool = False) -> Dict[str, Any]:
-        """销毁归档包：写 tombstone → 删除本地/网络归档包 → 清除索引。
+        """销毁归档包：写 tombstone → 删除本地/网络归档包 → 清除归档索引。
 
         归档态数据无活跃密文，销毁即删除归档包（不可逆，连同归档包一起销毁）。
+        指纹从 archives 表读取（决策 #4 留指纹不存原文）。
         """
         if not authorized:
             raise PermissionError("归档销毁须显式授权（authorized=True）")
@@ -294,7 +404,7 @@ class ColdArchive:
         if arc is None:
             raise KeyError(f"归档包不存在: {ref}")
 
-        meta = _snapshot_meta(self.vault, ref)
+        meta = _read_archive_meta(self.vault, ref)
         snap = meta or {"ref": ref, "fingerprint": None, "schema": "",
                         "size": 0, "classification": ""}
 
@@ -321,43 +431,29 @@ class ColdArchive:
         # 2. 删除归档包（本地 + 网络冷存储）
         self._delete(ref)
 
-        # 3. 清除索引（数据彻底消失）
-        _delete_item_row(self.vault, ref)
+        # 3. 清除归档索引（数据彻底消失）
+        _remove_archive_row(self.vault, ref)
 
         return {"ref": ref, "destroyed": True, "tombstone": snap}
 
     # ------------------------------------------------------------------
-    # 查询 / 状态
+    # 查询 / 状态（权威来源 = archives 表）
     # ------------------------------------------------------------------
     def list_archives(self) -> List[Dict[str, Any]]:
-        """列出本地冷存储中的归档包（仅 ref + checksum，不触碰内容）。"""
-        result = []
-        for p in self._local_root.rglob("*.arc"):
-            rel = p.relative_to(self._local_root).as_posix()
-            ref = rel.replace("/", "").replace(".arc", "")
-            try:
-                arc = json.loads(p.read_text(encoding="utf-8"))
-                result.append({
-                    "ref": ref,
-                    "checksum": arc.get("checksum"),
-                    "path": str(p),
-                })
-            except (json.JSONDecodeError, OSError):
-                continue
-        return sorted(result, key=lambda r: r["ref"])
-
-    def has_archive(self, ref: str) -> bool:
-        return self._read(ref) is not None
-
-    # ------------------------------------------------------------------
-    # 状态迁移（复用 items.stage）
-    # ------------------------------------------------------------------
-    def _set_stage(self, ref: str, stage: str) -> None:
+        """列出归档（仅 ref + checksum + archived_at，不触碰内容）。"""
         conn = sqlite3.connect(str(self.vault.db_path))
         try:
-            conn.execute(
-                "UPDATE items SET stage = ? WHERE ref = ?", (stage, ref)
-            )
-            conn.commit()
+            rows = conn.execute(
+                "SELECT ref, checksum, archived_at FROM archives "
+                "ORDER BY archived_at DESC"
+            ).fetchall()
         finally:
             conn.close()
+        return [
+            {"ref": r[0], "checksum": r[1], "archived_at": r[2]}
+            for r in rows
+        ]
+
+    def has_archive(self, ref: str) -> bool:
+        """是否已归档（以 archives 表为权威来源）。"""
+        return _read_archive_meta(self.vault, ref) is not None

@@ -39,17 +39,17 @@ class TestArchive:
         with pytest.raises(PermissionError):
             ca.archive(ref)
 
-    def test_archive_moves_ciphertext_keeps_index(self, vault):
+    def test_archive_moves_out_of_active_index(self, vault):
         ref = _put(vault)
         ca = ColdArchive(vault)
         r = ca.archive(ref, authorized=True)
         assert r["stage"] == STAGE_ARCHIVED
-        # 活跃密文已移除，但索引仍在（stage=archived）
+        # 活跃密文已移除，数据移出 items 表（进入独立 archives 表）
         assert not (vault.raw_dir / ref[:2] / ref[2:]).exists()
-        assert vault.get_meta(ref) is not None
-        # 归档包已落盘
+        assert vault.get_meta(ref) is None
         assert ca.has_archive(ref)
-        assert ca.list_archives()[0]["ref"] == ref
+        # query() 不再返回归档数据（活跃清单不污染）
+        assert all(it["ref"] != ref for it in vault.query())
 
     def test_archive_missing_ref_raises(self, vault):
         ca = ColdArchive(vault)
@@ -167,3 +167,64 @@ class TestRemoteColdStorage:
         ca.archive(ref, authorized=True)
         ca.destroy_archive(ref, authorized=True)
         assert not remote.exists(f"archive/{ref[:2]}/{ref[2:]}.arc")
+
+
+# ----------------------------------------------------------------------
+# 跨模块整合加固（回顾加固新增）
+# ----------------------------------------------------------------------
+class TestArchiveIntegration:
+    def test_archive_excluded_from_network_sync(self, vault, mk, tmp_path):
+        """归档数据移出活跃清单 → NetworkSync 不崩且不含归档 ref。"""
+        from dsai.core.sync import NetworkSync
+        remote = FilesystemRemoteStore(tmp_path / "remote")
+        sync = NetworkSync(vault, remote, mk)
+        ref_archived = _put(vault, data=b"cold data")
+        ref_active = _put(vault, data=b"hot data")
+
+        ca = ColdArchive(vault, remote=remote)
+        ca.archive(ref_archived, authorized=True)
+
+        # 修复前：push 会因「归档 ref 的本地密文缺失」而崩溃
+        r = sync.push()
+        assert ref_active in r["uploaded"]
+        assert ref_archived not in r["uploaded"]
+        # 远端密文不含归档数据
+        assert remote.exists(f"data/{ref_active[:2]}/{ref_active[2:]}")
+        assert not remote.exists(f"data/{ref_archived[:2]}/{ref_archived[2:]}")
+
+    def test_destroy_archive_keeps_fingerprint(self, vault):
+        """destroy_archive 从 archives 表读指纹（决策 #4 留指纹不存原文）。"""
+        from dsai.extinction.destroy import Shredder
+        ref = _put(vault, data=b"fp-secret-plaintext")
+        ca = ColdArchive(vault)
+        ca.archive(ref, authorized=True)
+        ca.destroy_archive(ref, authorized=True, reason="遗忘")
+
+        tombstones = Shredder(vault).tombstones()
+        t = [x for x in tombstones if x["ref"] == ref][0]
+        assert t["fingerprint"] and t["fingerprint"] != "fp-secret-plaintext"
+
+    def test_archive_guard_blocks_trading(self, vault):
+        """归档守卫（交易中互斥）：有活跃授权/交易的数据禁止归档。"""
+        ref = _put(vault)
+
+        def trading_guard(r):
+            if r == ref:
+                return False, "存在活跃 lease，禁止归档"
+            return True, ""
+
+        ca = ColdArchive(vault, guards=[trading_guard])
+        with pytest.raises(ValueError, match="活跃 lease"):
+            ca.archive(ref, authorized=True)
+        # 数据未被归档，仍在活跃清单
+        assert vault.get_meta(ref) is not None
+        assert not ca.has_archive(ref)
+
+    def test_archive_guard_allows_when_no_conflict(self, vault):
+        ref = _put(vault)
+
+        def no_conflict(r):
+            return True, ""
+
+        ca = ColdArchive(vault, guards=[no_conflict])
+        assert ca.archive(ref, authorized=True)["stage"] == STAGE_ARCHIVED

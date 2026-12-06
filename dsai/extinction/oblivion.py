@@ -20,12 +20,7 @@ DSAI-OS 消亡期 — 遗忘编排器（Oblivion）
 
 from typing import Any, Dict, List, Optional
 
-from dsai.extinction.state import (
-    LifecycleStage,
-    STAGE_ARCHIVED,
-    STAGE_DESTROYED,
-    COLD_THRESHOLD_DAYS,
-)
+from dsai.extinction.state import LifecycleStage, COLD_THRESHOLD_DAYS
 from dsai.extinction.destroy import Shredder
 from dsai.extinction.archive import ColdArchive
 
@@ -197,10 +192,10 @@ class Oblivion:
             ref, lease_manager=lease_manager, broker=broker, platform=platform,
         )
 
-        # 2. 分流销毁：archived 走归档包销毁，其余走密文覆写销毁
-        #    （数据不存在时 Shredder 抛 KeyError，已销毁为终态）
-        stage = self._stage.get(ref)
-        if stage == STAGE_ARCHIVED:
+        # 2. 分流销毁：已归档走归档包销毁，其余走密文覆写销毁。
+        #    以 archives 表为「是否归档」的权威来源（不依赖 items.stage，
+        #    因为归档数据已从 items 移出）；数据不存在时 Shredder 抛 KeyError。
+        if self._archive.has_archive(ref):
             result = self._archive.destroy_archive(
                 ref, reason=reason, authorized=True,
             )

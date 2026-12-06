@@ -50,6 +50,23 @@ from dsai.ai.model_store import ModelStore
 from dsai.ai.insights import DeepAnalyzer
 
 
+def _lease_guard(broker):
+    """归档守卫（交易中互斥）：该 ref 有活跃授权凭证则禁止归档。
+
+    与 ``LifecycleStage`` / ``ColdArchive`` 的 guards 机制一致，
+    ``guard(ref) -> (allowed, reason)``。
+    """
+    lm = broker.lease_manager
+
+    def guard(ref):
+        active = [rec for rec in lm.list_active() if rec.get("res") == ref]
+        if active:
+            return False, f"存在 {len(active)} 张活跃授权凭证，禁止归档（请先撤销）"
+        return True, ""
+
+    return guard
+
+
 class DSAIOS:
     """数据主权 AI 操作系统 — 成长期"""
 
@@ -1813,10 +1830,10 @@ oblivion 用法（消亡期 — 冷数据识别/遗忘建议/冷归档/不可逆
             print(f"⚠️  冷归档 {ref[:16]}… 将把密文打包移出活跃存储（可恢复）")
             print("   确认请追加 --yes 再次执行")
             return
-        ca = ColdArchive(self.vault)
+        ca = ColdArchive(self.vault, guards=[_lease_guard(self._broker())])
         try:
             r = ca.archive(ref, authorized=True)
-        except (PermissionError, KeyError, RuntimeError) as e:
+        except (PermissionError, KeyError, ValueError, RuntimeError) as e:
             print(f"❌ {e}")
             return
         print(f"📦 已冷归档 {ref[:16]}…（本地+网络冷存储，checksum={r['checksum'][:16]}…）")
