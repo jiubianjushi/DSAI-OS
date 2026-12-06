@@ -246,3 +246,12 @@ class TestTwoIdentityChain:
         assert "no-reshare" in meta["tags"]
         assert res["envelope"]["license"]["no_reshare"] is True
         assert b_udi.read(written[0]["ref"]) == PII_TEXT.encode()
+
+        # 入站数据不许再转发：B 给自己签一张允许再分发的 lease 也没用，
+        # 因为拦住它的是数据侧的标签，不是凭证。
+        b_gate = EgressGate(b_vault, pair["b"].get_master_key())
+        d = b_gate.judge(ACTION_BUNDLE_EXPORT, ref=written[0]["ref"],
+                         target_type=TARGET_TRADE, target_id=pair["a"].did,
+                         needs_reshare=True)
+        assert not d["allowed"]
+        assert d["reason_code"] == "E_RESHARE_FORBIDDEN"

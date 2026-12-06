@@ -253,3 +253,139 @@ class TestAudit:
         env["gate"].check(ACTION_EXPORT, ref=env["ref"], size=7)
         row = env["gate"].entries(1)[0]
         assert env["ref"] not in json.dumps(row)
+
+
+class TestItemReshare:
+    """数据侧的 no-reshare 标签与凭证侧的 no_reshare 是两件事。
+
+    只看凭证会漏掉一整类入站数据：B 收到时标签就在，但 B 完全可以给自己
+    签一张允许再分发的 lease，然后原样转给 C。
+    """
+
+    def _tagged(self, env):
+        """造一条带 no-reshare 标签的条目（模拟入站交付）。"""
+        ref = env["vault"].put(
+            "note", b"received from someone", classification="shared",
+            tags=["ingress", "from:12345678", "analysis", "no-reshare"],
+            path="/ingress/12345678",
+        )
+        return ref
+
+    def test_tagged_item_blocks_export_even_with_permissive_cap(self, env):
+        ref = self._tagged(env)
+        cap = _cap(env["seller"], env["buyer"].did, ref)   # 故意不给 no_reshare
+        d = env["gate"].judge(ACTION_BUNDLE_EXPORT, ref=ref,
+                              target_type=TARGET_TRADE,
+                              target_id=env["buyer"].did, cap=cap,
+                              needs_reshare=True)
+        assert not d["allowed"]
+        assert d["reason_code"] == "E_RESHARE_FORBIDDEN"
+        assert d["cap_required"] is True
+
+    def test_tagged_item_blocks_even_when_delivery_is_no_reshare(self, env):
+        """降级成「本包不许再分发」也不行——转发就是转发。"""
+        ref = self._tagged(env)
+        cap = _cap(env["seller"], env["buyer"].did, ref)
+        d = env["gate"].judge(ACTION_BUNDLE_EXPORT, ref=ref,
+                              target_type=TARGET_TRADE,
+                              target_id=env["buyer"].did, cap=cap,
+                              needs_reshare=False)
+        assert d["reason_code"] == "E_RESHARE_FORBIDDEN"
+
+    def test_tag_check_precedes_cap_check(self, env):
+        """没有凭证时报的是标签问题，而不是「缺凭证」。
+
+        顺序反过来会把用户引去签一张根本用不上的凭证。
+        """
+        ref = self._tagged(env)
+        d = env["gate"].judge(ACTION_BUNDLE_EXPORT, ref=ref,
+                              target_type=TARGET_TRADE,
+                              target_id=env["buyer"].did)
+        assert d["reason_code"] == "E_RESHARE_FORBIDDEN"
+
+    def test_untagged_item_is_unaffected(self, env):
+        cap = _cap(env["seller"], env["buyer"].did, env["ref"])
+        d = env["gate"].judge(ACTION_BUNDLE_EXPORT, ref=env["ref"],
+                              target_type=TARGET_TRADE,
+                              target_id=env["buyer"].did, cap=cap,
+                              needs_reshare=True)
+        assert d["allowed"]
+
+    def test_human_export_of_tagged_item_is_still_allowed(self, env):
+        """导出到本机文件不算转发：数据没离开这台机器。"""
+        ref = self._tagged(env)
+        d = env["gate"].judge(ACTION_EXPORT, ref=ref, target_type=TARGET_HUMAN)
+        assert d["allowed"]
+
+    def test_forbids_reshare_reads_tags(self, env):
+        assert env["gate"].forbids_reshare(self._tagged(env)) is True
+        assert env["gate"].forbids_reshare(env["ref"]) is False
+        assert env["gate"].forbids_reshare("") is False
+
+
+class TestItemReshare:
+    """数据侧的 no-reshare 标签与凭证侧的 no_reshare 是两件事。
+
+    只看凭证会漏掉一整类入站数据：B 收到时标签就在，但 B 完全可以给自己
+    签一张允许再分发的 lease，然后原样转给 C。
+    """
+
+    def _tagged(self, env):
+        """造一条带 no-reshare 标签的条目（模拟入站交付）。"""
+        ref = env["vault"].put(
+            "note", b"received from someone", classification="shared",
+            tags=["ingress", "from:12345678", "analysis", "no-reshare"],
+            path="/ingress/12345678",
+        )
+        return ref
+
+    def test_tagged_item_blocks_export_even_with_permissive_cap(self, env):
+        ref = self._tagged(env)
+        cap = _cap(env["seller"], env["buyer"].did, ref)   # 故意不给 no_reshare
+        d = env["gate"].judge(ACTION_BUNDLE_EXPORT, ref=ref,
+                              target_type=TARGET_TRADE,
+                              target_id=env["buyer"].did, cap=cap,
+                              needs_reshare=True)
+        assert not d["allowed"]
+        assert d["reason_code"] == "E_RESHARE_FORBIDDEN"
+        assert d["cap_required"] is True
+
+    def test_tagged_item_blocks_even_when_delivery_is_no_reshare(self, env):
+        """降级成「本包不许再分发」也不行——转发就是转发。"""
+        ref = self._tagged(env)
+        cap = _cap(env["seller"], env["buyer"].did, ref)
+        d = env["gate"].judge(ACTION_BUNDLE_EXPORT, ref=ref,
+                              target_type=TARGET_TRADE,
+                              target_id=env["buyer"].did, cap=cap,
+                              needs_reshare=False)
+        assert d["reason_code"] == "E_RESHARE_FORBIDDEN"
+
+    def test_tag_check_precedes_cap_check(self, env):
+        """没有凭证时报的是标签问题，而不是「缺凭证」。
+
+        顺序反过来会把用户引去签一张根本用不上的凭证。
+        """
+        ref = self._tagged(env)
+        d = env["gate"].judge(ACTION_BUNDLE_EXPORT, ref=ref,
+                              target_type=TARGET_TRADE,
+                              target_id=env["buyer"].did)
+        assert d["reason_code"] == "E_RESHARE_FORBIDDEN"
+
+    def test_untagged_item_is_unaffected(self, env):
+        cap = _cap(env["seller"], env["buyer"].did, env["ref"])
+        d = env["gate"].judge(ACTION_BUNDLE_EXPORT, ref=env["ref"],
+                              target_type=TARGET_TRADE,
+                              target_id=env["buyer"].did, cap=cap,
+                              needs_reshare=True)
+        assert d["allowed"]
+
+    def test_human_export_of_tagged_item_is_still_allowed(self, env):
+        """导出到本机文件不算转发：数据没离开这台机器。"""
+        ref = self._tagged(env)
+        d = env["gate"].judge(ACTION_EXPORT, ref=ref, target_type=TARGET_HUMAN)
+        assert d["allowed"]
+
+    def test_forbids_reshare_reads_tags(self, env):
+        assert env["gate"].forbids_reshare(self._tagged(env)) is True
+        assert env["gate"].forbids_reshare(env["ref"]) is False
+        assert env["gate"].forbids_reshare("") is False

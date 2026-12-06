@@ -513,6 +513,19 @@ def main():
             print(f"[{'PASS' if ok else 'FAIL'}] {'闸门层':12} "
                   f"{'双身份入站隔离':32} {meta_b.get('path')}")
 
+            # 入站数据不许再转发：B 自己签一张允许再分发的 lease 也没用
+            from dsai.core.egress import EgressGate as _Gate, \
+                ACTION_BUNDLE_EXPORT as _BEXP, TARGET_TRADE as _TTR
+            b_gate = _Gate(pv, peer.get_master_key())
+            reshare = b_gate.judge(_BEXP, ref=written[0]["ref"],
+                                   target_type=_TTR, target_id=app.identity.did,
+                                   needs_reshare=True)
+            ok = reshare["reason_code"] == "E_RESHARE_FORBIDDEN"
+            results.append(("PASS" if ok else "FAIL", "闸门层", "入站不许再转发",
+                            "" if ok else str(reshare.get("reason_code"))))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'闸门层':12} "
+                  f"{'入站不许再转发':32} {reshare.get('reason_code')}")
+
             # 撤销后立刻失效
             app._egress_cap(["revoke", cap.id()])
             revoked_code = None

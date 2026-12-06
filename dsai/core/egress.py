@@ -88,6 +88,10 @@ R_CAP_REVOKED = "E_CAP_REVOKED"
 R_USES_EXCEEDED = "E_USES_EXCEEDED"
 R_RESHARE_FORBIDDEN = "E_RESHARE_FORBIDDEN"
 
+#: 入站交付默认携带的标签。带这个标签的条目**不许再转发**——
+#: 这是数据侧的限制，与凭证侧的 ``inherit.no_reshare`` 各管一件事。
+NO_RESHARE_TAG = "no-reshare"
+
 # 拒绝码 → 人话（CLI 提示与文档共用，避免两处写两份）
 REASON_TEXT = {
     R_POLICY_NEVER: "条目为 never 档：不上传、不导出，任何凭证都不放行",
@@ -329,6 +333,25 @@ class EgressGate:
             return None
         return pol
 
+    def forbids_reshare(self, ref: str) -> bool:
+        """条目是否带 ``no-reshare`` 标签（入站交付默认携带）。
+
+        这是**数据侧**的限制，与凭证侧的 ``inherit.no_reshare`` 各管一件事：
+        凭证管「这张凭证能不能用来做可再分发的交付」，标签管「这条数据本身
+        允不允许被转发」。只看凭证会漏掉一整类入站数据——B 收到时标签就在，
+        但 B 完全可以给自己签一张允许再分发的 lease，然后原样转给 C。
+        """
+        if not ref:
+            return False
+        try:
+            meta = self.vault.get_meta(ref) or {}
+        except Exception:
+            return False
+        tags = meta.get("tags") or []
+        if isinstance(tags, str):
+            tags = [tags]
+        return any(str(t).strip().lower() == NO_RESHARE_TAG for t in tags)
+
     # ---------------------------------------------------------------- 判定
     def judge(self, action: str, ref: str = "", policy: str = None,
               target_id: str = "", target_type: str = TARGET_HUMAN,
@@ -366,6 +389,16 @@ class EgressGate:
                 True, R_OK, pol, "", enforced=True, cap_required=False,
                 note="gated 档导出到本机：按 §3.4 对象三分法留痕不拦"
                      "（数据未离开本机）",
+            )
+
+        # 数据侧的再分发限制先于凭证：一张允许再分发的 lease 也解不开这个标签，
+        # 因为标签说的是「这条数据不属于你」。要转发得先显式去掉标签。
+        if self.forbids_reshare(ref):
+            return self._decision(
+                False, R_RESHARE_FORBIDDEN, pol,
+                "该条目带 no-reshare 标签（入站交付默认携带）：不许再转发。"
+                "任何允许再分发的凭证都解不开这个标签——它说的是「这条数据不属于你」",
+                cap_required=True,
             )
 
         if cap is None:

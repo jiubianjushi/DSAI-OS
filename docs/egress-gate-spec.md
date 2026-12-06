@@ -116,15 +116,20 @@ offline      是否禁止联网
 3  policy = never                               → deny E_POLICY_NEVER
 4  policy = open                                → allow E_OK (cap_required=false, enforced=true)
 5  target_type ∉ {storage, trade, model}        → allow E_OK (cap_required=false, enforced=true)
-6  cap 为空且存在设备凭证文件                    → 装载设备凭证（见 §9）
-7  cap 为空                                     → deny E_NO_CAP (cap_required=true)
-8  校验凭证（见 §6.2）                           → 失败则 deny 对应码
-9  允许                                          → allow E_OK (cap_required=true, cap_id=<id>, enforced=true)
+6  条目带 no-reshare 标签（见 §6.4）              → deny E_RESHARE_FORBIDDEN (cap_required=true)
+7  cap 为空且存在设备凭证文件                    → 装载设备凭证（见 §9）
+8  cap 为空                                     → deny E_NO_CAP (cap_required=true)
+9  校验凭证（见 §6.2）                           → 失败则 deny 对应码
+10 允许                                         → allow E_OK (cap_required=true, cap_id=<id>, enforced=true)
 ```
 
 第 5 步是关键分叉：`gated` + 人向导出是**放行**的（按 §5），而
 `gated` + 外部目标是**拒绝**的。两个分支的 `cap_required` 不同，
 消费方不应把 `enforced=true` 单独当作「有凭证」的证据。
+
+第 6 步在凭证之前。这不是随便放的：**凭证说有权限，不等于数据属于你**。
+一张允许再分发的 lease 也解不开 `no-reshare` 标签，所以先报标签、再报凭证——
+顺序反了会把用户引去签一张根本用不上的凭证。
 
 ### 6.2 凭证校验
 
@@ -150,7 +155,6 @@ offline      是否禁止联网
 重复判定只扣一次（防同一次操作在多处判定被重复计数）。
 
 ### 6.3 凭证字段（引用 `docs/capability-spec.md`）
-
 闸门只用到其中这几个，其余字段不影响放行判定：
 
 | 字段 | 用途 |
@@ -163,6 +167,29 @@ offline      是否禁止联网
 | `limit` | 使用次数上限 |
 | `inherit.no_reshare` | 禁止再分发 |
 | `sig` | Ed25519 签名（对规范化 JSON 签名，见 capability-spec） |
+
+### 6.4 数据侧的再分发限制（`no-reshare` 标签）
+
+`no-reshare` 有两种载体，管的是两件事，**实现必须两个都查**：
+
+| 载体 | 位置 | 语义 |
+|---|---|---|
+| 凭证字段 | `cap.inherit.no_reshare` | 这张凭证不能用来做「允许再分发」的交付 |
+| 数据标签 | 条目 `tags` 含 `no-reshare` | **这条数据本身不许被转发**，任何凭证都不行 |
+
+判定规则：目标是外部系统（`storage` / `trade` / `model`）且条目带该标签时，
+**无条件** `deny E_RESHARE_FORBIDDEN`，与本包是否声明 `no_reshare` 无关
+（把交付降级成「本包不许再分发」也是转发）。
+
+它排在第 6 步、在凭证之前，所以一条没有凭证的请求也会先报这个码。
+
+数据标签的来源是**入站**：`IngressPort` 在落库时给每条打上
+`ingress` / `from:<did8>` / `<purpose>` / `no-reshare`（后者当且仅当交付的
+许可证声明了 `no_reshare`）。于是「收到的东西默认不许再转发」不靠自觉。
+
+标签的退出方式只有两条：向来源方要一份允许再分发的交付，或者
+`get` 出来重新 `put`（重新入库＝明确认领）。**本实现不提供「改标签」命令**——
+能一键摘掉的限制等于没有。
 
 ---
 
@@ -196,7 +223,7 @@ offline      是否禁止联网
 | `E_CAP_EXPIRED` | 过期或未生效 | 重新签发 |
 | `E_CAP_REVOKED` | 已撤销 | 撤销不可逆，只能重签 |
 | `E_USES_EXCEEDED` | 次数用尽 | 重新签发 |
-| `E_RESHARE_FORBIDDEN` | 凭证禁再分发，而交付要求允许 | 去掉再分发或换凭证 |
+| `E_RESHARE_FORBIDDEN` | 凭证禁再分发 / 条目带 `no-reshare` 标签 | 换凭证，或向来源方另行索取 |
 | `E_OK_UNENFORCED` | （历史码）M3 时期放行但无凭证层 | 只应出现在旧日志 |
 
 **进程退出码**：以上所有 `E_*`（除 `E_OK`）都映射到退出码 **6**。
@@ -259,7 +286,7 @@ offline      是否禁止联网
 
 ## 11. 互通检查清单
 
-第二个实现要能通过这 12 条：
+第二个实现要能通过这 14 条：
 
 1. `never` + 有效凭证 → `E_POLICY_NEVER`
 2. `gated` + 外部目标 + 无凭证 → `E_NO_CAP`
@@ -271,8 +298,10 @@ offline      是否禁止联网
 8. `res` 不匹配（且 `res_type≠all`）→ `E_CAP_SCOPE`
 9. `limit=1` 的凭证用两次 → 第二次 `E_USES_EXCEEDED`
 10. `inherit.no_reshare` + `needs_reshare` → `E_RESHARE_FORBIDDEN`
-11. 拒绝时**不解密**（可通过审计时间戳与内存快照验证）
-12. 撤销在另一进程生效后，原进程下一次判定即拒绝
+11. 条目带 `no-reshare` 标签 + 外部目标 → `E_RESHARE_FORBIDDEN`（**即便凭证允许再分发**）
+12. 条目带 `no-reshare` 标签 + 人向导出 → 放行（数据未离开本机）
+13. 拒绝时**不解密**（可通过审计时间戳与内存快照验证）
+14. 撤销在另一进程生效后，原进程下一次判定即拒绝
 
 ---
 
@@ -285,3 +314,10 @@ offline      是否禁止联网
   逐条 + 整包），实现必须做去重，否则额度会掉得比实际使用快。
 - **撤销表是本地文件**：跨设备撤销不同步。多设备场景下，撤销只对签发的
   那台设备生效——这是 v0.9 的已知缺口，归属 v0.10 的同步扩展。
+- **`no-reshare` 标签对 `sync push` 无效**：同步是整体动作、不带 `ref`，
+  所以标签检查不会触发。理由是这个动作推的是**你自己身份**的密文库
+  （不是第三方），算备份不算转发。副作用是：想让数据彻底不出本机，
+  得把策略改成 `never`，标签挡不住同步。
+- **`no-reshare` 标签是纯本地的**：它写在条目标签里，不是签名声明。
+  对方给的 bundle 里可以伪造/省略标签，本机无法验证——
+  标签能约束「本实现不做转发」，不能约束「别的实现不做转发」。

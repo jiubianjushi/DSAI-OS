@@ -179,9 +179,12 @@ class DSAIOS:
         if target:
             msg = f"{msg}（目标: {target}）"
         code = decision.get("reason_code") or "E_POLICY_NEVER"
-        if code in ("E_NO_CAP", "E_CAP_INVALID", "E_CAP_EXPIRED",
-                    "E_CAP_REVOKED", "E_USES_EXCEEDED", "E_CAP_SCOPE",
-                    "E_RESHARE_FORBIDDEN"):
+        if code == "E_RESHARE_FORBIDDEN":
+            # 这一条的解法跟凭证无关，给它发「去签凭证」的提示只会把人带偏。
+            hint = ("no-reshare 是数据侧限制：要么向来源方要一份允许再分发的交付，"
+                    "要么 `get` 出来重新 `put`（等于认领，标签消失）")
+        elif code in ("E_NO_CAP", "E_CAP_INVALID", "E_CAP_EXPIRED",
+                      "E_CAP_REVOKED", "E_USES_EXCEEDED", "E_CAP_SCOPE"):
             hint = ("用 `dsai egress cap issue` 签发设备凭证，或 `dsai trade lease` "
                     "给对方签发一张 lease；`dsai egress cap list` 查看现有凭证")
         else:
@@ -636,7 +639,7 @@ class DSAIOS:
   DSAI_PASSWORD               环境变量主密码（同机进程可读，仅限本机自动化）
 
 退出码：0 成功  1 通用错误  2 参数错误  3 数据不存在  4 认证失败  5 部分成功
-        6 策略拒绝（never 档 / --offline / 域名不在白名单）
+        6 策略拒绝（never 档 / --offline / 缺凭证或凭证失效 / 域名不在白名单）
         """)
 
     def _cmd_put(self, cmd):
@@ -3293,12 +3296,16 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             else:
                 ok = self.gate.verifier.verify(cap)
                 state = "有效" if ok else "无效/已过期/已撤销"
+                # 次数显示「剩余/上限」而不是上限本身：已经推过一次还显示 5，
+                # 会让人以为额度没用过。
+                used = self.gate.verifier._usage.used(cap.id())
+                left = (f"剩余 {max(cap.limit - used, 0)}/{cap.limit}"
+                        if cap.limit else "不限")
                 out["device_cap"] = {"cap_id": cap.id(), "aud": cap.aud,
                                      "exp": cap.exp, "limit": cap.limit,
-                                     "valid": ok}
+                                     "used": used, "valid": ok}
                 print(f"   设备凭证: {cap.id()[:24]}…  {state}")
-                print(f"     res=*  有效期至 {cap.exp or '不限'}"
-                      f"  次数 {cap.limit or '不限'}")
+                print(f"     res=*  有效期至 {cap.exp or '不限'}  次数 {left}")
             if leases:
                 print(f"\n   lease 凭证 {len(leases)} 张：")
                 for l in leases[:10]:
@@ -4425,7 +4432,7 @@ DSAI-OS — 数据主权 AI 操作系统
 
 退出码：
   0 成功   1 通用错误   2 参数错误   3 数据不存在/引用无法解析
-  4 认证失败   5 部分成功
+  4 认证失败   5 部分成功   6 策略拒绝（never 档 / --offline / 缺凭证或凭证失效）
 
 常用命令：
   ls [分类]          列出条目          stats           统计
