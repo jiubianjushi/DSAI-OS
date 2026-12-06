@@ -30,6 +30,10 @@ from dsai.core.capability import (
     RevocationRegistry,
     UsageTracker,
 )
+from dsai.trading.lease import LeaseManager, PURPOSES
+from dsai.trading.anonymize import Anonymizer
+from dsai.trading.pricing import PricingAssistant
+from dsai.trading.compliance import ComplianceReviewer
 from dsai.ai.llm import LocalLLM
 from dsai.ai.embedding import LocalEmbedder
 from dsai.ai.model_store import ModelStore
@@ -211,6 +215,8 @@ class DSAIOS:
                     self._cmd_export(cmd)
                 elif action == "heal":
                     self._cmd_heal(cmd)
+                elif action == "trade":
+                    self._cmd_trade(cmd)
                 elif action == "debug":
                     self._cmd_debug(cmd)
                 else:
@@ -241,6 +247,7 @@ class DSAIOS:
   key split/recover            主密钥分片（2/3 门限，口令保护，文件+二维码）
   sync push/pull/status        网络双活（密文托管，自愈同步：退避重试/分块续传/冲突检测/回滚）
   heal check/run/log/rollback  自愈（一致性自检/规则化自主执行/留痕/回滚）
+  trade price/review/lease/anonymize/revoke/leases  交易（授权凭证/脱敏副本/定价/合规审查）
   model update/status/list   本地模型管理（随版本更新下发，随数据量解锁）
   llm status                   本地 LLM 能力阶梯状态（随数据量自动解锁）
   analyze                      深度分析（跨条目关联，可解释报告，含血缘）
@@ -1355,6 +1362,178 @@ heal 用法（自愈期 — 规则化自主执行，中低风险自动、高风�
             rollback = "可回滚" if r["reversible"] else "不可回滚"
             print(f"   {r['rule_id']:<28} {risk:<12} {rollback}")
             print(f"      {r['description']}")
+
+    def _cmd_trade(self, cmd):
+        """交易期：授权凭证 / 脱敏副本 / 定价 / 合规审查"""
+        if self.vault is None:
+            print("❌ 请先登录")
+            return
+        if len(cmd) < 2:
+            self._trade_help()
+            return
+        sub = cmd[1].lower()
+        if sub == "price":
+            self._trade_price(cmd[2:])
+        elif sub == "review":
+            self._trade_review(cmd[2:])
+        elif sub == "lease":
+            self._trade_lease(cmd[2:])
+        elif sub == "anonymize":
+            self._trade_anonymize(cmd[2:])
+        elif sub == "revoke":
+            self._trade_revoke(cmd[2:])
+        elif sub == "leases":
+            self._trade_leases()
+        else:
+            self._trade_help()
+
+    def _trade_help(self):
+        print("""
+trade 用法（交易期 — 数据价值变现，明文永不离开主权内核）：
+  trade price <引用>                      AI 定价建议（价值评估 + 建议价，用户拍板）
+  trade review <引用> --type lease|copy   交易前合规审查（不合规拦截）
+     [--purpose 用途] [--anonymized]
+  trade lease <引用> --to <DID> --purpose <用途>
+     [--ttl 小时] [--limit 次数] [--amount 钻]   签发使用权凭证（lease）
+  trade anonymize <引用>                  生成脱敏副本（附可逆性证明报告）
+  trade revoke <凭证ID>                   撤销使用权凭证
+  trade leases                            查看活跃 lease
+用途（--purpose）：analysis（分析）/ modeling（建模）/ training（训练）
+    """)
+
+    def _trade_price(self, args):
+        ref = args[0] if args else ""
+        if not ref:
+            print("用法: trade price <引用>")
+            return
+        meta = self.vault.get_meta(ref)
+        if meta is None:
+            print("❌ 数据不存在")
+            return
+        pa = PricingAssistant(self.vault, llm=self.ai)
+        factors = pa.assess_value(meta)
+        price = pa.suggest_price(factors)
+        print("\n💎 AI 定价建议（最终价格由用户拍板）")
+        print(f"   引用: {ref[:16]}…  [schema={meta.get('schema')}]")
+        print(f"   建议价: {price['suggested']} 钻（档位 {price['bracket']}）")
+        print(f"   {pa.explain(factors).replace(chr(10), chr(10) + '   ')}")
+
+    def _trade_review(self, args):
+        if not args or "--type" not in args:
+            print("用法: trade review <引用> --type lease|copy [--purpose X] [--anonymized]")
+            return
+        ref = args[0]
+        trade_type = args[args.index("--type") + 1]
+        purpose = None
+        anonymized = "--anonymized" in args
+        if "--purpose" in args:
+            purpose = args[args.index("--purpose") + 1]
+        reviewer = ComplianceReviewer(self.vault)
+        r = reviewer.review(ref, trade_type, purpose=purpose, anonymized=anonymized)
+        print(f"\n🔍 合规审查 [{trade_type}]")
+        for f in r["findings"]:
+            print(f"   · {f}")
+        if r["passed"]:
+            print("   ✅ 通过：可交易")
+        else:
+            print("   ❌ 拦截：")
+            for b in r["blocks"]:
+                print(f"      {b}")
+        for w in r["warnings"]:
+            print(f"   ⚠️  {w}")
+
+    def _trade_lease(self, args):
+        if not args or "--to" not in args or "--purpose" not in args:
+            print("用法: trade lease <引用> --to <DID> --purpose <用途> [--ttl H] [--limit N] [--amount 钻]")
+            return
+        ref = args[0]
+        buyer = args[args.index("--to") + 1]
+        purpose = args[args.index("--purpose") + 1]
+        ttl = int(args[args.index("--ttl") + 1]) if "--ttl" in args else None
+        limit = int(args[args.index("--limit") + 1]) if "--limit" in args else None
+        amount = int(args[args.index("--amount") + 1]) if "--amount" in args else None
+
+        # 合规审查先行：使用权交易须限定用途
+        reviewer = ComplianceReviewer(self.vault)
+        r = reviewer.review(ref, "lease", purpose=purpose)
+        if not r["passed"]:
+            print("❌ 合规审查拦截，无法签发：")
+            for b in r["blocks"]:
+                print(f"   {b}")
+            return
+
+        lm = LeaseManager(
+            self.identity,
+            revocation_path=self.identity.data_dir / ".meta" / "revocations.json",
+            usage_path=self.identity.data_dir / ".meta" / "usage.json",
+            ledger_path=self.identity.data_dir / ".meta" / "leases.json",
+        )
+        consideration = {"amount": amount, "currency": "credits"} if amount else None
+        try:
+            cred = lm.issue(buyer, ref, purpose=purpose, ttl_hours=ttl,
+                            limit=limit, consideration=consideration)
+        except ValueError as e:
+            print(f"❌ 签发失败: {e}")
+            return
+        print("\n✅ 使用权凭证已签发（lease）")
+        print(f"   凭证 ID: {cred.id()}")
+        print(f"   买方 DID: {buyer[:24]}…")
+        print(f"   用途限定: {purpose}")
+        print(f"   有效期:   {ttl} 小时" if ttl else "   有效期:   不限时")
+        print(f"   次数上限: {limit} 次" if limit else "   次数上限: 不限次")
+        if amount:
+            print(f"   交易对价: {amount} 钻")
+        print(f"   （买家凭凭证经 UDI.read_with 受控读取，全程审计、可撤销）")
+
+    def _trade_anonymize(self, args):
+        ref = args[0] if args else ""
+        if not ref:
+            print("用法: trade anonymize <引用>")
+            return
+        data = self.vault.get(ref)
+        if data is None:
+            print("❌ 数据不存在")
+            return
+        anon = Anonymizer()
+        text = data.decode("utf-8", errors="ignore")
+        copy = anon.sanitize_text(text, source_ref=ref)
+        print("\n🧼 脱敏副本已生成（附可逆性证明报告）")
+        print(f"   源引用: {ref[:16]}…")
+        print(f"   脱敏 PII: {copy.proof['pii_masked']} 处")
+        if copy.proof["pii_types"]:
+            print(f"   类型: {', '.join(copy.proof['pii_types'])}")
+        print(f"   风险级别: {copy.risk_level}（可逆={copy.is_reversible}）")
+        print(f"   报告: {copy.proof['note']}")
+        print(f"   （交付物为去标识化副本，原始明文未离开主权内核）")
+
+    def _trade_revoke(self, args):
+        if not args:
+            print("用法: trade revoke <凭证ID>")
+            return
+        cid = args[0]
+        lm = LeaseManager(
+            self.identity,
+            revocation_path=self.identity.data_dir / ".meta" / "revocations.json",
+        )
+        lm.revoke(cid)
+        print(f"\n✅ 已撤销凭证 {cid[:24]}…（立即失效）")
+
+    def _trade_leases(self):
+        lm = LeaseManager(
+            self.identity,
+            revocation_path=self.identity.data_dir / ".meta" / "revocations.json",
+            ledger_path=self.identity.data_dir / ".meta" / "leases.json",
+        )
+        active = lm.list_active()
+        if not active:
+            print("\n（暂无活跃 lease）")
+            return
+        print(f"\n📜 活跃使用权凭证（{len(active)} 张）")
+        for rec in active:
+            print(f"   {rec['id'][:16]}… → {rec['aud'][:20]}…")
+            print(f"      用途={rec['purpose']}  次数上限={rec['limit']}  到期={rec['exp']}")
+            if rec.get("consideration"):
+                print(f"      对价={rec['consideration']['amount']} 钻")
 
     def _cmd_debug(self, cmd):
         """调试信息"""

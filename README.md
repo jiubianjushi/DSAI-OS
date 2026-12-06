@@ -389,6 +389,14 @@ dsai> sync pull --remote /mnt/network-drive/dsai
   heal rollback <id>       回滚某次自动执行（据快照恢复）
   heal rules               列出内置规则（风险/可回滚）
 
+交易（数据价值变现，明文永不离开主权内核）
+  trade price <引用>       AI 定价建议（价值评估 + 建议价，用户拍板）
+  trade review <引用> --type lease|copy [--purpose X] [--anonymized]  合规审查（不合规拦截）
+  trade lease <引用> --to <DID> --purpose <用途> [--ttl H] [--limit N] [--amount 钻]  签发使用权凭证
+  trade anonymize <引用>   生成脱敏副本（附可逆性证明报告）
+  trade revoke <凭证ID>    撤销使用权凭证
+  trade leases             查看活跃 lease
+
 系统
   export <引用> [路径]    导出数据
   debug --system-info     系统信息
@@ -463,7 +471,7 @@ dsai> sync pull --remote /mnt/network-drive/dsai
 ```
 种子期 ──────► 成长期 ──────► 成熟期 ──────► 自愈期 ──────► 交易期 ──────► 消亡期
 v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
-(已完成)      (已完成)      (已完成)      (规划中)      (规划中)      (规划中)
+(已完成)      (已完成)      (已完成)      (已完成)      (实现中)      (规划中)
 
 各阶段 AI 角色随数据增长而增强：
   🌱 规则分类      🌿 摘要/标签/去重/审计/监控   🌳 本地 LLM/语义搜索/深度分析
