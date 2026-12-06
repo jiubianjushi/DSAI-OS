@@ -43,6 +43,14 @@ htmlcov/
 .tox/
 .nox/
 
+# 本地模型权重（许可与体积原因，绝不提交）
+*.gguf
+*.onnx
+*.safetensors
+*.bin
+*.pt
+*.pth
+
 # 本地数据库与证书（避免误提交）
 *.db
 *.sqlite
