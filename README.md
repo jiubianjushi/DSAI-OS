@@ -396,6 +396,8 @@ dsai> sync pull --remote /mnt/network-drive/dsai
   trade anonymize <引用>   生成脱敏副本（附可逆性证明报告）
   trade revoke <凭证ID>    撤销使用权凭证
   trade leases             查看活跃 lease
+  trade market demo        数据市场撮合演示（中心化撮合，零知识托管）
+  trade fed demo           联邦学习演示（横向 FedAvg，数据不出本地）
 
 系统
   export <引用> [路径]    导出数据
@@ -471,7 +473,7 @@ dsai> sync pull --remote /mnt/network-drive/dsai
 ```
 种子期 ──────► 成长期 ──────► 成熟期 ──────► 自愈期 ──────► 交易期 ──────► 消亡期
 v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
-(已完成)      (已完成)      (已完成)      (已完成)      (实现中)      (规划中)
+(已完成)      (已完成)      (已完成)      (已完成)      (已完成)      (规划中)
 
 各阶段 AI 角色随数据增长而增强：
   🌱 规则分类      🌿 摘要/标签/去重/审计/监控   🌳 本地 LLM/语义搜索/深度分析

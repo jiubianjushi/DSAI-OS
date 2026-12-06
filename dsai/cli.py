@@ -34,6 +34,8 @@ from dsai.trading.lease import LeaseManager, PURPOSES
 from dsai.trading.anonymize import Anonymizer
 from dsai.trading.pricing import PricingAssistant
 from dsai.trading.compliance import ComplianceReviewer
+from dsai.trading.market import Listing, Order, MarketPlatform
+from dsai.trading.federated import LinearModel, FedClient, FedServer
 from dsai.ai.llm import LocalLLM
 from dsai.ai.embedding import LocalEmbedder
 from dsai.ai.model_store import ModelStore
@@ -1384,6 +1386,10 @@ heal 用法（自愈期 — 规则化自主执行，中低风险自动、高风�
             self._trade_revoke(cmd[2:])
         elif sub == "leases":
             self._trade_leases()
+        elif sub == "market":
+            self._trade_market(cmd[2:])
+        elif sub == "fed":
+            self._trade_fed(cmd[2:])
         else:
             self._trade_help()
 
@@ -1398,6 +1404,8 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
   trade anonymize <引用>                  生成脱敏副本（附可逆性证明报告）
   trade revoke <凭证ID>                   撤销使用权凭证
   trade leases                            查看活跃 lease
+  trade market demo                       数据市场撮合演示（零知识托管）
+  trade fed demo                          联邦学习演示（FedAvg，数据不出本地）
 用途（--purpose）：analysis（分析）/ modeling（建模）/ training（训练）
     """)
 
@@ -1551,6 +1559,79 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
             print(f"      用途={rec['purpose']}  次数上限={rec['limit']}  到期={rec['exp']}")
             if rec.get("consideration"):
                 print(f"      对价={rec['consideration']['amount']} 钻")
+
+    def _trade_market(self, args):
+        """数据市场撮合演示（中心化撮合，零知识托管）。"""
+        items = list(self.vault.query())
+        if not items:
+            print("❌ 保险箱为空，请先 put 数据再挂牌")
+            return
+        platform = MarketPlatform()
+        it = items[0]
+        meta = self.vault.get_meta(it["ref"])
+        price = PricingAssistant(self.vault, llm=self.ai).suggest_price(
+            PricingAssistant(self.vault).assess_value(meta)
+        )["suggested"]
+
+        listing = Listing(
+            seller_did=self.identity.did,
+            data_ref=it["ref"],
+            schema=it["schema"],
+            classification=it["classification"],
+            tags=it.get("tags", []),
+            size=it["size"],
+            suggested_price=price,
+            trade_type="copy",
+            description="（去标识化描述）",
+        )
+        lid = platform.list(listing)
+        print("\n🏪 数据市场撮合演示（零知识托管）")
+        print(f"   卖方挂牌: {lid[:16]}…  schema={it['schema']} 挂牌价={price} 钻")
+        print(f"   （平台只见 ref+元数据+建议价，不见明文正文）")
+
+        buyer_did = "did:dsai:buyer-demo"
+        offer = price + max(1, price // 10)
+        order = Order(buyer_did=buyer_did, listing_id=lid,
+                      offer_price=offer, trade_type="copy")
+        oid = platform.bid(order)
+        print(f"   买方出价: {oid[:16]}…  出价={offer} 钻")
+
+        matches = platform.match()
+        if not matches:
+            print("   ❌ 未撮合（出价低于挂牌价）")
+            return
+        trade = platform.clear(matches[0])
+        print(f"   撮合成交: 价格={trade.price} 钻  类型={trade.trade_type}")
+        print(f"   成交审计: {trade.trade_id[:16]}…（无明文，只留凭证/对价/时间戳）")
+        print(f"   （平台状态导出无明文正文，示例: {platform.dumps()[:100]}…）")
+
+    def _trade_fed(self, args):
+        """联邦学习演示（横向 FedAvg，数据不出本地）。"""
+        import numpy as np
+        rng = np.random.default_rng(42)
+        true_w = np.array([2.0, -1.0, 0.5])
+        X_a = rng.normal(size=(40, 3))
+        y_a = X_a @ true_w + 0.1 * rng.normal(size=40)
+        X_b = rng.normal(size=(60, 3))
+        y_b = X_b @ true_w + 0.1 * rng.normal(size=60)
+
+        client_a = FedClient(X_a, y_a)
+        client_b = FedClient(X_b, y_b)
+        server = FedServer()
+
+        print("\n🧠 联邦学习演示（横向 FedAvg，数据不出本地）")
+        init = LinearModel(3)
+        before = (init.loss(X_a, y_a) + init.loss(X_b, y_b)) / 2
+        last_loss = None
+        for round_i in range(1, 6):
+            res = server.run_round([client_a, client_b], local_steps=5, lr=0.1)
+            m = LinearModel(3)
+            m.set_weights(res["weights"], res["bias"])
+            last_loss = (m.loss(X_a, y_a) + m.loss(X_b, y_b)) / 2
+            if round_i in (1, 5):
+                print(f"   第 {round_i} 轮: 平均损失 {last_loss:.4f}")
+        print(f"   （初始损失 {before:.4f} → 5 轮聚合后 {last_loss:.4f}，显著下降）")
+        print(f"   不变式：各 client 只上传权重/样本数，原始数据 X/y 从未离开本地")
 
     def _cmd_debug(self, cmd):
         """调试信息"""

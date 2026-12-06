@@ -8,6 +8,8 @@ DSAI-OS 交易期 — 数据价值变现层
     anonymize   脱敏副本 + 可逆性证明（k-匿名 + l-多样性 + 差分隐私）
     pricing     AI 定价辅助（价值评估 + 建议价，用户拍板）
     compliance  交易前合规审查（不合规拦截）
+    market      数据市场协议（中心化撮合，零知识托管）
+    federated   隐私计算（横向联邦学习，FedAvg 先行）
 """
 
 from dsai.trading.lease import (
@@ -24,6 +26,18 @@ from dsai.trading.compliance import (
     TRADE_COPY,
     TRADE_PLAINTEXT,
 )
+from dsai.trading.market import (
+    Listing,
+    Order,
+    Match,
+    Trade,
+    MarketPlatform,
+)
+from dsai.trading.federated import (
+    LinearModel,
+    FedClient,
+    FedServer,
+)
 
 __all__ = [
     "LeaseManager",
@@ -37,4 +51,12 @@ __all__ = [
     "TRADE_LEASE",
     "TRADE_COPY",
     "TRADE_PLAINTEXT",
+    "Listing",
+    "Order",
+    "Match",
+    "Trade",
+    "MarketPlatform",
+    "LinearModel",
+    "FedClient",
+    "FedServer",
 ]
