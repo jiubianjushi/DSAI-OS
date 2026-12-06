@@ -287,8 +287,12 @@ v0.6.0 的 `enforced=0` 原样保留再包装一遍，而这版存在的意义�
 - 凭证行为实测：撤销后立刻 `E_CAP_REVOKED` 且进程退出码 **6**；`egress cap list`
   显示 `无效/已过期/已撤销` 与 `次数 剩余 4/5`；无凭证 `sync push` → `E_NO_CAP`、退出码 **6**
 - 源码实测：`--version` → `DSAI-OS v0.9.0`；`--help` 的退出码说明已补 6（原先只到 5）
-- 打包产物实测（PyInstaller 单文件）：`--version` → `v0.9.0`；
-  `egress cap issue` 落 `.meta/egress-device-cap.json`；`egress cap list` 显示「有效」
+- **打包产物实测**（PyInstaller 单文件，非源码运行，`USERPROFILE` 隔离）：
+  `--version` → `v0.9.0`；`put` 自动识别 2 个实体；
+  无凭证 `sync push` → `E_NO_CAP`、退出码 **6**；
+  `egress cap issue --ttl 24 --limit 3` → 凭证落 `.meta/egress-device-cap.json`、`次数上限: 3 次`；
+  带上凭证 `sync push` → 上传 1 条成功；`egress cap revoke` 后 `egress cap list` 报
+  `无效/已过期/已撤销`、`次数 剩余 2/3`，再 push → `E_CAP_REVOKED`、退出码 **6**
 
 ---
 
