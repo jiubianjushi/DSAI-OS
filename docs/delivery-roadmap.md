@@ -1,6 +1,6 @@
 # DSAI-OS 下一步规划：目录 · 文件操作 · 图形化 · 数据交互 · 同步 · 模型
 
-> 版本：V2.8　|　状态：v0.6.0 已发布（M1–M5，F1–F7）；**v0.7.0 门面已交付**（本地只读 Web UI），版本号待发布收尾 bump　|　日期：2026-12-07
+> 版本：V2.9　|　状态：**v0.7.0 已发布**（M1–M6；v0.6.0 地基 M1–M5 + 门面 M6）；下一站 v0.8.0 提炼　|　日期：2026-12-07
 
 ---
 
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 变更内容 | 章节定位 |
 |---|---|---|---|
+| V2.9 | 2026-12-07 | **M6 发布收尾（v0.7.0）**：版本号 bump 到 `0.7.0`（`__init__.py` / `setup.py` / README / SECURITY，5 处）；tag `v0.7.0` 触发三平台构建；本版**不重复发布模型离线包**（模型权重未变，`dsai-models-zh-lite.zip` / `dsai-models-qwen05.zip` 沿用 v0.6.0 Release，避免为同字节资产再传 1.04 GB）；`SHA256SUMS` 只覆盖本版 3 个二进制，值取自 Release asset `digest` | 5.11 / 11 |
 | V2.8 | 2026-12-07 | **v0.7.0 门面落地**：`dsai ui` 本地只读 Web UI——仅 `127.0.0.1`（传 `0.0.0.0` 直接抛错）、一次性 token 换 `HttpOnly` + `SameSite=Strict` cookie 并 302 去 token、Host 头必须 loopback（防 DNS rebinding）、只注册 `GET`/`HEAD`、空闲超时自动关进程、CSP `default-src 'self'`。视图：目录 / 详情 / 搜索 / 时间线 / 状态。**取数只走命令层**——为此新增三条只读命令 `inspect` / `preview` / `timeline`（shell 同样可用），UI 不直接读库。明文预览限文本类、默认 64KB、上限 256KB、>8MB 不预览，并在 `access_log` 留 `PREVIEW` 足迹 | 3.3 / 5.1 / 6.1 / 11 |
 | V2.7 | 2026-12-07 | **M5 发布收尾**：版本号 bump 到 `0.6.0`（`__init__.py` / `setup.py` / README / SECURITY）；三平台二进制由 tag 触发 CI 构建；Release 附 `dsai-models-zh-lite.zip`（bge-small-zh）与 `dsai-models-qwen05.zip`（qwen2.5-0.5b）两个官方离线包 + `SHA256SUMS`；发布说明写明三处契约变更（`--offline model update` 退出 1→6、`rm` 写墓碑、`export` 恢复原名）与两处诚实边界（M3 无凭证层、模型 sha256 未逐文件固定） | 5.10 / 11 |
 | V2.6 | 2026-12-07 | **M4/F6–F7 落地**。F6：`model export` / `model import`（zip 或目录，`MANIFEST.json` + `MANIFEST.sha256`，先校验后落盘、拒绝 `../` 穿越、`sha256sum -c` 可独立复核，全程不出站）；注册表支持 `sha256` 字段（声明即强制，尚未逐文件填写）。F7：`items` 补 `rev`/`updated_at`/`origin_device`，新增 `sync_tombstones` / `sync_conflicts`；新增 `dsai/core/sync_merge.py`（纯函数合并规则，push/pull 共用）；`rm` 销毁时写同步墓碑，删除随清单跨设备传播；**修掉 M2 遗留缺陷**——`_insert_item` 未写 `name`/`mime`/`path`，pull 后文件名与目录丢失。三处与规划不同的实现已据实记录（§3.5/§3.6 注记） | 3.5 / 3.6 / 5.1 / 5.9 / 10 / 11 |
@@ -402,7 +403,7 @@ A push -> blocked=True   reason=stale        <- 拦住了
 |---|---|---|
 | **v0.5.2** | 止血 ✅ **已发布** | 同步拒绝跨设备覆盖：默认不删远端、并集写清单、版本向量不倒退、状态报设备与条数；消亡期改精确销毁 |
 | **v0.6.0** | 地基 ✅ **已发布** | **M1 ✅** 非交互入口（F1）／**M2 ✅** 元数据三列 + 批量导入 + 虚拟目录（F2–F4）／**M3 ✅** 出站策略字段与最小收编（F5）／**M4 ✅** 同步合并语义 + 模型离线包（F6–F7）／**M5 ✅** 收尾（bump 三平台二进制、官方离线包、发布说明） |
-| **v0.7.0** | 门面 ✅ **已完成** | 本地 Web UI v1（只读：目录树 / 搜索 / 时间线 / 详情 / 状态） |
+| **v0.7.0** | 门面 ✅ **已发布** | **M6 ✅** 本地 Web UI v1（只读：目录树 / 搜索 / 时间线 / 详情 / 状态）+ 三条只读命令（`inspect` / `preview` / `timeline`）+ 收尾（bump 三平台二进制、发布说明） |
 | **v0.8.0** | 提炼 | 知识库问答（RAG）+ 实体与关系 + 周期回顾 |
 | **v0.9.0** | 闸门与协议 | `EgressGate` 完整实现 + 双身份闭环 + bundle 规范 |
 | **v1.0** | 分发 | PyPI / winget / brew / 文档站 / 英文 README / 安全边界事实表 |
@@ -576,6 +577,20 @@ dsai --version / --help
 | `rm` | 只删本地密文 | 仍即时销毁，但**额外写同步墓碑**，删除随 `sync push` 传播到其他设备 |
 | `export` 产物名 | 一律 `export_<ref8>.bin` | 有 `name` 时恢复原名与扩展名；旧条目仍退回 `export_<ref8>.bin` |
 | 数据库迁移 | — | `items` 增 `name/mime/path/egress_policy/rev/updated_at/origin_device`，自动幂等迁移，旧条目 `rev=1`、`updated_at=created`、`path=/`、`egress_policy` 按分类回填 |
+
+---
+
+### 5.11 M6 发布收尾（v0.7.0）
+
+| 项 | 内容 |
+|---|---|
+| 版本号 | `0.6.0 → 0.7.0`，改 5 处：`dsai/__init__.py`、`setup.py`、README（框 / 首次运行示例 / 结尾）、`SECURITY.md`。无第二份版本源 |
+| 三平台二进制 | tag `v0.7.0` 触发同一套 `.github/workflows/build.yml`（PyInstaller 6.22.3 + Python 3.13 + `requirements-lock.txt`）；产物名不变 |
+| 模型离线包 | **本版不重发**。模型权重未改，`dsai-models-zh-lite.zip` / `dsai-models-qwen05.zip` 沿用 v0.6.0 Release——为同字节资产再传 1.04 GB 只让用户多下一次。发布说明给出 v0.6.0 链接 |
+| 校验和 | `SHA256SUMS` 只覆盖本版 3 个二进制，值取自 GitHub Release 的 asset `digest`（服务端对已上传字节算的 sha256），与本地 `sha256sum` 可逐字比对 |
+| 发布说明 | `docs/release-notes-v0.7.0.md`，同时作为 Release 正文 |
+| 契约影响 | 新增 4 个命令（`ui` / `inspect` / `preview` / `timeline`）+ `search --limit`；**既有命令零变更**，退出码不变，无 schema 迁移 |
+| 校验口径 | 604 passed（+23）、冒烟 68/68；PyInstaller 产物实测 `static=200 api=200 notoken=401`（验的是打包产物，不是源码运行） |
 
 ---
 
