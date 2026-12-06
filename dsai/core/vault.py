@@ -87,6 +87,23 @@ class DataVault:
             conn.execute("ALTER TABLE items ADD COLUMN path TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_path ON items(path)")
 
+        # v0.6.0 M3：出站策略档位（open / gated / never）。
+        # 先落库的好处是避免二次迁移：v0.9 的完整闸门只需要读这一列，
+        # 不必再动一次全库。
+        if "egress_policy" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN egress_policy TEXT")
+        # 旧条目回填：只有 public/shareable 给 open，其余（含 sensitive 与带
+        # PII 的）一律 gated 起。never 不自动设——「连密文都不出本机」这种
+        # 代价必须由用户明确承担，不能由迁移替人决定。
+        conn.execute("""
+            UPDATE items SET egress_policy = CASE
+                WHEN lower(COALESCE(classification, '')) IN ('public', 'shareable')
+                    THEN 'open'
+                ELSE 'gated'
+            END
+            WHERE egress_policy IS NULL OR egress_policy = ''
+        """)
+
         # 旧条目回填：name 保持空（显示与导出回退到 ref 前缀，不编造假文件名），
         # mime 用通用二进制类型，path 落根目录。
         conn.execute(
@@ -128,6 +145,29 @@ class DataVault:
             )
         """)
 
+        # 出站审计（F5）。刻意存 ref_digest 而非明文 ref：日志本身不该成为
+        # 一份「哪些条目被导出过」的明文索引。cap_id / enforced 是给 v0.9
+        # 凭证层预留的——M3 时期 enforced 恒为 0 或 1（open 档），
+        # 而那批 enforced=0 的记录正是「当时确实没凭证」的证据。
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS egress_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action TEXT,
+                ref_digest TEXT,
+                policy TEXT,
+                target_id TEXT,
+                target_type TEXT,
+                purpose TEXT,
+                decision TEXT,
+                reason_code TEXT,
+                enforced INTEGER DEFAULT 0,
+                cap_id TEXT,
+                ts TEXT,
+                bytes INTEGER DEFAULT 0,
+                result TEXT
+            )
+        """)
+
         conn.commit()
         conn.close()
 
@@ -138,17 +178,26 @@ class DataVault:
             pii: List[str] = None,
             name: str = "",
             mime: str = "",
-            path: str = "/") -> str:
+            path: str = "/",
+            egress_policy: str = None) -> str:
         """存入数据：分类 → 加密 → 哈希寻址 → 索引
 
         ``name`` / ``mime`` / ``path`` 是 v0.6.0 起记录的来源信息：文件名、
         内容类型、所在虚拟目录。它们只是元数据，不参与 ``ref`` 计算——
         内容寻址的权威始终是密文哈希，改路径不会改变条目身份。
+
+        ``egress_policy`` 不给时按分类取默认值（见
+        :func:`dsai.core.egress.default_policy`）。入库即定档，避免「先存进来、
+        回头再补策略」的那段无策略窗口。
         """
         if tags is None:
             tags = []
         if pii is None:
             pii = []
+
+        if egress_policy is None:
+            from dsai.core.egress import default_policy
+            egress_policy = default_policy(classification, pii)
 
         encrypted = self._encrypt(raw_data)
         ref = hashlib.sha256(encrypted).hexdigest()
@@ -167,11 +216,12 @@ class DataVault:
         conn.execute("""
             INSERT OR REPLACE INTO items
             (ref, schema, size, classification, created, tags, summary, fingerprint,
-             pii, name, mime, path)
-            VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?)
+             pii, name, mime, path, egress_policy)
+            VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?)
         """, (ref, schema, len(raw_data), classification, json.dumps(tags),
               summary, fingerprint, json.dumps(pii),
-              name or "", mime or "application/octet-stream", dirpath))
+              name or "", mime or "application/octet-stream", dirpath,
+              egress_policy))
         # 目录登记与写入同一事务连接：否则并发下会出现「有父无子」的悬空目录
         for ancestor in vpath.ancestors(dirpath):
             conn.execute(
@@ -219,7 +269,7 @@ class DataVault:
         conn = sqlite3.connect(str(self.db_path))
         row = conn.execute(
             "SELECT ref, schema, size, classification, created, tags, summary, pii, "
-            "name, mime, path FROM items WHERE ref = ?", (ref,),
+            "name, mime, path, egress_policy FROM items WHERE ref = ?", (ref,),
         ).fetchone()
         conn.close()
 
@@ -237,7 +287,27 @@ class DataVault:
             "name": row[8] or "",
             "mime": row[9] or "application/octet-stream",
             "path": row[10] or "/",
+            "egress_policy": row[11] or "gated",
         }
+
+    def set_egress_policy(self, ref: str, policy: str) -> bool:
+        """改某条目的出站策略；条目不存在返回 ``False``。
+
+        只改元数据，不重写密文、不改 ``ref``——策略是「怎么对待它」的意见，
+        不是「它是什么」的事实。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            cur = conn.execute(
+                "UPDATE items SET egress_policy = ? WHERE ref = ?", (policy, ref)
+            )
+            conn.commit()
+            ok = cur.rowcount > 0
+        finally:
+            conn.close()
+        if ok:
+            self._log_access(ref, "EGRESS_POLICY", f"policy={policy}")
+        return ok
 
     def set_embedding(self, ref: str, vector: List[float]) -> None:
         """存储语义向量（供语义搜索/去重）。
@@ -332,7 +402,7 @@ class DataVault:
 
         cursor = conn.execute(
             f"SELECT ref, schema, size, classification, created, tags, summary, pii, "
-            f"fingerprint, name, mime, path FROM items WHERE {where} "
+            f"fingerprint, name, mime, path, egress_policy FROM items WHERE {where} "
             f"ORDER BY created DESC",
             params
         )
@@ -351,6 +421,7 @@ class DataVault:
                 "name": row[9] or "",
                 "mime": row[10] or "application/octet-stream",
                 "path": row[11] or "/",
+                "egress_policy": row[12] or "gated",
             }
 
         conn.close()
@@ -425,7 +496,8 @@ class DataVault:
 
         conn = sqlite3.connect(str(self.db_path))
         rows = conn.execute(
-            "SELECT ref, schema, size, classification, created, name, mime, path, pii "
+            "SELECT ref, schema, size, classification, created, name, mime, path, "
+            "pii, egress_policy "
             "FROM items WHERE path = ? ORDER BY name, created DESC", (target,)
         ).fetchall()
         conn.close()
@@ -441,6 +513,7 @@ class DataVault:
                 "mime": r[6] or "application/octet-stream",
                 "path": r[7] or "/",
                 "pii": json.loads(r[8]) if r[8] else [],
+                "egress_policy": r[9] or "gated",
             }
             for r in rows
         ]

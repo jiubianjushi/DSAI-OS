@@ -114,8 +114,15 @@ dsai --no-prompt --json stats
 # 不可逆动作必须显式确认，非交互下不加 --yes 直接失败
 dsai rm a3f2b8c9d0e1f2a3 --yes
 
-# 禁止出站（模型下载会被拒绝，提示改用离线包）
+# 禁止联网出站（sync push / model update 被拒绝并提示改用离线包）
 dsai --offline model update
+dsai --offline sync push
+
+# 出站策略：三档 open / gated / never
+dsai egress policy                       # 各档条目数 + 非默认档清单
+dsai egress policy a3f2b8c9 open         # 允许直接出（仅留痕）
+dsai egress policy a3f2b8c9 never        # 任何凭证都拒绝，密文也不出本机
+dsai egress log 20                       # 出站审计（只存 ref 摘要，不含明文）
 ```
 
 **退出码**
@@ -128,6 +135,7 @@ dsai --offline model update
 | 3 | 数据不存在 / 引用无法解析 |
 | 4 | 认证失败（含拿不到主密码） |
 | 5 | 部分成功（批量操作有失败项） |
+| 6 | 策略拒绝（`never` 档 / `--offline` / 域名不在白名单） |
 
 **JSON 形状**
 
@@ -136,10 +144,11 @@ dsai --offline model update
 {"ok": false, "error": {"code": "E_NOT_FOUND", "message": "数据不存在: xyz", "hint": "..."}}
 ```
 
-错误码：`E_ERROR` / `E_USAGE` / `E_NOT_FOUND` / `E_AUTH` / `E_PARTIAL`。
+错误码：`E_ERROR` / `E_USAGE` / `E_NOT_FOUND` / `E_AUTH` / `E_PARTIAL` /
+`E_POLICY_NEVER` / `E_OFFLINE` / `E_POLICY_INVALID` / `E_HOST_NOT_ALLOWED`。
 `ls` / `stats` / `get` / `search` / `summarize` / `audit` / `monitor` / `sec` /
 `llm status` / `model list` / `sync status` / `debug` / `import` / `mkdir` /
-`mv` / `paths` / `export` 已返回结构化数据；其余命令暂以 `data.text` 给出文本，
+`mv` / `paths` / `export` / `egress` 已返回结构化数据；其余命令暂以 `data.text` 给出文本，
 随版本逐步替换。
 
 ---
@@ -464,6 +473,47 @@ dsai> export --flat ~/flat                # 全部平铺（v0.5 行为）
 
 ---
 
+### 10. 出站策略（数据怎么离开本机）
+
+数据的价值在流动，主权也在流动中丢掉。这一层的做法不是「禁止出站」，而是**每条数据
+自带一个档位，出站动作统一过闸门、统一留痕**。
+
+| 档 | 适用 | 行为 |
+|---|---|---|
+| `open` | 公开笔记、非敏感资料 | 直接出，仅留痕 |
+| `gated` | **默认**，绝大多数个人数据 | 逐次授权 + 凭证（凭证层 v0.9 才实现，见下） |
+| `never` | 主密钥、私钥、原始 PII 明文、未脱敏健康数据 | 任何凭证都拒绝；不上传、不导出 |
+
+档位在入库时按分类落定（`public`/`shareable` → `open`，其余 → `gated`），
+`never` 只能由用户显式设置——系统不会替你决定「这份数据不要备份」。
+
+```bash
+dsai> egress policy                        # 各档条目数 + 非默认档清单
+dsai> egress policy a3f2b8c9 never         # 冻结某条
+dsai> export a3f2b8c9 ~/out.txt            # → 拒绝，退出码 6，提示改档
+dsai> export --flat ~/all                  # 跳过 never 并列表报出，其余照常导出
+dsai> egress log 20                        # 谁、何时、以什么策略、被放过还是被拒
+```
+
+三个动作被收编：`export`（单条/批量）、`sync push`、`model update`。
+
+- **`sync push`**：`never` 档既不上传密文，也不进清单（清单里有文件名、摘要、PII
+  标记——光是元数据也是出站）。远端若留有策略生效前的历史密文，push 会撤回并报告。
+- **`model update`**：域名白名单从模型注册表推导，在**每次发请求前**校验；不在白名单
+  的地址根本不会建立连接，且拒绝不会触发「换下一个镜像再试」。
+- **`--offline`**：挡住所有联网动作，本机导出不受影响。
+
+> **诚实边界**：本次落的是**策略与留痕**，不是完整闸门。`gated` 档当前放行，日志里
+> `enforced=0` 表示「放行但没有凭证」——所以「无凭证不放行」这条在 `gated` 上**尚未
+> 成立**，兑现点是 v0.9 的 `EgressGate`。`never` 与 `--offline` 是硬拦截，即刻生效。
+> 审计表只存 `HMAC(master_key, ref)` 摘要而不是明文 ref：本机能反查，日志本身泄露不出
+> 条目身份。
+>
+> 尚未收编：`get --out`（内部端口，与出站端口要分开处理）、`trade lease`
+> （本来就是凭证层的上游）。清单见 `docs/delivery-roadmap.md` §5.8。
+
+---
+
 ## 命令参考
 
 ```
@@ -498,6 +548,13 @@ dsai> export --flat ~/flat                # 全部平铺（v0.5 行为）
   sec write/daily/weekly  安全评估（写入时/每日异常/每周报告）
   dedup                   检测疑似重复数据
   acl grant/revoke/list/check  权限分级管理（谁可读/可写）
+
+出站策略（数据怎么离开本机）
+  egress policy [引用] [open|gated|never]  查看概览 / 查看单条 / 改档
+  egress log [条数]       出站审计（只存 ref 摘要，不含明文）
+  export <引用> [路径]    单条导出（过策略判定 + 留痕；never 档拒绝，退出码 6）
+  export --tree <目录> [--from /子目录]   按虚拟目录还原真实目录树（跳过 never 并报出）
+  export --flat <目录>    全部平铺导出
 
 授权与共享
   cap issue <did> <res> [选项]  签发授权凭证（共享不失去主权）
@@ -560,7 +617,7 @@ dsai> export --flat ~/flat                # 全部平铺（v0.5 行为）
 │   └── identity.json        # 加密身份（DID + Ed25519 私钥加密存储）
 ├── .meta/
 │   ├── vault.enc            # 保险箱元数据（加密）
-│   ├── index.db             # SQLite 索引（明文元数据：ref/分类/标签/摘要/访问计数/PII 类型）
+│   ├── index.db             # SQLite 索引（明文元数据：ref/分类/标签/摘要/访问计数/PII 类型/名称/类型/目录/出站策略；含 egress_log 审计表）
 │   ├── acl.json             # 本地权限分级 ACL（所有者私有策略）
 │   ├── revocations.json     # 已撤销凭证注册表
 │   └── usage.json           # 凭证使用次数计数（lease 限次）

@@ -272,7 +272,10 @@ def test_rm_with_yes_succeeds(seeded):
 def test_offline_blocks_model_update(home):
     code, doc, _ = run_json(["--offline", "model", "update"], home,
                             extra_env={"DSAI_PASSWORD": PASSWORD})
-    assert code == 1, "--offline 必须真的挡住唯一出站动作"
+    # v0.6.0 M3：出站拒绝从「通用错误 1」升为专用退出码 6，
+    # 脚本才能区分「策略不许」与「网络出错」——前者重试无意义。
+    assert code == 6, "--offline 必须真的挡住联网出站动作"
+    assert doc["error"]["code"] == "E_OFFLINE"
     assert "model import" in (doc["error"].get("hint") or "")
 
 

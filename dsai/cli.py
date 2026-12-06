@@ -19,6 +19,7 @@ from dsai.cli_contract import (
     json_envelope_ok,
     not_found,
     parse_global,
+    policy_denied,
     usage_error,
 )
 
@@ -63,6 +64,20 @@ from dsai.ai.model_store import ModelStore
 from dsai.ai.insights import DeepAnalyzer
 from dsai.core import vpath
 from dsai.core.importer import BulkImporter, infer_mime
+from dsai.core.egress import (
+    EgressGate,
+    POLICIES,
+    POLICY_GATED,
+    POLICY_NEVER,
+    POLICY_OPEN,
+    ACTION_EXPORT,
+    ACTION_MODEL_UPDATE,
+    ACTION_SYNC_PUSH,
+    TARGET_HUMAN,
+    TARGET_MODEL,
+    TARGET_STORAGE,
+    normalize_policy,
+)
 
 
 def _lease_guard(broker):
@@ -98,8 +113,61 @@ class DSAIOS:
         self.ai = LocalLLM()
         self.embedder = LocalEmbedder()
         self._prompt = "dsai> "
+        self._egress = None
+        self._egress_note_shown = False
         # 非交互执行时收集的结构化结果（多数命令返回 None，由文本兜底）
         self._banner_stream = sys.stdout if not self.opts.command else sys.stderr
+
+    @property
+    def gate(self):
+        """出站闸门（懒建）。
+
+        与当前 ``vault`` 绑死：``sync pull`` 会整库换成新的 ``DataVault``，
+        闸门如果还攥着旧库，就会拿着旧的 db_path 写审计、按旧策略放行。
+        所以这里比对 ``vault is`` 而不是只在首次创建。
+        """
+        if self.vault is None or self.identity is None:
+            raise auth_error("请先登录")
+        if self._egress is None or self._egress.vault is not self.vault:
+            self._egress = EgressGate(
+                self.vault,
+                self.identity.get_master_key(),
+                offline=self.opts.offline,
+            )
+        return self._egress
+
+    def _deny(self, decision, action, target=""):
+        """把闸门的拒绝判定转成 CLI 错误（退出码 6，不假装成功）。"""
+        msg = decision.get("polreason") or f"{action} 被出站策略拒绝"
+        if target:
+            msg = f"{msg}（目标: {target}）"
+        return policy_denied(
+            msg, code=decision.get("reason_code") or "E_POLICY_NEVER",
+            hint="egress policy 查看/调整档位；never 档需先改为 gated 才能放行",
+        )
+
+    def _egress_guard(self, action, ref: str = "", target_type: str = TARGET_HUMAN,
+                      purpose: str = "", policy: str = None) -> dict:
+        """判定；拒绝即抛 ``E_POLICY_*``（退出码 6），并留一条 deny 记录。"""
+        d = self.gate.judge(action, ref=ref, policy=policy,
+                            target_type=target_type, purpose=purpose)
+        if not d["allowed"]:
+            self.gate.record(action, d, ref=ref, target_type=target_type,
+                             purpose=purpose, result="denied")
+            raise self._deny(d, action)
+        # 「gated 放行但没凭证」这件事必须让人看见，不能只藏在日志里。
+        # 交互时提示一次即可；JSON 模式下这条信息在返回结构和日志里。
+        if d.get("note") and not self.non_interactive and not self._egress_note_shown:
+            self._egress_note_shown = True
+            print(f"ℹ️  {d['note']}")
+        return d
+
+    def _egress_done(self, action, decision, ref: str = "", target_id: str = "",
+                     target_type: str = TARGET_HUMAN, purpose: str = "",
+                     size: int = 0, result: str = "ok") -> None:
+        self.gate.record(action, decision, ref=ref, target_id=target_id,
+                         target_type=target_type, purpose=purpose,
+                         size=size, result=result)
 
     # ---- 非交互支持 ----
     @property
@@ -417,6 +485,8 @@ class DSAIOS:
             return self._cmd_insights()
         elif action == "export":
             return self._cmd_export(cmd)
+        elif action == "egress":
+            return self._cmd_egress(cmd)
         elif action == "heal":
             return self._cmd_heal(cmd)
         elif action == "trade":
@@ -473,6 +543,8 @@ class DSAIOS:
   export <引用> [路径]      单条导出（有原名则恢复原名）
   export --tree <目录> [--from /子目录]   按虚拟目录还原真实目录树
   export --flat <目录>      全部平铺导出
+  egress policy [引用] [open|gated|never]  查看/调整出站策略（never 档不上传不导出）
+  egress log [条数]        出站审计（ref 只存摘要，不含明文）
   debug --system-info     系统信息
   help                     显示帮助
   quit                     退出
@@ -483,10 +555,11 @@ class DSAIOS:
   --password-stdin            从 stdin 读主密码
   --no-prompt                 禁止交互提示（缺失即失败）
   --yes                       跳过二次确认（rm 等不可逆动作）
-  --offline                   禁止出站动作（model update 会被拒）
+  --offline                   禁止联网出站（sync push / model update 被拒）
   DSAI_PASSWORD               环境变量主密码（同机进程可读，仅限本机自动化）
 
 退出码：0 成功  1 通用错误  2 参数错误  3 数据不存在  4 认证失败  5 部分成功
+        6 策略拒绝（never 档 / --offline / 域名不在白名单）
         """)
 
     def _cmd_put(self, cmd):
@@ -815,8 +888,11 @@ class DSAIOS:
             size = self._format_size(item["size"])
             pii = item.get("pii") or []
             pii_mark = f" [PII:{','.join(pii)}]" if pii else ""
+            pol = item.get("egress_policy") or ""
+            # 只在非默认档打标记：每行都挂个 gated 只会把真正需要注意的盖掉
+            pol_mark = f" 🔒{pol}" if pol and pol != POLICY_GATED else ""
             print(f"   {name:<24} {item['schema']:<9} {item['classification']:<10} "
-                  f"{size:<9} {directory:<16} {item['ref'][:16]}…{pii_mark}")
+                  f"{size:<9} {directory:<16} {item['ref'][:16]}…{pii_mark}{pol_mark}")
 
 
     # ---------------------------------------------------------------- 批量导入
@@ -1771,6 +1847,14 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         remote = self._remote_store(args)
         if remote is None:
             raise CliError("未找到可用的远端存储", hint="先配置 --remote 路径")
+        if self.opts.offline:
+            # push 是真实出站（密文也是数据），--offline 必须挡住它，
+            # 与 model update 同一把尺子。
+            raise policy_denied(
+                "sync push 需要往远端写出，已指定 --offline",
+                code="E_OFFLINE",
+                hint="去掉 --offline 后再同步",
+            )
         sync = ResilientSync(NetworkSync(
             self.vault, remote, self.identity.get_master_key()
         ))
@@ -1791,9 +1875,31 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
                 f"push 被拒绝：{r['reason']}",
                 hint="先 sync pull 追平远端，或确认授权合并",
             )
+
+        # never 档的拦截要留痕：否则「策略真的生效了」只存在于这一次的终端输出里
+        blocked = r.get("egress_blocked") or []
+        gate = self.gate
+        for ref in blocked:
+            gate.record(
+                ACTION_SYNC_PUSH, gate.judge(ACTION_SYNC_PUSH, ref=ref),
+                ref=ref, target_type=TARGET_STORAGE,
+                purpose="sync_push", result="denied",
+            )
+        for ref in r.get("egress_retracted") or []:
+            gate.record(
+                ACTION_SYNC_PUSH, gate.judge(ACTION_SYNC_PUSH, ref=ref),
+                ref=ref, target_type=TARGET_STORAGE,
+                purpose="sync_push", result="retracted",
+            )
+
         print("\n☁️  已同步到远端（仅密文 + 加密清单）")
         print(f"   上传: {len(r['uploaded'])} 条   删除: {len(r['deleted'])} 条")
         print(f"   未变: {len(r['unchanged'])} 条   总计: {r['total']} 条")
+        if blocked:
+            print(f"   🔒 {len(blocked)} 条 never 档未出站（策略禁止，非失败）")
+        if r.get("egress_retracted"):
+            print(f"   ↩️  撤回 {len(r['egress_retracted'])} 条 never 档历史密文"
+                  f"（策略生效前已推送）")
         if r.get("pending_prune"):
             print(f"   ⚠️  保留 {len(r['pending_prune'])} 条远端独有条目（未删除）")
             print("      无墓碑时无法区分「本地已删」与「本地从未有过」，"
@@ -1826,6 +1932,12 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         if s["behind"]:
             print(f"   远端独有: {len(s['behind'])} 条（pull 可拉平，"
                   f"push --prune 才会删除）")
+        blocked = s.get("egress_blocked") or []
+        if blocked:
+            line = f"   出站策略: 🔒 {len(blocked)} 条 never 档不出本机"
+            if s.get("remote_has_never"):
+                line += f"（其中 {len(s['remote_has_never'])} 条远端仍有历史密文，push 会撤回）"
+            print(line)
         return s
 
 
@@ -1901,19 +2013,33 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             return {"name": name, **st}
 
         # update：按当前能力阶梯补齐所需模型
-        if self.opts.offline:
-            # 这是全库唯一真实的出站动作，--offline 必须真的挡住它。
-            # 完整的策略判定与 egress_log 留 F5，此处只是不让开关变成装饰。
-            raise CliError(
-                "model update 需要联网下载权重，已指定 --offline",
-                code="E_ERROR",
-                hint="改用离线包：下载 dsai-models-*.zip 后执行 model import <路径>",
+        decision = self.gate.judge(
+            ACTION_MODEL_UPDATE, policy=POLICY_GATED,
+            target_type=TARGET_MODEL, purpose="model_download",
+        )
+        if not decision["allowed"]:
+            self.gate.record(
+                ACTION_MODEL_UPDATE, decision, target_type=TARGET_MODEL,
+                purpose="model_download", result="denied",
             )
-        return self._model_update(store)
+            if decision["reason_code"] == "E_OFFLINE":
+                # 这是全库最容易踩的联网动作，--offline 的提示要直接给出替代路径
+                raise policy_denied(
+                    "model update 需要联网下载权重，已指定 --offline",
+                    code="E_OFFLINE",
+                    hint="改用离线包：下载 dsai-models-*.zip 后执行 model import <路径>",
+                )
+            raise self._deny(decision, ACTION_MODEL_UPDATE)
+        return self._model_update(store, decision)
 
 
-    def _model_update(self, store):
-        """按当前数据量阶梯补齐所需模型（非用户自选，随阶梯升级）。"""
+    def _model_update(self, store, decision=None):
+        """按当前数据量阶梯补齐所需模型（非用户自选，随阶梯升级）。
+
+        每次真正发请求前过闸门的域名白名单：不在注册表镜像域名内的地址根本
+        不会建立连接。``guard`` 抛的是 CLI 策略错误，不是网络错误——所以它
+        不会触发镜像回退，也不会被计成 ``failed``。
+        """
         tier = self.ai.tier
         wanted = ["bge-small-zh"]          # 语义搜索基线，始终需要
         if tier in ("l1", "l2"):
@@ -1925,20 +2051,33 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         print(f"\n当前能力阶梯: {tier_label.get(tier, tier)}")
         print(f"所需模型: {', '.join(wanted)}")
 
+        hosts = store.mirror_hosts()
+        gate = self.gate
+
+        def _guard(url):
+            d = gate.check_host(ACTION_MODEL_UPDATE, url, hosts,
+                                purpose="model_download")
+            if not d["allowed"]:
+                raise policy_denied(d["polreason"], code=d["reason_code"],
+                                    hint="只允许模型注册表内的镜像域名")
+
         def _progress(fn, done, total):
             if total:
                 print(f"\r  ⬇️ {fn}: {done}/{total} ({min(100, int(done * 100 / total))}%)", end="")
             else:
                 print(f"\r  ⬇️ {fn}: {done} bytes", end="")
 
-        result = {"tier": tier, "wanted": wanted, "downloaded": [], "failed": []}
+        result = {"tier": tier, "wanted": wanted, "downloaded": [], "failed": [],
+                  "egress": {"policy": POLICY_GATED,
+                             "enforced": bool(decision.get("enforced")) if decision else False,
+                             "hosts": sorted(hosts)}}
         for name in wanted:
             if store.is_ready(name):
                 print(f"  ✅ {name} 已就绪")
                 continue
             print(f"  开始下载 {name}（镜像回退）...")
             try:
-                res = store.pull(name, progress=_progress)
+                res = store.pull(name, progress=_progress, guard=_guard)
             except (KeyError, ValueError) as e:
                 print(f"\n❌ {e}")
                 result["failed"].append({"model": name, "error": str(e)})
@@ -1947,6 +2086,20 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             if res["downloaded"]:
                 print(f"  ✅ 已下载: {', '.join(res['downloaded'])}")
                 result["downloaded"].extend(res["downloaded"])
+                # 留痕：字节数取实际落盘大小（不是 Content-Length），
+                # 这样「下载了多少」是账实相符的，而不是对方自称的
+                size = sum(
+                    f.stat().st_size for f in store.model_path(name).rglob("*")
+                    if f.is_file()
+                )
+                gate.record(
+                    ACTION_MODEL_UPDATE, decision or gate.judge(
+                        ACTION_MODEL_UPDATE, policy=POLICY_GATED,
+                        target_type=TARGET_MODEL, purpose="model_download",
+                    ),
+                    target_id=name, target_type=TARGET_MODEL,
+                    purpose="model_download", size=size,
+                )
             if res["failed"]:
                 for f in res["failed"]:
                     print(f"  ❌ {f['file']}: {f['error']}")
@@ -2071,10 +2224,6 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         if ref is None:
             raise not_found(f"数据不存在: {positionals[0]}")
 
-        data = self.udi.read(ref)
-        if data is None:
-            raise not_found(f"数据不存在: {positionals[0]}")
-
         meta = self.vault.get_meta(ref) or {}
         raw_out = positionals[1] if len(positionals) > 1 else self._flag_value(cmd, "--out")
 
@@ -2085,8 +2234,20 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         else:
             target = Path(self._export_name(meta, ref))
 
+        # 先过闸门再解密：never 档连明文都不该被读出来，更不用说落盘
+        decision = self._egress_guard(
+            ACTION_EXPORT, ref=ref, target_type=TARGET_HUMAN,
+            purpose=f"export_file:{target.name}",
+        )
+
+        data = self.udi.read(ref)
+        if data is None:
+            raise not_found(f"数据不存在: {positionals[0]}")
+
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+        self._egress_done(ACTION_EXPORT, decision, ref=ref, target_id=str(target),
+                          purpose="export_file", size=len(data))
 
         print(f"✅ 已导出到: {target}")
         return {
@@ -2095,6 +2256,8 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             "path": str(target),
             "size": len(data),
             "mime": meta.get("mime"),
+            "egress_policy": decision.get("policy"),
+            "enforced": decision.get("enforced"),
         }
 
     def _export_bulk(self, out_dir, tree: bool = True, from_path=None):
@@ -2119,6 +2282,7 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
 
         used = set()
         written = []
+        blocked = []
         for it in items:
             relative = it["path"]
             if scope != vpath.ROOT and relative != scope:
@@ -2138,23 +2302,142 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
                 counter += 1
             used.add(str(target))
 
+            # 批量导出不能「因为一条 never 就整体失败」，也不能默默跳过：
+            # 跳过要报出来，一条都没导出才是整体拒绝。
+            decision = self.gate.judge(
+                ACTION_EXPORT, ref=it["ref"], target_type=TARGET_HUMAN,
+                purpose="export_tree" if tree else "export_flat",
+            )
+            if not decision["allowed"]:
+                self.gate.record(
+                    ACTION_EXPORT, decision, ref=it["ref"],
+                    target_type=TARGET_HUMAN, purpose="export_bulk", result="denied",
+                )
+                blocked.append({
+                    "ref": it["ref"],
+                    "name": it.get("name") or "",
+                    "path": it.get("path") or "/",
+                    "reason_code": decision["reason_code"],
+                })
+                continue
+
             data = self.udi.read(it["ref"])
             if data is None:
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
+            self._egress_done(ACTION_EXPORT, decision, ref=it["ref"],
+                              target_id=str(target), purpose="export_bulk",
+                              size=len(data))
             written.append({"ref": it["ref"], "path": str(target), "size": len(data)})
+
+        if blocked and not written:
+            names = ", ".join(b["name"] or b["ref"][:8] for b in blocked[:3])
+            more = " 等" if len(blocked) > 3 else ""
+            raise policy_denied(
+                f"{len(blocked)} 条均为 never 档，未导出：{names}{more}",
+                hint="egress policy 查看/调整档位",
+            )
 
         print(f"✅ 已导出 {len(written)} 条到 {base}"
               f"（{'按目录还原' if tree else '平铺'}）")
+        if blocked:
+            print(f"🔒 跳过 {len(blocked)} 条 never 档（策略禁止出站）")
+            for b in blocked[:5]:
+                print(f"   {b['name'] or b['ref'][:12] + '…'}  {b['reason_code']}")
         return {
             "out": str(base),
             "tree": tree,
             "from": scope,
             "exported": len(written),
             "paths": [w["path"] for w in written],
+            "blocked": blocked,
         }
 
+
+    # ---------------------------------------------------------------- 出站策略
+    def _cmd_egress(self, cmd):
+        """出站策略与审计：egress policy / egress log"""
+        sub = cmd[1].lower() if len(cmd) > 1 else "policy"
+        if sub == "policy":
+            return self._egress_policy(cmd[2:])
+        if sub in ("log", "logs"):
+            return self._egress_log(cmd[2:])
+        raise usage_error(
+            "用法: egress policy [引用] [open|gated|never] | egress log [条数]"
+        )
+
+    def _egress_policy(self, args):
+        gate = self.gate
+
+        if not args:
+            summary = gate.policy_summary()
+            label = {POLICY_OPEN: "open（可直接出，仅留痕）",
+                     POLICY_GATED: "gated（默认，逐次授权 + 凭证）",
+                     POLICY_NEVER: "never（任何凭证都拒绝，密文也不出本机）"}
+            print("\n🔒 出站策略概览")
+            for pol in POLICIES:
+                print(f"   {label[pol]:<34} {summary.get(pol, 0):>5} 条")
+
+            special = [
+                it for it in self.vault.query()
+                if (it.get("egress_policy") or POLICY_GATED) != POLICY_GATED
+            ]
+            if special:
+                print(f"\n   非默认档条目 {len(special)} 条：")
+                for it in special[:20]:
+                    name = it.get("name") or f"<{it['ref'][:8]}>"
+                    print(f"   {it['egress_policy']:<6} {name:<28} "
+                          f"{it.get('path') or '/'}  {it['ref'][:12]}…")
+                if len(special) > 20:
+                    print(f"   … 另有 {len(special) - 20} 条")
+            print("\n   never 档不上传、不导出；如需备份先改成 gated。")
+            return {"counts": summary,
+                    "special": [{"ref": it["ref"], "policy": it.get("egress_policy")}
+                                for it in special]}
+
+        ref = self._resolve_ref(args[0])
+        if ref is None:
+            raise not_found(f"数据不存在: {args[0]}")
+        current = gate.policy_of(ref)
+
+        if len(args) == 1:
+            meta = self.vault.get_meta(ref) or {}
+            print(f"\n🔒 {meta.get('name') or ref[:12] + '…'}  当前策略: {current}")
+            print(f"   分类: {meta.get('classification')}   "
+                  f"路径: {meta.get('path')}")
+            return {"ref": ref, "policy": current}
+
+        try:
+            new_pol = normalize_policy(args[1])
+        except ValueError as exc:
+            raise usage_error(str(exc))
+        gate.set_policy(ref, new_pol)
+        print(f"✅ 策略已改为 {new_pol}（{current} → {new_pol}）")
+        if new_pol == POLICY_NEVER:
+            print("   ⚠️  never 档：不再上传远端，已推送的历史密文下次 sync push 撤回；")
+            print("      导出（含批量）也会被拒绝。要恢复备份，改回 gated。")
+        return {"ref": ref, "from": current, "to": new_pol}
+
+    def _egress_log(self, args):
+        limit = 20
+        if args:
+            try:
+                limit = max(1, int(args[0]))
+            except ValueError:
+                raise usage_error("用法: egress log [条数]")
+        rows = self.gate.entries(limit)
+        print(f"\n🧾 出站审计（最近 {len(rows)} 条，ref 只存摘要）")
+        if not rows:
+            print("   （暂无记录）")
+            return {"entries": [], "count": 0}
+        print(f"   {'时间':<20} {'动作':<13} {'策略':<6} {'判定':<6} "
+              f"{'码':<19} {'字节':>9}  摘要")
+        for r in rows:
+            print(f"   {r['ts'][:19]:<20} {r['action']:<13} {r['policy']:<6} "
+                  f"{r['decision']:<6} {r['reason_code']:<19} {r['bytes']:>9}  "
+                  f"{r['ref_digest'][:10]}")
+        return {"entries": rows, "count": len(rows)}
 
     def _cmd_heal(self, cmd):
         """自愈期：存储一致性自检 + 规则化自主执行 + 审计留痕"""

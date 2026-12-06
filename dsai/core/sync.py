@@ -14,6 +14,9 @@ DSAI-OS 成熟期 — 网络双活（加密托管 + 增量同步 + 可迁移）
 - **并发写由版本向量把关**：多设备写同一身份时，``ResilientSync`` 判定
   ``stale`` / ``conflict`` 即拒绝覆盖并只报告，不替用户做静默取舍。
 - **可迁移**：``pull`` 在新设备上重建保险箱（下载密文 + 解密清单 + 重建索引）。
+- **never 档不出站**（v0.6.0 M3）：``egress_policy == "never"`` 的条目既不上传
+  密文，也不进清单（清单会带文件名/摘要/PII 标记）；远端若留有策略生效前的
+  历史密文，push 会撤回并在 ``egress_retracted`` 中报告。
 
 审计日志（access_log）属设备本地数据，不参与同步——同步保证「数据」跨设备
 一致（前提是各设备先 ``pull`` 追平），审计痕迹保留在各自设备。
@@ -128,9 +131,17 @@ class NetworkSync:
         self.master_key = master_key
 
     # ---- 清单（用主密钥加密） ----
-    def _build_manifest(self) -> dict:
+    def _build_manifest(self, include_never: bool = False) -> dict:
+        """构建清单。
+
+        ``egress_policy == "never"`` 的条目**默认不进清单**：清单是上传对象，
+        把它们的元数据（文件名、摘要、PII 标记）写进去，等于把「never 档
+        有些什么」也递出去了。条目本身仍留在本机，只是不参与出站。
+        """
         items = []
         for it in self.vault.query():
+            if not include_never and (it.get("egress_policy") or "gated") == "never":
+                continue
             items.append({
                 "ref": it["ref"],
                 "schema": it["schema"],
@@ -141,6 +152,7 @@ class NetworkSync:
                 "summary": it.get("summary", ""),
                 "fingerprint": it.get("fingerprint"),
                 "pii": it.get("pii", []),
+                "egress_policy": it.get("egress_policy") or "gated",
             })
         embeddings = [
             {"ref": ref, "vector": vec, "dim": len(vec)}
@@ -175,6 +187,17 @@ class NetworkSync:
     def _data_key(self, ref: str) -> str:
         return f"{DATA_PREFIX}{ref[:2]}/{ref[2:]}"
 
+    def never_refs(self) -> List[str]:
+        """本地 ``never`` 档条目（不上传、不导出）。
+
+        查询用的是全量 ``vault.query()``——``_build_manifest`` 已经把 never
+        滤掉了，这里必须自己看原始表，否则永远拿不到「被挡住的是哪些」。
+        """
+        return sorted(
+            it["ref"] for it in self.vault.query()
+            if (it.get("egress_policy") or "gated") == "never"
+        )
+
     # ---- push：增量上传密文 ----
     def push(self, allow_prune: bool = False,
              prune_refs=None) -> dict:
@@ -189,8 +212,15 @@ class NetworkSync:
         - ``prune_refs={ref, ...}``：只删这几条（消亡期销毁用，精确）
         - ``allow_prune=True``：按旧行为删掉远端所有本地没有的条目（镜像覆盖）
 
-        返回 ``{uploaded, deleted, pending_prune, kept, unchanged, total}``。
+        **never 档例外**（v0.6.0 M3）：不仅不参与上传，若远端还留有历史密文，
+        push 会把它撤回并报 ``egress_retracted``。这不是 prune——prune 是
+        「本地删了什么」的推断，撤回是执行用户自己定下的策略；两者混用会让
+        ``--prune`` 的语义变得不可预测，所以分开记。
+
+        返回 ``{uploaded, deleted, pending_prune, kept, unchanged, total,
+        egress_blocked, egress_retracted}``。
         """
+        never = set(self.never_refs())
         manifest = self._build_manifest()
         local_refs = {it["ref"] for it in manifest["items"]}
 
@@ -199,14 +229,20 @@ class NetworkSync:
             it["ref"] for it in remote_manifest.get("items", [])
         }
 
-        to_upload = sorted(local_refs - remote_refs)
+        to_upload = sorted((local_refs - remote_refs) - never)
         for ref in to_upload:
             local_path = self.vault.raw_dir / ref[:2] / ref[2:]
             if not local_path.is_file():
                 raise RuntimeError(f"local ciphertext missing: {ref}")
             self.remote.put(self._data_key(ref), local_path.read_bytes())
 
-        remote_only = sorted(remote_refs - local_refs)
+        # never 档历史密文撤回（策略生效前推上去的）
+        retracted = []
+        for ref in sorted(never & remote_refs):
+            if self.remote.delete(self._data_key(ref)):
+                retracted.append(ref)
+
+        remote_only = sorted(remote_refs - local_refs - never)
         prune_set = set(prune_refs or ())
         if allow_prune:
             to_delete = remote_only
@@ -240,11 +276,18 @@ class NetworkSync:
             "kept": sorted(keep),
             "unchanged": sorted((local_refs & remote_refs) | keep),
             "total": len(local_refs),
+            "egress_blocked": sorted(never),
+            "egress_retracted": retracted,
         }
 
     # ---- status：本地 vs 远端 ----
     def status(self) -> dict:
-        """比较本地与远端，返回 ``{local_count, remote_count, ahead, behind, synced}``。"""
+        """比较本地与远端，返回 ``{local_count, remote_count, ahead, behind, synced}``。
+
+        never 档两侧都被排除：否则它们会在 ``ahead`` 里永远挂着，看起来像
+        「同步没做完」，实际是策略不许它出。
+        """
+        never = set(self.never_refs())
         manifest = self._build_manifest()
         local_refs = {it["ref"] for it in manifest["items"]}
 
@@ -254,11 +297,13 @@ class NetworkSync:
         }
 
         return {
-            "local_count": len(local_refs),
+            "local_count": len(local_refs) + len(never),
             "remote_count": len(remote_refs),
             "ahead": sorted(local_refs - remote_refs),
             "behind": sorted(remote_refs - local_refs),
             "synced": sorted(local_refs & remote_refs),
+            "egress_blocked": sorted(never),
+            "remote_has_never": sorted(never & remote_refs),
         }
 
     # ---- pull：新设备迁移重建 ----
@@ -296,14 +341,17 @@ class NetworkSync:
         conn.execute(
             """
             INSERT OR REPLACE INTO items
-            (ref, schema, size, classification, created, tags, summary, fingerprint, pii)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (ref, schema, size, classification, created, tags, summary, fingerprint,
+             pii, egress_policy)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 item["ref"], item["schema"], item["size"], item["classification"],
                 item["created"], json.dumps(item.get("tags", [])),
                 item.get("summary", ""), item.get("fingerprint"),
                 json.dumps(item.get("pii", [])),
+                # 旧清单没有这一项：按 gated 起，与本地默认一致，不放宽
+                item.get("egress_policy") or "gated",
             ),
         )
         conn.commit()

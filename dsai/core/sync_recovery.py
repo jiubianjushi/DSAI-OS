@@ -504,6 +504,7 @@ class ResilientSync:
 
     # ---- status：含版本向量状态 ----
     def status(self) -> dict:
+        never = set(self.sync.never_refs())
         manifest = self._build_manifest()
         local_refs = {it["ref"] for it in manifest["items"]}
         remote_manifest = self._remote_manifest()
@@ -513,11 +514,14 @@ class ResilientSync:
         remote_vv = (remote_manifest or {}).get("vv", {})
         remote_device = (remote_manifest or {}).get("device_id")
         return {
-            "local_count": len(local_refs),
+            # 计数含 never 档（本机确实有这么多条目），但 ahead/behind 不含
+            "local_count": len(local_refs) + len(never),
             "remote_count": len(remote_refs),
             "ahead": sorted(local_refs - remote_refs),
             "behind": sorted(remote_refs - local_refs),
             "synced": sorted(local_refs & remote_refs),
+            "egress_blocked": sorted(never),
+            "remote_has_never": sorted(never & remote_refs),
             "vv_status": vv_status(self._vv, remote_vv),
             "local_vv": dict(self._vv),
             "remote_vv": dict(remote_vv),

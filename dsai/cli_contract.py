@@ -18,6 +18,7 @@ EXIT_USAGE = 2     # 参数错误
 EXIT_NOT_FOUND = 3 # 数据不存在 / 引用无法解析
 EXIT_AUTH = 4      # 认证失败
 EXIT_PARTIAL = 5   # 部分成功（批量操作有失败项）
+EXIT_POLICY = 6    # 策略拒绝（出站 never 档 / --offline / 域名不在白名单）
 
 # 错误码字符串 → 退出码。字符串进 JSON，退出码进 shell。
 _CODE_TO_EXIT = {
@@ -26,6 +27,10 @@ _CODE_TO_EXIT = {
     "E_NOT_FOUND": EXIT_NOT_FOUND,
     "E_AUTH": EXIT_AUTH,
     "E_PARTIAL": EXIT_PARTIAL,
+    "E_POLICY_NEVER": EXIT_POLICY,
+    "E_POLICY_INVALID": EXIT_POLICY,
+    "E_OFFLINE": EXIT_POLICY,
+    "E_HOST_NOT_ALLOWED": EXIT_POLICY,
 }
 
 
@@ -56,6 +61,15 @@ def usage_error(message, hint=None):
 
 def not_found(message, hint=None):
     return CliError(message, code="E_NOT_FOUND", hint=hint)
+
+
+def policy_denied(message, code="E_POLICY_NEVER", hint=None):
+    """出站被策略拒绝。
+
+    与「参数错了」「数据不存在」分开成独立退出码：脚本常常需要区分
+    「我不会做这件事」和「这件事做不了」——前者不该重试，后者可以。
+    """
+    return CliError(message, code=code, hint=hint)
 
 
 # ---- 全局参数 ----

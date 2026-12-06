@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Callable
 
 import urllib.request
+from urllib.parse import urlsplit
 
 # 默认模型目录（可用 DSAI_MODEL_DIR 覆盖）
 DEFAULT_MODEL_DIR = Path(os.environ.get("DSAI_MODEL_DIR", str(Path.home() / ".dsai" / "models")))
@@ -163,14 +164,35 @@ class ModelStore:
         """返回模型目录（不保证文件已就绪，调用前应先 is_ready / status）。"""
         return self.base_dir / name
 
+    @staticmethod
+    def mirror_hosts() -> set:
+        """全部镜像域名（出站白名单的唯一来源）。
+
+        白名单不能写死在别处再手动同步——那样改了镜像忘了改白名单，出站就
+        被自己的配置挡住，或者反过来白名单形同虚设。这里从注册表推导。
+        """
+        hosts = set()
+        for spec in MODEL_REGISTRY.values():
+            for base in spec.get("mirrors", {}).values():
+                host = (urlsplit(base).hostname or "").lower()
+                if host:
+                    hosts.add(host)
+        return hosts
+
     # ---- 下载 ----
 
     def pull(self, name: str, mirror: Optional[str] = None,
              force: bool = False,
-             progress: Optional[Callable[[str, int, int], None]] = None) -> dict:
+             progress: Optional[Callable[[str, int, int], None]] = None,
+             guard: Optional[Callable[[str], None]] = None) -> dict:
         """下载缺失（或 force 时全部）文件，镜像回退。
 
         progress(file_name, downloaded_bytes, total_bytes) 可选回调。
+
+        ``guard(url)`` 在**每次真正发请求前**回调，抛异常即中止（出站闸门
+        的白名单校验挂在这里）。它刻意放在 try 之外：策略拒绝不该触发
+        「换下一个镜像再试」——镜像回退是网络问题的事，不是策略的事。
+
         返回 ``{"downloaded": [...], "skipped": [...], "failed": [...]}``。
         """
         spec = self._require(name)
@@ -196,6 +218,8 @@ class ModelStore:
             last_err: Optional[Exception] = None
             for m in order:
                 url = spec["mirrors"][m] + "/" + f["remote"]
+                if guard is not None:
+                    guard(url)
                 try:
                     self._fetch(url, dest, f["size"],
                                 progress and (lambda done, total, _n=f["local"]: progress(_n, done, total)))

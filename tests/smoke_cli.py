@@ -124,6 +124,46 @@ def main():
         run("目录层", "export --flat", app._cmd_export,
             ["export", "--flat", str(tmp / "flat_out")])
 
+        # ============ 出站策略（v0.6.0 M3）============
+        run("出站层", "egress policy 概览", app._cmd_egress, ["egress", "policy"])
+        try:
+            from dsai.cli_contract import CliError as _CliError
+            gate = app.gate
+            app._cmd_egress(["egress", "policy", ref, "never"])
+            pol = gate.policy_of(app._resolve_ref(ref))
+            denied = None
+            try:
+                app._cmd_export(["export", ref, str(tmp / "never.bin")])
+            except _CliError as e:
+                denied = e
+            ok = (pol == "never" and denied is not None
+                  and denied.code == "E_POLICY_NEVER"
+                  and not (tmp / "never.bin").exists())
+            results.append(("PASS" if ok else "FAIL", "出站层",
+                            "never 档拦截导出",
+                            "" if ok else f"policy={pol} err={denied}"))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'出站层':12} {'never 档拦截导出':32} "
+                  f"{'' if ok else f'policy={pol} err={denied}'}")
+
+            app._cmd_egress(["egress", "policy", ref, "gated"])
+            restored = gate.policy_of(app._resolve_ref(ref)) == "gated"
+            results.append(("PASS" if restored else "FAIL", "出站层",
+                            "改回 gated", "" if restored else "策略未改回"))
+            print(f"[{'PASS' if restored else 'FAIL'}] {'出站层':12} {'改回 gated':32}")
+
+            rows = gate.entries(20)
+            has_deny = any(r["decision"] == "deny" and r["reason_code"] == "E_POLICY_NEVER"
+                           for r in rows)
+            no_plain = all(ref not in str(r) for r in rows)
+            ok2 = has_deny and no_plain and bool(rows)
+            results.append(("PASS" if ok2 else "FAIL", "出站层", "egress_log 留痕",
+                            "" if ok2 else f"deny={has_deny} 明文={not no_plain}"))
+            print(f"[{'PASS' if ok2 else 'FAIL'}] {'出站层':12} {'egress_log 留痕':32} "
+                  f"{'' if ok2 else f'deny={has_deny} 明文={not no_plain}'}")
+        except Exception as e:
+            results.append(("FAIL", "出站层", "策略拦截", f"{type(e).__name__}: {e}"))
+            print(f"[FAIL] 出站层      策略拦截                     {type(e).__name__}: {e}")
+
         # ============ 成长期 ============
         run("成长期", "search 搜索", app._cmd_search, ["search", "health"])
         run("成长期", "classify 分类", app._cmd_classify, ["classify", "高血压患者就诊记录"])
@@ -234,7 +274,7 @@ def main():
         run_proc("--no-prompt 无密码", ["--json", "--no-prompt", "stats"], 4,
                  with_password=False)
         run_proc("--offline 挡 model update",
-                 ["--json", "--offline", "model", "update"], 1)
+                 ["--json", "--offline", "model", "update"], 6)
 
         # 同身份双设备：第二台设备未追平前 push 必须被拒（v0.5.2 止血）
         try:
