@@ -26,7 +26,7 @@
 
 ### 方式一：跨平台二进制（推荐，零 Python 依赖）
 
-在 [Releases](https://github.com/jiubianjushi/dsai-os-seed/releases) 下载对应平台的单文件二进制（Windows / macOS / Linux），直接运行即可，无需安装 Python。
+在 [Releases](https://github.com/jiubianjushi/DSAI-OS/releases) 下载对应平台的单文件二进制（Windows / macOS / Linux），直接运行即可，无需安装 Python。
 
 ```bash
 # Windows
@@ -42,8 +42,8 @@ dsai.exe
 
 ```bash
 # 克隆仓库
-git clone https://github.com/jiubianjushi/dsai-os-seed.git
-cd dsai-os-seed
+git clone https://github.com/jiubianjushi/DSAI-OS.git
+cd DSAI-OS
 
 # 安装依赖（cryptography + qrcode + numpy）
 pip install -r requirements-lock.txt
@@ -566,7 +566,7 @@ v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
 
 ## 联系
 
-- 代码仓库：https://github.com/jiubianjushi/dsai-os-seed
+- 代码仓库：https://github.com/jiubianjushi/DSAI-OS
 - 问题反馈：Issues 区（请附 `dsai> monitor` 输出）
 
 ---

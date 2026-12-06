@@ -9,14 +9,14 @@ with open("README.md", "r", encoding="utf-8") as fh:
     long_description = fh.read()
 
 setup(
-    name="dsai-os-seed",
+    name="dsai-os",
     version="0.3.0",
     author="DSAI-OS Team",
     author_email="hello@dsai-os.org",
     description="数据主权 AI 操作系统 — 成熟期",
     long_description=long_description,
     long_description_content_type="text/markdown",
-    url="https://github.com/jiubianjushi/dsai-os-seed",
+    url="https://github.com/jiubianjushi/DSAI-OS",
     packages=find_packages(),
     classifiers=[
         "Development Status :: 3 - Alpha",
