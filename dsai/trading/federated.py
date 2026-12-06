@@ -33,6 +33,8 @@ class LinearModel:
     """简单线性回归模型（NumPy），用于联邦学习本地训练与聚合演示。"""
 
     def __init__(self, dim: int, rng: Optional[np.random.Generator] = None):
+        if dim < 1:
+            raise ValueError("dim 须 >= 1")
         self.weights = np.zeros(dim, dtype=np.float64)
         self.bias = 0.0
         self._rng = rng or np.random.default_rng(0)
@@ -80,6 +82,10 @@ class FedClient:
         self.y = np.asarray(y, dtype=np.float64)
         if self.X.ndim != 2 or self.y.shape[0] != self.X.shape[0]:
             raise ValueError("X 须为二维，且样本数与 y 一致")
+        if self.X.shape[0] < 1:
+            raise ValueError("样本数须 >= 1（空数据无法参与联邦学习）")
+        if self.X.shape[1] < 1:
+            raise ValueError("特征维度须 >= 1")
         self.model = model or LinearModel(self.X.shape[1])
         self.n = self.X.shape[0]
 
@@ -88,6 +94,8 @@ class FedClient:
 
         返回 ``{weights, bias, n}``——仅模型参数与样本数，数据 X/y 永不外传。
         """
+        if steps < 0:
+            raise ValueError("steps 须 >= 0")
         for _ in range(steps):
             dw, db = self.model.grad(self.X, self.y)
             self.model.apply_grad(dw, db, lr)
@@ -110,12 +118,29 @@ class FedServer:
 
     @staticmethod
     def fedavg(updates: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """按样本数加权的 FedAvg 聚合（不含差分隐私）。"""
+        """按样本数加权的 FedAvg 聚合（不含差分隐私）。
+
+        校验：更新非空、逐条含 weights/bias/n、样本数 > 0、权重为一致形状的
+        一维向量（避免不同 client 维度不一致时产生难以理解的广播错误）。
+        """
         if not updates:
             raise ValueError("无可聚合的更新")
+        dim = None
+        for i, u in enumerate(updates):
+            if "weights" not in u or "bias" not in u or "n" not in u:
+                raise ValueError(f"第 {i} 个更新缺少 weights/bias/n 字段")
+            w = np.asarray(u["weights"], dtype=np.float64)
+            if w.ndim != 1:
+                raise ValueError(f"第 {i} 个更新的 weights 须为一维向量")
+            if dim is None:
+                dim = w.shape[0]
+            elif w.shape[0] != dim:
+                raise ValueError(
+                    f"第 {i} 个更新的权重维度 {w.shape[0]} 与首个 {dim} 不一致"
+                )
+            if not isinstance(u["n"], (int, float)) or isinstance(u["n"], bool) or u["n"] <= 0:
+                raise ValueError(f"第 {i} 个更新的样本数 n 须为正数")
         total_n = sum(u["n"] for u in updates)
-        if total_n <= 0:
-            raise ValueError("样本总数须 > 0")
         weights = sum(
             np.asarray(u["weights"], dtype=np.float64) * u["n"]
             for u in updates
@@ -124,13 +149,15 @@ class FedServer:
         return {"weights": weights, "bias": float(bias), "n": total_n}
 
     def aggregate(self, updates: List[Dict[str, Any]],
-                  dp_epsilon: Optional[float] = None) -> Dict[str, Any]:
+                  dp_epsilon: Optional[float] = None,
+                  rng: Optional[np.random.Generator] = None) -> Dict[str, Any]:
         """FedAvg 聚合，可选叠加差分隐私噪声（Laplace 机制）。
 
         Args:
             updates: 各 client 的 ``local_update`` 返回值。
             dp_epsilon: 隐私预算 ε（>0 时对聚合权重加 Laplace 噪声；
                 权重裁剪敏感度简化为 1/total_n，噪声 scale = 1/(ε·total_n)）。
+            rng: 噪声随机源（可选，注入以复现；默认新建）。
 
         Returns:
             ``{weights, bias, n}`` 全局模型参数。
@@ -140,7 +167,7 @@ class FedServer:
             if dp_epsilon <= 0:
                 raise ValueError("dp_epsilon 须 > 0")
             scale = 1.0 / (dp_epsilon * result["n"])
-            rng = np.random.default_rng()
+            rng = rng or np.random.default_rng()
             result["weights"] = result["weights"] + rng.laplace(
                 0.0, scale, size=result["weights"].shape
             )
@@ -151,7 +178,8 @@ class FedServer:
 
     def run_round(self, clients: List[FedClient], *, local_steps: int = 1,
                   lr: float = 0.1,
-                  dp_epsilon: Optional[float] = None) -> Dict[str, Any]:
+                  dp_epsilon: Optional[float] = None,
+                  rng: Optional[np.random.Generator] = None) -> Dict[str, Any]:
         """执行一轮联邦学习：各 client 本地更新 → 服务器聚合 → 返回全局模型。"""
         updates = [c.local_update(lr=lr, steps=local_steps) for c in clients]
-        return self.aggregate(updates, dp_epsilon=dp_epsilon)
+        return self.aggregate(updates, dp_epsilon=dp_epsilon, rng=rng)

@@ -11,9 +11,16 @@ from dsai.trading.market import (
     Order,
     MarketPlatform,
     STATUS_CLEARED,
+    STATUS_CANCELLED,
 )
 
 REF = "a" * 64  # 64 位 hex（密文引用，非明文）
+
+# 可交付的脱敏可逆性证明摘要（reversible=False 且风险 low）
+PROOF_OK = {"reversible": False, "risk_level": "low", "note": "已脱敏"}
+
+# 不可交付的证明摘要（可逆 / 高风险）
+PROOF_REVERSIBLE = {"reversible": True, "risk_level": "medium", "note": "可逆"}
 
 
 def _listing(**kw):
@@ -26,6 +33,7 @@ def _listing(**kw):
         size=500,
         suggested_price=20,
         trade_type="copy",
+        proof_summary=PROOF_OK,
     )
     base.update(kw)
     return Listing(**base)
@@ -40,6 +48,15 @@ def _order(**kw):
     )
     base.update(kw)
     return Order(**base)
+
+
+def _matched_platform():
+    """挂牌+出价+撮合，返回 (platform, listing_id, match)。"""
+    p = MarketPlatform()
+    lid = p.list(_listing(suggested_price=20, trade_type="copy"))
+    p.bid(_order(listing_id=lid, offer_price=25, trade_type="copy"))
+    m = p.match()[0]
+    return p, lid, m
 
 
 # ----------------------------------------------------------------------
@@ -124,12 +141,106 @@ class TestClear:
         lid = p.list(_listing(suggested_price=20))
         p.bid(_order(listing_id=lid, offer_price=25))
         m = p.match()[0]
-        trade = p.clear(m, credential_id="cred123")
+        trade = p.clear(m)  # copy 交易无凭证 ID
         assert trade.price == 25
         assert trade.currency == "credits"
-        assert trade.credential_id == "cred123"
+        assert trade.credential_id is None
         assert len(p.list_trades()) == 1
         assert p.listings[lid].status == STATUS_CLEARED
+
+    def test_clear_double_raises(self):
+        """重复清算（双花）被拦截。"""
+        p, lid, m = _matched_platform()
+        p.clear(m)
+        with pytest.raises(ValueError, match="已撮合状态"):
+            p.clear(m)  # 状态已 cleared，二次清算应拒绝
+        assert len(p.list_trades()) == 1
+
+    def test_clear_unmatched_raises(self):
+        """越权清算（未撮合即清算）被拦截。"""
+        from dsai.trading.market import Match
+        p = MarketPlatform()
+        lid = p.list(_listing())
+        oid = p.bid(_order(listing_id=lid, offer_price=25))
+        # 未调用 match()，直接以伪造 Match 清算 → 状态仍 open，应拒绝
+        forged = Match(
+            listing_id=lid, order_id=oid, seller_did="did:dsai:seller",
+            buyer_did="did:dsai:buyer", data_ref=REF, price=25,
+            trade_type="copy", purpose=None,
+        )
+        with pytest.raises(ValueError, match="已撮合状态"):
+            p.clear(forged)
+
+    def test_lease_clear_requires_credential(self):
+        p = MarketPlatform()
+        lid = p.list(_listing(trade_type="lease", purpose="analysis"))
+        p.bid(_order(listing_id=lid, offer_price=25, trade_type="lease",
+                     purpose="analysis"))
+        m = p.match()[0]
+        with pytest.raises(ValueError, match="凭证"):
+            p.clear(m)  # lease 交易须提供凭证 ID
+        trade = p.clear(m, credential_id="cred-lease-1")
+        assert trade.credential_id == "cred-lease-1"
+
+    def test_copy_clear_rejects_credential(self):
+        p, lid, m = _matched_platform()
+        with pytest.raises(ValueError, match="不应携带"):
+            p.clear(m, credential_id="cred-x")
+
+
+# ----------------------------------------------------------------------
+# 挂牌校验加固
+# ----------------------------------------------------------------------
+class TestListValidation:
+    def test_copy_requires_proof(self):
+        p = MarketPlatform()
+        with pytest.raises(ValueError, match="可逆性证明"):
+            p.list(_listing(proof_summary=None))
+
+    def test_copy_rejects_reversible_proof(self):
+        p = MarketPlatform()
+        with pytest.raises(ValueError, match="可逆性证明"):
+            p.list(_listing(proof_summary=PROOF_REVERSIBLE))
+
+    def test_invalid_classification(self):
+        p = MarketPlatform()
+        with pytest.raises(ValueError, match="分类非法"):
+            p.list(_listing(classification="top-secret"))
+
+    def test_empty_data_ref(self):
+        p = MarketPlatform()
+        with pytest.raises(ValueError, match="data_ref"):
+            p.list(_listing(data_ref=""))
+
+    def test_negative_size(self):
+        p = MarketPlatform()
+        with pytest.raises(ValueError, match="数据量"):
+            p.list(_listing(size=-1))
+
+
+# ----------------------------------------------------------------------
+# 撤销
+# ----------------------------------------------------------------------
+class TestCancel:
+    def test_cancel_listing(self):
+        p = MarketPlatform()
+        lid = p.list(_listing())
+        assert p.cancel_listing(lid) is True
+        assert p.listings[lid].status == STATUS_CANCELLED
+        assert p.cancel_listing(lid) is False  # 已撤不可再撤
+
+    def test_cancel_order(self):
+        p = MarketPlatform()
+        oid = p.bid(_order())
+        assert p.cancel_order(oid) is True
+        assert p.orders[oid].status == STATUS_CANCELLED
+
+    def test_cancelled_not_matched(self):
+        p = MarketPlatform()
+        lid = p.list(_listing())
+        p.bid(_order(listing_id=lid, offer_price=25))
+        p.cancel_listing(lid)
+        assert p.match() == []
 
 
 # ----------------------------------------------------------------------

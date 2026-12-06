@@ -38,6 +38,15 @@ STATUS_MATCHED = "matched"
 STATUS_CANCELLED = "cancelled"
 STATUS_CLEARED = "cleared"
 
+# 数据分类（与核心保险箱/安全评估的规范分类一致）
+CLASSIFICATIONS = ("public", "personal", "sensitive", "critical")
+
+# 交易类型（lease 使用权 / copy 脱敏副本）
+_TRADE_TYPES = ("lease", "copy")
+
+# 可交付的脱敏证明风险档（高风险/不可逆副本不得挂牌）
+_DELIVERABLE_RISKS = ("low", "medium")
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -45,6 +54,22 @@ def _now_iso() -> str:
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:16]}"
+
+
+def _valid_proof_summary(proof_summary: Any) -> bool:
+    """校验脱敏可逆性证明摘要是否「可交付」（不可逆且非高风险）。
+
+    决策 #5：可逆性证明是合规审查的一部分。copy 挂牌必须携带
+    ``SanitizedCopy.proof`` 的摘要（``reversible=False`` 且风险档 low/medium），
+    证明副本确已脱敏、不可逆向还原明文，而非卖方空口自报。
+    """
+    if not isinstance(proof_summary, dict):
+        return False
+    if proof_summary.get("reversible", True) is not False:
+        return False
+    if proof_summary.get("risk_level") not in _DELIVERABLE_RISKS:
+        return False
+    return True
 
 
 @dataclass
@@ -161,19 +186,38 @@ class MarketPlatform:
 
     # ---- 挂牌 ----
     def list(self, listing: Listing) -> str:
-        """卖方挂牌，返回 listing_id。"""
-        if listing.trade_type not in ("lease", "copy"):
+        """卖方挂牌，返回 listing_id。
+
+        校验：交易类型、用途限定、分类、密文引用、数据量、挂牌价，
+        以及 copy 交易的「可逆性证明」——确保挂牌的不是可逆向还原的明文副本。
+        """
+        if listing.trade_type not in _TRADE_TYPES:
             raise ValueError(f"交易类型非法: {listing.trade_type!r}")
         if listing.trade_type == "lease" and listing.purpose not in PURPOSES:
             raise ValueError(f"lease 挂牌须限定用途（{', '.join(PURPOSES)}）")
+        if listing.classification not in CLASSIFICATIONS:
+            raise ValueError(
+                f"数据分类非法: {listing.classification!r}，须为 {', '.join(CLASSIFICATIONS)}"
+            )
+        if not listing.data_ref or not listing.data_ref.strip():
+            raise ValueError("data_ref 不能为空（须为密文引用）")
+        if listing.size < 0:
+            raise ValueError("数据量不能为负")
         if listing.suggested_price < 0:
             raise ValueError("挂牌价不能为负")
+        if listing.trade_type == "copy" and not _valid_proof_summary(listing.proof_summary):
+            raise ValueError(
+                "copy 挂牌须附可逆性证明摘要（reversible=False 且风险档 low/medium），"
+                "证明副本已脱敏、不可逆向还原明文"
+            )
         self.listings[listing.listing_id] = listing
         return listing.listing_id
 
     # ---- 出价 ----
     def bid(self, order: Order) -> str:
         """买方出价，返回 order_id。"""
+        if order.trade_type and order.trade_type not in _TRADE_TYPES:
+            raise ValueError(f"交易类型非法: {order.trade_type!r}")
         if order.offer_price < 0:
             raise ValueError("出价不能为负")
         self.orders[order.order_id] = order
@@ -226,32 +270,65 @@ class MarketPlatform:
     def clear(self, match: Match, credential_id: Optional[str] = None) -> Trade:
         """清算：留成交审计（无明文），返回 Trade。
 
+        清算以平台内登记的挂牌/出价为准（不信任调用方传入的 ``Match`` 快照），
+        并守卫状态机：只有处于 ``matched`` 的挂牌/出价可被清算，防重复清算
+        （双花）与越权清算。
+
         Args:
-            match: 撮合结果。
-            credential_id: 卖方签发 lease 的凭证 ID（copy 交易可为 None）。
+            match: 撮合结果（仅取其 listing_id / order_id 定位）。
+            credential_id: lease 交易交付的授权凭证 ID（lease 必填，copy 禁止）。
         """
+        listing = self.listings.get(match.listing_id)
+        order = self.orders.get(match.order_id)
+        if listing is None or order is None:
+            raise ValueError("撮合对不存在（挂牌或出价缺失），不能清算")
+        if listing.status != STATUS_MATCHED or order.status != STATUS_MATCHED:
+            raise ValueError(
+                "挂牌/出价未处于已撮合状态，不能清算（防重复清算/越权清算）"
+            )
+
+        # 交付物与交易类型绑定：lease 交付授权凭证，copy 交付脱敏副本
+        if listing.trade_type == "lease" and not credential_id:
+            raise ValueError("lease 交易清算须提供授权凭证 ID（交付的是凭证）")
+        if listing.trade_type == "copy" and credential_id:
+            raise ValueError("copy 交易交付脱敏副本，不应携带 lease 凭证 ID")
+
+        # 成交价以平台内登记的挂牌/出价为权威来源
+        price = max(order.offer_price, listing.suggested_price)
         trade = Trade(
             trade_id=_new_id("trade"),
-            listing_id=match.listing_id,
-            order_id=match.order_id,
-            seller_did=match.seller_did,
-            buyer_did=match.buyer_did,
-            data_ref=match.data_ref,
-            trade_type=match.trade_type,
-            price=match.price,
+            listing_id=listing.listing_id,
+            order_id=order.order_id,
+            seller_did=listing.seller_did,
+            buyer_did=order.buyer_did,
+            data_ref=listing.data_ref,
+            trade_type=listing.trade_type,
+            price=price,
             currency="credits",
             credential_id=credential_id,
             cleared_at=_now_iso(),
         )
         self.trades.append(trade)
-        # 挂牌置 cleared，出价置 cleared
-        listing = self.listings.get(match.listing_id)
-        order = self.orders.get(match.order_id)
-        if listing is not None:
-            listing.status = STATUS_CLEARED
-        if order is not None:
-            order.status = STATUS_CLEARED
+        listing.status = STATUS_CLEARED
+        order.status = STATUS_CLEARED
         return trade
+
+    # ---- 撤销 ----
+    def cancel_listing(self, listing_id: str) -> bool:
+        """卖方撤下未成交的挂牌（已成交/已撮合不可撤）。"""
+        listing = self.listings.get(listing_id)
+        if listing is None or listing.status != STATUS_OPEN:
+            return False
+        listing.status = STATUS_CANCELLED
+        return True
+
+    def cancel_order(self, order_id: str) -> bool:
+        """买方撤回未成交的出价。"""
+        order = self.orders.get(order_id)
+        if order is None or order.status != STATUS_OPEN:
+            return False
+        order.status = STATUS_CANCELLED
+        return True
 
     # ---- 审计 / 查询 ----
     def list_open(self) -> List[Listing]:

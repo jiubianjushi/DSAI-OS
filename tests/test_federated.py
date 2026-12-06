@@ -77,6 +77,20 @@ class TestFedServer:
         with pytest.raises(ValueError):
             FedServer.fedavg([])
 
+    def test_fedavg_shape_mismatch_raises(self):
+        u1 = {"weights": np.zeros(2), "bias": 0.0, "n": 10}
+        u2 = {"weights": np.zeros(3), "bias": 0.0, "n": 10}
+        with pytest.raises(ValueError, match="维度"):
+            FedServer.fedavg([u1, u2])
+
+    def test_fedavg_missing_field_raises(self):
+        with pytest.raises(ValueError, match="缺少"):
+            FedServer.fedavg([{"weights": np.zeros(2), "bias": 0.0}])
+
+    def test_fedavg_nonpositive_n_raises(self):
+        with pytest.raises(ValueError, match="样本数"):
+            FedServer.fedavg([{"weights": np.zeros(2), "bias": 0.0, "n": 0}])
+
     def test_aggregate_dp_noise(self):
         """差分隐私加噪后权重与明文聚合有差异（噪声非零）。"""
         Xa, ya, _ = _data(0)
@@ -93,6 +107,33 @@ class TestFedServer:
             FedServer().aggregate(
                 [{"weights": np.zeros(2), "bias": 0.0, "n": 10}], dp_epsilon=0
             )
+
+    def test_aggregate_dp_reproducible_with_rng(self):
+        """注入同一随机源，差分隐私加噪结果可复现。"""
+        u = [{"weights": np.zeros(3), "bias": 0.0, "n": 50}]
+        r1 = FedServer().aggregate(u, dp_epsilon=0.5, rng=np.random.default_rng(7))
+        r2 = FedServer().aggregate(u, dp_epsilon=0.5, rng=np.random.default_rng(7))
+        assert np.allclose(r1["weights"], r2["weights"])
+        assert r1["bias"] == r2["bias"]
+
+
+# ----------------------------------------------------------------------
+# 边界校验加固
+# ----------------------------------------------------------------------
+class TestValidation:
+    def test_empty_data_raises(self):
+        with pytest.raises(ValueError, match="样本数"):
+            FedClient(np.zeros((0, 3)), np.zeros(0))
+
+    def test_dim_zero_raises(self):
+        with pytest.raises(ValueError, match="dim"):
+            LinearModel(0)
+
+    def test_negative_steps_raises(self):
+        X, y, _ = _data()
+        c = FedClient(X, y)
+        with pytest.raises(ValueError, match="steps"):
+            c.local_update(steps=-1)
 
 
 # ----------------------------------------------------------------------

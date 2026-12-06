@@ -1573,6 +1573,20 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
             PricingAssistant(self.vault).assess_value(meta)
         )["suggested"]
 
+        # copy 挂牌须附可逆性证明（决策 #5）：对真实内容做脱敏，取其证明摘要
+        raw = self.vault.get(it["ref"]) or b""
+        try:
+            text = raw.decode("utf-8")
+        except (UnicodeDecodeError, AttributeError):
+            text = ""
+        if text.strip():
+            proof_summary = Anonymizer().sanitize_text(
+                text, source_ref=it["ref"]
+            ).proof
+        else:
+            print("❌ 该条目无可用文本内容，无法生成 copy 脱敏副本证明，跳过挂牌")
+            return
+
         listing = Listing(
             seller_did=self.identity.did,
             data_ref=it["ref"],
@@ -1582,12 +1596,13 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
             size=it["size"],
             suggested_price=price,
             trade_type="copy",
+            proof_summary=proof_summary,
             description="（去标识化描述）",
         )
         lid = platform.list(listing)
         print("\n🏪 数据市场撮合演示（零知识托管）")
         print(f"   卖方挂牌: {lid[:16]}…  schema={it['schema']} 挂牌价={price} 钻")
-        print(f"   （平台只见 ref+元数据+建议价，不见明文正文）")
+        print(f"   （平台只见 ref+元数据+建议价+可逆性证明摘要，不见明文正文）")
 
         buyer_did = "did:dsai:buyer-demo"
         offer = price + max(1, price // 10)
