@@ -381,6 +381,13 @@ dsai> sync pull --remote /mnt/network-drive/dsai
   sync pull [--remote 路径]     从远端重建保险箱（新设备迁移）
   sync status [--remote 路径]   对比本地与远端
 
+自愈（规则化自主执行，中低风险自动、高风险授权）
+  heal check               存储一致性自检（孤儿密文/孤儿索引/长度漂移）
+  heal run                 执行低风险自愈规则（孤儿密文清理、标签规范化），自动留痕
+  heal log [条数]          查看自愈审计留痕
+  heal rollback <id>       回滚某次自动执行（据快照恢复）
+  heal rules               列出内置规则（风险/可回滚）
+
 系统
   export <引用> [路径]    导出数据
   debug --system-info     系统信息

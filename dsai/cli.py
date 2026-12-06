@@ -22,6 +22,7 @@ from dsai.core.shamir import (
 )
 from dsai.core.qrshare import share_to_qr_png, share_to_qr_svg
 from dsai.core.sync import NetworkSync, FilesystemRemoteStore
+from dsai.core.self_heal import SelfHealEngine
 from dsai.core.capability import (
     Capability,
     CredentialVerifier,
@@ -207,6 +208,8 @@ class DSAIOS:
                     self._cmd_insights()
                 elif action == "export":
                     self._cmd_export(cmd)
+                elif action == "heal":
+                    self._cmd_heal(cmd)
                 elif action == "debug":
                     self._cmd_debug(cmd)
                 else:
@@ -236,6 +239,7 @@ class DSAIOS:
   cap issue/verify/revoke      授权凭证（签发/校验/撤销，共享不失去主权）
   key split/recover            主密钥分片（2/3 门限，口令保护，文件+二维码）
   sync push/pull/status        网络双活（密文托管，增量同步，多设备迁移）
+  heal check/run/log/rollback  自愈（一致性自检/规则化自主执行/留痕/回滚）
   model update/status/list   本地模型管理（随版本更新下发，随数据量解锁）
   llm status                   本地 LLM 能力阶梯状态（随数据量自动解锁）
   analyze                      深度分析（跨条目关联，可解释报告，含血缘）
@@ -1220,6 +1224,114 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             f.write(data)
 
         print(f"✅ 已导出到: {path}")
+
+    def _cmd_heal(self, cmd):
+        """自愈期：存储一致性自检 + 规则化自主执行 + 审计留痕"""
+        if self.vault is None:
+            print("❌ 请先登录")
+            return
+        engine = SelfHealEngine(self.vault)
+        if len(cmd) < 2:
+            self._heal_help()
+            return
+        sub = cmd[1].lower()
+        if sub == "check":
+            self._heal_check(engine)
+        elif sub == "run":
+            self._heal_run(engine)
+        elif sub == "log":
+            self._heal_log(engine, cmd[2:])
+        elif sub == "rollback":
+            self._heal_rollback(engine, cmd[2:])
+        elif sub == "rules":
+            self._heal_rules(engine)
+        else:
+            self._heal_help()
+
+    def _heal_help(self):
+        print("""
+heal 用法（自愈期 — 规则化自主执行，中低风险自动、高风险授权）：
+  heal check                存储一致性自检（孤儿密文/孤儿索引/长度漂移）
+  heal run                  执行低风险自愈规则（孤儿密文清理、标签规范化），自动留痕
+  heal log [条数]           查看自愈审计留痕
+  heal rollback <id>        回滚某次自动执行（据快照恢复）
+  heal rules                列出内置规则（风险/可回滚）
+    """)
+
+    def _heal_check(self, engine):
+        r = engine.check()
+        print("\n🔍 存储一致性自检")
+        if r["healthy"]:
+            print("   ✅ 健康，未发现不一致")
+            return
+        oc, oi, sm = r["orphan_ciphertext"], r["orphan_index"], r["size_mismatch"]
+        if oc:
+            print(f"   ⚠️  孤儿密文 {len(oc)} 个（可经 heal run 清理）")
+            for it in oc[:5]:
+                print(f"      {it['ref'][:16]}…")
+        if oi:
+            print(f"   🔴 孤儿索引 {len(oi)} 个（密文缺失，建议 sync pull 从远端恢复）")
+            for it in oi[:5]:
+                print(f"      {it['ref'][:16]}… [{it['schema']}]")
+        if sm:
+            print(f"   🔴 密文长度漂移 {len(sm)} 个（密文损坏/截断，建议从远端恢复）")
+            for it in sm[:5]:
+                print(f"      {it['ref'][:16]}… 期望{it['expected']} 实际{it['actual']}")
+        print(f"\n   汇总：孤儿密文 {len(oc)}，孤儿索引 {len(oi)}，长度漂移 {len(sm)}")
+
+    def _heal_run(self, engine):
+        r = engine.run()
+        executed = r["executed"]
+        print("\n🩺 自愈执行完成")
+        if not executed:
+            print("   无低风险规则命中（无需执行）")
+        for e in executed:
+            print(f"   ✅ [{e['rule_name']}] {e['summary']}  (id={e['action_id']})")
+        rep = r["reported"]
+        oi, sm = rep["orphan_index"], rep["size_mismatch"]
+        if oi or sm:
+            print("\n   ⚠️  以下高风险项仅报告、未自动修复：")
+            if oi:
+                print(f"      孤儿索引 {len(oi)} 个（密文缺失，建议 sync pull 恢复）")
+            if sm:
+                print(f"      密文长度漂移 {len(sm)} 个（建议 sync pull 恢复）")
+        else:
+            print("   ✅ 未发现高风险异常")
+        print(f"\n   提示：heal log 查看留痕，heal rollback <id> 可回滚")
+
+    def _heal_log(self, engine, args):
+        limit = 50
+        if args and args[0].isdigit():
+            limit = int(args[0])
+        logs = engine.log(limit=limit)
+        if not logs:
+            print("\n（暂无自愈留痕）")
+            return
+        print(f"\n📜 自愈审计留痕（最近 {len(logs)} 条）")
+        for l in logs:
+            status = "已回滚" if l["status"] == "rolled_back" else "已执行"
+            print(f"   #{l['id']} [{l['rule_name']}] {l['action_summary']} ({status})")
+            print(f"      {l['timestamp']}  risk={l['risk']}")
+
+    def _heal_rollback(self, engine, args):
+        if not args or not args[0].isdigit():
+            print("用法: heal rollback <id>")
+            return
+        try:
+            result = engine.rollback(int(args[0]))
+        except (KeyError, ValueError) as e:
+            print(f"❌ 回滚失败: {e}")
+            return
+        print(f"✅ {result['summary']}")
+
+    def _heal_rules(self, engine):
+        rules = engine.list_rules()
+        print("\n📋 内置自愈规则")
+        for r in rules:
+            risk = "低风险(自动)" if r["risk"] == "low" else "高风险(授权)"
+            rollback = "可回滚" if r["reversible"] else "不可回滚"
+            print(f"   {r['rule_id']:<28} {risk:<12} {rollback}")
+            print(f"      {r['description']}")
 
     def _cmd_debug(self, cmd):
         """调试信息"""
