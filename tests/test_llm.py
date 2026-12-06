@@ -109,6 +109,35 @@ class TestBackendAvailability:
         be = OnnxBackend("/nonexistent/model.onnx")
         assert be.available() is False
 
+    def test_available_checks_model_before_lib(self, monkeypatch):
+        """模型文件不存在时，探测阶段不得触碰原生库（防 DLL 加载崩溃）。"""
+        def _boom(self):
+            raise AssertionError("模型缺失时不应探测后端库")
+        monkeypatch.setattr(OnnxBackend, "_lib_available", _boom)
+        be = OnnxBackend("/nonexistent/model.onnx")
+        assert be.available() is False
+        assert "not found" in be._load_error
+
+    def test_lib_available_uses_find_spec_not_import(self, monkeypatch):
+        """库探测只查模块规格、不加载原生 DLL（sys.modules 不被污染）。"""
+        import importlib.util
+        import sys
+        monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
+        expected = importlib.util.find_spec("onnxruntime") is not None
+        be = OnnxBackend("/nonexistent/model.onnx")
+        assert be._lib_available() is expected
+        # 关键断言：探测后 onnxruntime 仍未进入 sys.modules → DLL 从未加载
+        assert "onnxruntime" not in sys.modules
+
+    def test_lib_available_matches_find_spec(self):
+        """探测结果与 find_spec 一致：未装的库 False、已装的库 True。"""
+        import importlib.util
+        for be, lib in (
+            (OnnxBackend("/nonexistent/m.onnx"), "onnxruntime"),
+            (LlamaCppBackend("/nonexistent/m.gguf"), "llama_cpp"),
+        ):
+            assert be._lib_available() is (importlib.util.find_spec(lib) is not None)
+
     def test_model_registry_has_lite_and_pro_tiers(self):
         tiers = {v["tier"] for v in MODEL_REGISTRY.values()}
         assert "lite" in tiers and "pro" in tiers

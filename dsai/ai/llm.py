@@ -123,20 +123,36 @@ class _NeuralBackendBase:
     # ---- 可用性探测 ----
 
     def available(self) -> bool:
-        """依赖库与模型文件是否都已就绪。"""
-        if not self._lib_available():
-            self._load_error = f"backend library not installed: {self._lib_import}"
-            return False
+        """依赖库与模型文件是否都已就绪。
+
+        先做**纯 Python 的廉价检查**（模型文件是否存在），再做库探测。
+        这既避免了对必然不可用的模型（如 /nonexistent）白白加载原生库，
+        也把 onnxruntime 在 Windows 导入期的原生崩溃风险挡在门外。
+        """
         if not self.model_path or not os.path.isfile(self.model_path):
             self._load_error = f"model file not found: {self.model_path}"
+            return False
+        if not self._lib_available():
+            self._load_error = f"backend library not installed: {self._lib_import}"
             return False
         return True
 
     def _lib_available(self) -> bool:
+        """探测后端库是否已安装——只查模块规格，**不执行模块代码**。
+
+        原生库（onnxruntime / llama_cpp）在导入时会加载 DLL，Windows 上
+        偶发 ``Windows fatal exception: access violation`` 进程级崩溃，
+        这种崩溃发生在 Python 层之下，``try/except ImportError`` 捕获不到。
+        改用 ``importlib.util.find_spec`` 只定位模块文件、不触发模块初始化
+        （不加载 DLL），将真正的加载推迟到 ``_load()``（模型确需使用时）。
+        探测与加载分离后，可用性探测在任何平台都不会因原生库崩溃。
+        """
+        if not self._lib_import:
+            return False
         try:
-            __import__(self._lib_import)
-            return True
-        except ImportError:
+            import importlib.util
+            return importlib.util.find_spec(self._lib_import) is not None
+        except (ImportError, ValueError, AttributeError):
             return False
 
     # ---- 文本生成（子类实现） ----
