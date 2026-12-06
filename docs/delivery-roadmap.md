@@ -1,6 +1,6 @@
 # DSAI-OS 下一步规划：目录 · 文件操作 · 图形化 · 数据交互 · 同步 · 模型
 
-> 版本：V3.0　|　状态：**v0.8.0 提炼层已交付**（M7；v0.6.0 地基 M1–M5、v0.7.0 门面 M6、v0.8.0 提炼 M7），版本号待发布收尾 bump　|　日期：2026-12-07
+> 版本：V3.1　|　状态：**v0.8.0 已发布**（M1–M7；v0.6.0 地基 M1–M5、v0.7.0 门面 M6、v0.8.0 提炼 M7）；下一站 v0.9.0 闸门与协议　|　日期：2026-12-07
 
 ---
 
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 变更内容 | 章节定位 |
 |---|---|---|---|
+| V3.1 | 2026-12-07 | **M7 发布收尾（v0.8.0）**：版本号 bump 到 `0.8.0`（`__init__.py` / `setup.py` / README / SECURITY，5 处）；tag `v0.8.0` 触发三平台构建；模型离线包沿用 v0.6.0（权重未变）；`SHA256SUMS` 只覆盖本版 3 个二进制且值取自 Release asset `digest`；修正 §7.1 「5 表」笔误（实为 6 表） | 7.2 / 11 |
 | V3.0 | 2026-12-07 | **M7 提炼层落地（v0.8.0）**：`entities` / `item_entities` / `item_refs` / `entity_corrections` / `entity_extracted` / `entity_exclusions` 六表；`dsai/ai/kg.py` 规则抽取（组织/金额/日期/人名强模式，确定性、可解释）+ 共现与显式引用关系（派生不物化）；`dsai/ai/qa.py` 三通道召回（实体/关键词/语义）+ RRF 融合 + 生成后回源审计（假 ref 剔除、无据句单列）；**无神经模型时只检索不生成**；`dsai/ai/review.py` 滚动窗口增量 + Markdown 导出；命令层新增 `ask` / `entity`（7 个子命令）/ `review`，`put` 与 `import` 后内联抽取；UI 增「问答」视图与 `/api/ask`。**顺带修掉 v0.7.0 缺陷**：前端 `api()` 未解包 `{ok,data}`，数据区曾全空 |7.1 / 11 / 12 |
 | V2.9 | 2026-12-07 | **M6 发布收尾（v0.7.0）**：版本号 bump 到 `0.7.0`（`__init__.py` / `setup.py` / README / SECURITY，5 处）；tag `v0.7.0` 触发三平台构建；本版**不重复发布模型离线包**（模型权重未变，`dsai-models-zh-lite.zip` / `dsai-models-qwen05.zip` 沿用 v0.6.0 Release，避免为同字节资产再传 1.04 GB）；`SHA256SUMS` 只覆盖本版 3 个二进制，值取自 Release asset `digest` | 5.11 / 11 |
 | V2.8 | 2026-12-07 | **v0.7.0 门面落地**：`dsai ui` 本地只读 Web UI——仅 `127.0.0.1`（传 `0.0.0.0` 直接抛错）、一次性 token 换 `HttpOnly` + `SameSite=Strict` cookie 并 302 去 token、Host 头必须 loopback（防 DNS rebinding）、只注册 `GET`/`HEAD`、空闲超时自动关进程、CSP `default-src 'self'`。视图：目录 / 详情 / 搜索 / 时间线 / 状态。**取数只走命令层**——为此新增三条只读命令 `inspect` / `preview` / `timeline`（shell 同样可用），UI 不直接读库。明文预览限文本类、默认 64KB、上限 256KB、>8MB 不预览，并在 `access_log` 留 `PREVIEW` 足迹 | 3.3 / 5.1 / 6.1 / 11 |
@@ -405,7 +406,7 @@ A push -> blocked=True   reason=stale        <- 拦住了
 | **v0.5.2** | 止血 ✅ **已发布** | 同步拒绝跨设备覆盖：默认不删远端、并集写清单、版本向量不倒退、状态报设备与条数；消亡期改精确销毁 |
 | **v0.6.0** | 地基 ✅ **已发布** | **M1 ✅** 非交互入口（F1）／**M2 ✅** 元数据三列 + 批量导入 + 虚拟目录（F2–F4）／**M3 ✅** 出站策略字段与最小收编（F5）／**M4 ✅** 同步合并语义 + 模型离线包（F6–F7）／**M5 ✅** 收尾（bump 三平台二进制、官方离线包、发布说明） |
 | **v0.7.0** | 门面 ✅ **已发布** | **M6 ✅** 本地 Web UI v1（只读：目录树 / 搜索 / 时间线 / 详情 / 状态）+ 三条只读命令（`inspect` / `preview` / `timeline`）+ 收尾（bump 三平台二进制、发布说明） |
-| **v0.8.0** | 提炼 ✅ **已交付** | **M7 ✅** 实体抽取与关系图谱（F8–F9）+ 知识库问答（F10，禁止编造）+ 周期回顾（F11）+ 问答视图 |
+| **v0.8.0** | 提炼 ✅ **已发布** | **M7 ✅** 实体抽取与关系图谱（F8–F9）+ 知识库问答（F10，禁止编造）+ 周期回顾（F11）+ 问答视图 |
 | **v0.9.0** | 闸门与协议 | `EgressGate` 完整实现 + 双身份闭环 + bundle 规范 |
 | **v1.0** | 分发 | PyPI / winget / brew / 文档站 / 英文 README / 安全边界事实表 |
 
@@ -639,7 +640,7 @@ dsai --version / --help
 | 项 | 实际做法 | 为什么这么做 |
 |---|---|---|
 | 模块划分 | `dsai/ai/kg.py`（抽取 + 关系 + 纠正）、`dsai/ai/qa.py`（召回 + 生成 + 回源审计）、`dsai/ai/review.py`（增量 + Markdown） | 三层各自可单测；CLI 与 UI 都是薄壳，规则不许写在命令里 |
-| 存储 | `vault` 增 5 表：`entities` / `item_entities` / `item_refs` / `entity_corrections` / `entity_extracted` / `entity_exclusions` | `entities` 不存 `mentions`：计数一旦物化就会与 `item_entities` 漂移，`COUNT` 聚合在几千条量级是毫秒级——派生数据不落库 |
+| 存储 | `vault` 增 6 表：`entities` / `item_entities` / `item_refs` / `entity_corrections` / `entity_extracted` / `entity_exclusions` | `entities` 不存 `mentions`：计数一旦物化就会与 `item_entities` 漂移，`COUNT` 聚合在几千条量级是毫秒级——派生数据不落库 |
 | 抽取方式 | **规则**（确定性），不用模型 | 抽取结果是要给人纠正的：模型抽错时用户看不出「为什么这算人名」，换个模型版本整表还会漂移 |
 | 抽取边界 | 组织要带机构后缀；金额要带币种/单位；日期要完整或月日；人名**只认「姓名 + 职务/称谓」强模式** | 中文人名无强模式时误报率极高（「要求」「问题」都会被当人名），宁可漏抽也不制造噪声 |
 | 归一化 | 金额 → `CNY:15000`（不同写法合并）；日期 → `2026-12-07`；无年份的月日 → `--12-07` | 「1.5万」「¥15000」必须是同一个实体；而没有年份就**不猜**年份 |
@@ -663,6 +664,21 @@ dsai --version / --help
 - 语义通道依赖写入时已存向量（`UDI` 在 embedder 启用时写）；没有向量的库该通道为空，不静默改用全库。
 - 0.5B 模型的生成质量有限，回源审计能拦住「假引用」，拦不住「引用对但结论错」——后者仍需人核对。
 - `review` 的「新出现的实体」按 `first_seen` 算，而 `first_seen` 是**抽取时间**不是数据时间；补抽历史条目会让老实体显得「新」。
+
+---
+
+### 7.2 M7 发布收尾（v0.8.0）
+
+| 项 | 内容 |
+|---|---|
+| 版本号 | `0.7.0 → 0.8.0`，改 5 处：`dsai/__init__.py`、`setup.py`、README（框 / 首次运行示例 / 结尾）、`SECURITY.md`。版本源仍只有一份 |
+| 三平台二进制 | tag `v0.8.0` 触发 `.github/workflows/build.yml`（PyInstaller + Python 3.13 + `requirements-lock.txt`）；产物名不变，无新增 `datas`（界面资源仍是模块内常量） |
+| 模型离线包 | **本版不重发**。权重未改，`dsai-models-zh-lite.zip` / `dsai-models-qwen05.zip` 沿用 v0.6.0 Release。理由同 v0.7.0：为同字节资产再传 1 GB 只让用户多下一次 |
+| 校验和 | `SHA256SUMS` 只覆盖本版 3 个二进制，值取自 Release asset `digest`；本机不能下载 Release 资产，服务端 digest 是唯一可用的完整性自证 |
+| 发布说明 | `docs/release-notes-v0.8.0.md`，同时作为 Release 正文 |
+| 契约影响 | 新增 3 个命令组（`ask` / `entity` / `review`，`entity` 含 7 个子命令）+ `put`/`import` 后内联抽取；**既有命令零变更**，退出码 0–6 不变 |
+| 数据库迁移 | 增 6 表（§7.1），`CREATE TABLE IF NOT EXISTS` 幂等，旧库打开即建，不动既有列 |
+| 校验口径 | 668 passed、冒烟 72/72；PyInstaller 产物实测 `--version` → `v0.8.0`、`put` 自动识别 3 实体、`ask` 返回 `mode=retrieval`（三通道命中）、UI `无 token=401 / 带 token=302→200 / 无 cookie=401 / POST=405` |
 
 ---
 

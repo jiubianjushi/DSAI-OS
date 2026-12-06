@@ -10,7 +10,7 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setup(
     name="dsai-os",
-    version="0.7.0",
+    version="0.8.0",
     author="DSAI-OS Team",
     author_email="hello@dsai-os.org",
     description="数据主权 AI 操作系统 — 成熟期",
