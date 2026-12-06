@@ -1,5 +1,8 @@
 # 🌿 DSAI-OS 成熟期 (Maturity Phase)
 
+[![CI](https://github.com/jiubianjushi/DSAI-OS/actions/workflows/ci.yml/badge.svg)](https://github.com/jiubianjushi/DSAI-OS/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 > **数据主权 AI 操作系统 —— 你的数据，你的 AI，你的主权**
 
 ```
