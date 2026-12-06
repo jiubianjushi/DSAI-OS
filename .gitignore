@@ -26,7 +26,7 @@ tests/fixtures/
 
 # 测试与覆盖率
 .pytest_cache/
-.pytest_basetemp/
+.pytest_*/
 .pytest_smoke/
 .pytest_verify_final/
 .pytest_release_check/
