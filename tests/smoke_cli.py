@@ -149,6 +149,98 @@ def main():
         run("消亡期", "oblivion restore 恢复", app._cmd_oblivion, ["oblivion", "restore", ref, "--yes"])
         run("消亡期", "oblivion tombstones 审计", app._cmd_oblivion, ["oblivion", "tombstones", "5"])
 
+        # ============ 非交互入口（F1）+ 同步拒绝路径 ============
+        # 进程内 run() 测不到退出码与 stdout 纯净度，这一段起真实子进程。
+        import json as _json
+        import subprocess
+
+        entry = Path(__file__).resolve().parent.parent / "dsai.py"
+        ni_home = tmp / "noninteractive"
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("DSAI_PASSWORD",)
+        }
+        base_env.update({
+            "HOME": str(ni_home),
+            "USERPROFILE": str(ni_home),
+            "PYTHONIOENCODING": "utf-8",
+        })
+
+        def run_proc(label, args, expect_code, with_password=True, stdin_data=None):
+            env = dict(base_env)
+            if with_password:
+                env["DSAI_PASSWORD"] = "smokepass"
+            try:
+                p = subprocess.run(
+                    [sys.executable, str(entry), *args],
+                    cwd=str(entry.parent), env=env, input=stdin_data,
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=180,
+                )
+            except Exception as e:
+                results.append(("FAIL", "非交互", label, f"{type(e).__name__}: {e}"))
+                print(f"[FAIL] 非交互       {label:32} {type(e).__name__}: {e}")
+                return None
+
+            detail = ""
+            ok = p.returncode == expect_code
+            if ok and "--json" in args:
+                # stdout 必须是单个可解析 JSON——banner 漏进来就会解析失败
+                try:
+                    doc = _json.loads(p.stdout.strip())
+                    ok = "ok" in doc
+                    detail = "" if ok else "JSON 缺少 ok 字段"
+                except Exception as e:
+                    ok = False
+                    detail = f"stdout 非纯 JSON: {e}"
+            if not ok and not detail:
+                detail = f"退出码 {p.returncode}（期望 {expect_code}）"
+            status = "PASS" if ok else "FAIL"
+            results.append((status, "非交互", label, detail))
+            preview = (p.stdout or p.stderr or "").strip().replace("\n", " ⏎ ")[:90]
+            print(f"[{status}] {'非交互':12} {label:32} {detail or preview}")
+
+        run_proc("--version", ["--version"], 0)
+        run_proc("--json stats", ["--json", "stats"], 0)
+        run_proc("--json ls", ["--json", "ls"], 0)
+        run_proc("--json 未知命令", ["--json", "nosuchcmd"], 2)
+        run_proc("--json 引用不存在", ["--json", "get", "ffffffffffffffff"], 3)
+        run_proc("--no-prompt 无密码", ["--json", "--no-prompt", "stats"], 4,
+                 with_password=False)
+        run_proc("--offline 挡 model update",
+                 ["--json", "--offline", "model", "update"], 1)
+
+        # 同身份双设备：第二台设备未追平前 push 必须被拒（v0.5.2 止血）
+        try:
+            from dsai.core.sync import NetworkSync, FilesystemRemoteStore
+            from dsai.core.sync_recovery import ResilientSync
+            from dsai.core.udi import UDI as _UDI, UDIPacket as _Packet
+            from dsai.core.vault import DataVault as _Vault
+
+            key = ident.get_master_key()
+            remote = FilesystemRemoteStore(tmp / "md-remote")
+            dev_a, dev_b = tmp / "dev-a", tmp / "dev-b"
+            va = _Vault(dev_a, key)
+            ua = _UDI(va)
+            for i in range(4):
+                ua.create(_Packet(schema="note", payload=f"a{i}".encode()))
+            ResilientSync(NetworkSync(va, remote, key)).push_resilient()
+
+            vb = _Vault(dev_b, key)
+            ub = _UDI(vb)
+            ub.create(_Packet(schema="note", payload=b"b0"))
+            sb = ResilientSync(NetworkSync(vb, remote, key))
+            sb.device_id = "device-b-smoke"   # 另一台设备
+            r = sb.push_resilient()
+            ok = bool(r.get("blocked")) and r.get("reason") in ("stale", "conflict")
+            results.append(("PASS" if ok else "FAIL", "同步拒绝", "跨设备 push 被拒",
+                            "" if ok else f"blocked={r.get('blocked')} reason={r.get('reason')}"))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'同步拒绝':12} {'跨设备 push 被拒':32} "
+                  f"{'' if ok else r.get('reason')}")
+        except Exception as e:
+            results.append(("FAIL", "同步拒绝", "跨设备 push 被拒", f"{type(e).__name__}: {e}"))
+            print(f"[FAIL] 同步拒绝     跨设备 push 被拒           {type(e).__name__}: {e}")
+
         # ---- 汇总 ----
         print("\n" + "=" * 90)
         total = len(results)

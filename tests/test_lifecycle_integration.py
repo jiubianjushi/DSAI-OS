@@ -54,7 +54,13 @@ class TestDeleteUnifiedPath:
         assert any(t["ref"] == ref for t in tombstones)
 
     def test_rm_refuses_active_lease(self, tmp_path, monkeypatch, capsys):
-        """有活跃授权凭证的数据，rm 拦截（凭证会悬空），须走 oblivion obliterate。"""
+        """有活跃授权凭证的数据，rm 拦截（凭证会悬空），须走 oblivion obliterate。
+
+        v0.6.0 起 rm 的拒绝改为抛 ``CliError``（退出码而非静默返回），
+        这样才能被 shell 感知。用户可见性由 hint 保证。
+        """
+        from dsai.cli_contract import CliError
+
         app = _app(tmp_path)
         ref = _fill(app.vault, 1)[0]
         lm = LeaseManager(
@@ -66,13 +72,14 @@ class TestDeleteUnifiedPath:
         lm.issue("did:dsai:buyer", ref, purpose="analysis", ttl_hours=24)
         _confirm(monkeypatch)
 
-        app._cmd_delete(["rm", ref])
+        with pytest.raises(CliError) as exc:
+            app._cmd_delete(["rm", ref])
 
         # 数据未被删，且提示走端到端遗忘
         assert app.vault.get(ref) is not None
-        out = capsys.readouterr().out
-        assert "活跃授权凭证" in out
-        assert "oblivion obliterate" in out
+        assert "活跃授权凭证" in exc.value.message
+        assert "oblivion obliterate" in (exc.value.hint or "")
+        assert exc.value.exit_code == 1
 
     def test_rm_refresh_tier_after_delete(self, tmp_path, monkeypatch, capsys):
         """删除后 AI 能力阶梯随数据量回退（成熟期 ↔ 消亡期闭环）。"""

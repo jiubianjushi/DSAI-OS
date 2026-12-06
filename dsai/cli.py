@@ -3,11 +3,24 @@
 DSAI-OS 成长期 — 命令行入口
 """
 
+import io
 import sys
-import json
 import getpass
+from contextlib import redirect_stdout
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
+
+from dsai.cli_contract import (
+    CliError,
+    GlobalOptions,
+    auth_error,
+    emit_json,
+    json_envelope_error,
+    json_envelope_ok,
+    not_found,
+    parse_global,
+    usage_error,
+)
 
 from dsai.core.identity import SovereignIdentity
 from dsai.core.vault import DataVault
@@ -70,7 +83,8 @@ def _lease_guard(broker):
 class DSAIOS:
     """数据主权 AI 操作系统 — 成长期"""
 
-    def __init__(self):
+    def __init__(self, opts: GlobalOptions = None):
+        self.opts = opts or GlobalOptions()
         self.identity = None
         self.vault = None
         self.udi = None
@@ -82,6 +96,54 @@ class DSAIOS:
         self.ai = LocalLLM()
         self.embedder = LocalEmbedder()
         self._prompt = "dsai> "
+        # 非交互执行时收集的结构化结果（多数命令返回 None，由文本兜底）
+        self._banner_stream = sys.stdout if not self.opts.command else sys.stderr
+
+    # ---- 非交互支持 ----
+    @property
+    def json_mode(self):
+        return self.opts.json
+
+    @property
+    def non_interactive(self):
+        return bool(self.opts.command)
+
+    def _get_password(self, prompt: str):
+        """统一密码来源，非交互优先。
+
+        优先级：``DSAI_PASSWORD`` → ``--password-stdin`` → 管道 stdin → 交互提示。
+
+        stdin 不是终端时**绝不**走交互读密码：``_read_password`` 在 Windows 上
+        用 msvcrt 直读控制台，管道场景下会无限阻塞（CI 里表现为卡死到超时）。
+        读不到密码就明确失败，比挂住强。
+        """
+        env_pw = self.opts.password_from_env
+        if env_pw:
+            return env_pw
+        if self.opts.password_stdin:
+            line = sys.stdin.readline()
+            if line:
+                return line.rstrip("\r\n")
+            raise auth_error(
+                "--password-stdin 已启用但 stdin 未提供内容",
+                hint="用法: echo '密码' | dsai get --password-stdin <引用>",
+            )
+        if self.opts.no_prompt:
+            raise auth_error(
+                "无法获取主密码（已指定 --no-prompt）",
+                hint="改用 --password-stdin 或环境变量 DSAI_PASSWORD",
+            )
+        try:
+            is_tty = sys.stdin.isatty()
+        except (AttributeError, ValueError):
+            is_tty = False
+        if not is_tty:
+            raise auth_error(
+                "stdin 不是终端，无法交互询问主密码",
+                hint="改用 --password-stdin 或环境变量 DSAI_PASSWORD",
+            )
+        return _read_password(prompt)
+
 
     def _refresh_ai(self):
         """按当前 vault 条目数刷新 AI 能力阶梯（决策 #1：随数据量自动解锁）。"""
@@ -89,58 +151,124 @@ class DSAIOS:
             return
         self.ai.refresh(self.vault.stats()["total_items"])
 
-    def start(self):
-        """启动系统"""
-        print("=" * 50)
+    def _print_banner(self):
+        # 非交互执行时 banner 走 stderr：stdout 必须只留命令结果，否则
+        # `dsai --json ls | jq` 直接被装饰字符打断。
+        out = self._banner_stream
         from dsai import __version__
-        print(f"  DSAI-OS 成熟期 v{__version__}")
-        print("  数据主权 · AI原生 · 渐进生长")
-        print("=" * 50)
+        print("=" * 50, file=out)
+        print(f"  DSAI-OS 成熟期 v{__version__}", file=out)
+        print("  数据主权 · AI原生 · 渐进生长", file=out)
+        print("=" * 50, file=out)
 
+    def start(self):
+        """交互模式启动：banner + 注册/登录 + REPL。"""
+        self._print_banner()
         id_sys = SovereignIdentity()
 
-        if not (id_sys.keys_dir / "identity.json").exists():
-            self._register(id_sys)
-        else:
-            self._login(id_sys)
+        try:
+            if not (id_sys.keys_dir / "identity.json").exists():
+                self._register(id_sys)
+            else:
+                self._login(id_sys)
+        except CliError as e:
+            # 交互入口也可能因为 stdin 不是终端而拿不到密码（如 `dsai < x`）
+            print(f"❌ {e.message}", file=sys.stderr)
+            if e.hint:
+                print(f"   {e.hint}", file=sys.stderr)
+            sys.exit(e.exit_code)
 
         self._repl()
 
-    def _register(self, id_sys: SovereignIdentity):
+    def run(self, opts: GlobalOptions):
+        """非交互模式：解锁后执行一条命令，返回进程退出码。
+
+        与 ``start()`` 共用同一份 ``_dispatch``——两条路径解析器不同就会
+        漂移，这是路线图 §5.2 的硬约束。
+        """
+        self._print_banner()
+        id_sys = SovereignIdentity()
+
+        try:
+            if not (id_sys.keys_dir / "identity.json").exists():
+                self._register(id_sys, non_interactive=True)
+            else:
+                self._login(id_sys, non_interactive=True)
+        except CliError as e:
+            return self._emit_error(e)
+
+        data = None
+        try:
+            data = self._dispatch(opts.command, capture=self.json_mode)
+        except CliError as e:
+            return self._emit_error(e)
+        except BrokenPipeError:
+            return 0
+        except KeyboardInterrupt:
+            return 130
+        except Exception as e:
+            return self._emit_error(CliError(str(e)))
+
+        if self.json_mode:
+            emit_json(json_envelope_ok(data))
+        return 0
+
+    def _emit_error(self, err: CliError):
+        if self.json_mode:
+            emit_json(json_envelope_error(err))
+        else:
+            print(f"❌ {err.message}", file=sys.stderr)
+            if err.hint:
+                print(f"   {err.hint}", file=sys.stderr)
+        return err.exit_code
+
+    def _register(self, id_sys: SovereignIdentity, non_interactive: bool = False):
         """引导注册"""
-        print("\n🌱 欢迎！创建你的数据主权账号")
+        out = sys.stderr if non_interactive else sys.stdout
+        print("\n🌱 欢迎！创建你的数据主权账号", file=out)
 
-        password = _read_password("设置主密码: ")
-        confirm = _read_password("确认密码: ")
-
-        if password != confirm:
-            print("❌ 密码不匹配")
-            sys.exit(1)
+        if non_interactive:
+            # 自动化场景无法确认二次输入，密码来源即最终答案
+            password = self._get_password("设置主密码: ")
+            confirm = password
+            hint = ""
+        else:
+            password = _read_password("设置主密码: ")
+            confirm = _read_password("确认密码: ")
+            if password != confirm:
+                print("❌ 密码不匹配")
+                sys.exit(1)
+            hint = input("密码提示（可选）: ")
 
         if len(password) < 8:
-            print("❌ 密码至少 8 位")
+            msg = "密码至少 8 位"
+            if non_interactive:
+                raise auth_error(msg)
+            print(f"❌ {msg}")
             sys.exit(1)
 
-        hint = input("密码提示（可选）: ")
-
         result = id_sys.register(password, hint)
-        print("\n✅ 账号创建成功！")
-        print(f"   DID: {result['did']}")
-        print(f"   数据目录: {result['data_dir']}")
-        print(f"\n⚠️  重要：请备份 {result['data_dir']}/.keys/identity.json")
-        print("   这是恢复账号的唯一凭证！")
+        print("\n✅ 账号创建成功！", file=out)
+        print(f"   DID: {result['did']}", file=out)
+        print(f"   数据目录: {result['data_dir']}", file=out)
+        print(f"\n⚠️  重要：请备份 {result['data_dir']}/.keys/identity.json", file=out)
+        print("   这是恢复账号的唯一凭证！", file=out)
 
         self._unlock(id_sys, password)
 
-    def _login(self, id_sys: SovereignIdentity):
+    def _login(self, id_sys: SovereignIdentity, non_interactive: bool = False):
         """登录"""
-        print("\n🔐 解锁你的数据保险箱")
+        out = sys.stderr if non_interactive else sys.stdout
+        print("\n🔐 解锁你的数据保险箱", file=out)
 
-        for attempt in range(3):
-            password = _read_password("主密码: ")
+        # 非交互只试一次：脚本里重试三次等于把密码错误拖成 3 倍等待
+        attempts = 1 if non_interactive else 3
+
+        for attempt in range(attempts):
+            password = self._get_password("主密码: ")
 
             if id_sys.unlock(password):
-                print(f"✅ 欢迎回来！{id_sys.did[:20]}...")
+                print(f"✅ 欢迎回来！{id_sys.did[:20]}...", file=out)
                 self.identity = id_sys
                 self.vault = DataVault(id_sys.data_dir, id_sys._master_key)
                 self.acl = LocalACL(id_sys.data_dir / ".meta" / "acl.json", id_sys.did)
@@ -157,10 +285,13 @@ class DSAIOS:
                 self._refresh_ai()
                 return
             else:
-                print(f"❌ 密码错误（还剩 {2 - attempt} 次）")
+                print(f"❌ 密码错误（还剩 {attempts - 1 - attempt} 次）", file=out)
 
-        print("🔒 账号已锁定")
+        print("🔒 账号已锁定", file=out)
+        if non_interactive:
+            raise auth_error("主密码错误，解锁失败")
         sys.exit(1)
+
 
     def _unlock(self, id_sys, password):
         """解锁并初始化"""
@@ -191,71 +322,109 @@ class DSAIOS:
                     continue
 
                 action = cmd[0].lower()
-
                 if action in ("quit", "exit"):
                     print("👋 再见！你的数据已安全锁定")
                     break
-                elif action == "help":
-                    self._show_help()
-                elif action == "put":
-                    self._cmd_put(cmd)
-                elif action == "get":
-                    self._cmd_get(cmd)
-                elif action == "ls":
-                    self._cmd_list(cmd)
-                elif action == "rm":
-                    self._cmd_delete(cmd)
-                elif action == "stats":
-                    self._cmd_stats()
-                elif action == "search":
-                    self._cmd_search(cmd)
-                elif action == "classify":
-                    self._cmd_classify(cmd)
-                elif action == "audit":
-                    self._cmd_audit(cmd)
-                elif action == "monitor":
-                    self._cmd_monitor()
-                elif action == "sec":
-                    self._cmd_sec(cmd)
-                elif action == "dedup":
-                    self._cmd_dedup()
-                elif action == "summarize":
-                    self._cmd_summarize(cmd)
-                elif action == "mask":
-                    self._cmd_mask(cmd)
-                elif action == "acl":
-                    self._cmd_acl(cmd)
-                elif action == "cap":
-                    self._cmd_cap(cmd)
-                elif action == "key":
-                    self._cmd_key(cmd)
-                elif action == "sync":
-                    self._cmd_sync(cmd)
-                elif action == "model":
-                    self._cmd_model(cmd)
-                elif action == "llm":
-                    self._cmd_llm(cmd)
-                elif action == "analyze":
-                    self._cmd_analyze()
-                elif action == "insights":
-                    self._cmd_insights()
-                elif action == "export":
-                    self._cmd_export(cmd)
-                elif action == "heal":
-                    self._cmd_heal(cmd)
-                elif action == "trade":
-                    self._cmd_trade(cmd)
-                elif action == "oblivion":
-                    self._cmd_oblivion(cmd)
-                elif action == "debug":
-                    self._cmd_debug(cmd)
-                else:
-                    print(f"未知命令: {action}")
+
+                self._dispatch(cmd)
 
             except KeyboardInterrupt:
                 print("\n使用 'quit' 退出")
+            except CliError as e:
+                print(f"错误: {e.message}")
+                if e.hint:
+                    print(f"  {e.hint}")
             except Exception as e:
                 print(f"错误: {e}")
+
+    def _dispatch(self, cmd, capture: bool = False):
+        """执行一条命令，返回可结构化输出的数据（可为 None）。
+
+        REPL 与一次性执行**共用**这一个入口（路线图 §5.2 硬约束）：两条路径
+        各自解析一次，行为迟早漂移。命令实现仍 ``print`` 面向人看的文本，
+        非交互 ``--json`` 时用 ``capture`` 把这些文本收走，只输出返回值。
+        """
+        if not cmd:
+            return None
+        if capture:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                data = self._route(cmd)
+            if data is None:
+                # 尚未返回结构体的命令：文本兜底，保证 JSON 里至少有内容
+                return {"text": buf.getvalue()}
+            return data
+        return self._route(cmd)
+
+    def _route(self, cmd):
+        """命令路由。所有分支统一 ``return``，便于产出结构化结果。"""
+        action = cmd[0].lower()
+
+        if action == "help":
+            self._show_help()
+            return None
+        elif action == "put":
+            return self._cmd_put(cmd)
+        elif action == "get":
+            return self._cmd_get(cmd)
+        elif action == "ls":
+            return self._cmd_list(cmd)
+        elif action == "rm":
+            return self._cmd_delete(cmd)
+        elif action == "stats":
+            return self._cmd_stats()
+        elif action == "search":
+            return self._cmd_search(cmd)
+        elif action == "classify":
+            return self._cmd_classify(cmd)
+        elif action == "audit":
+            return self._cmd_audit(cmd)
+        elif action == "monitor":
+            return self._cmd_monitor()
+        elif action == "sec":
+            return self._cmd_sec(cmd)
+        elif action == "dedup":
+            return self._cmd_dedup()
+        elif action == "summarize":
+            return self._cmd_summarize(cmd)
+        elif action == "mask":
+            return self._cmd_mask(cmd)
+        elif action == "acl":
+            return self._cmd_acl(cmd)
+        elif action == "cap":
+            return self._cmd_cap(cmd)
+        elif action == "key":
+            return self._cmd_key(cmd)
+        elif action == "sync":
+            return self._cmd_sync(cmd)
+        elif action == "model":
+            return self._cmd_model(cmd)
+        elif action == "llm":
+            return self._cmd_llm(cmd)
+        elif action == "analyze":
+            return self._cmd_analyze()
+        elif action == "insights":
+            return self._cmd_insights()
+        elif action == "export":
+            return self._cmd_export(cmd)
+        elif action == "heal":
+            return self._cmd_heal(cmd)
+        elif action == "trade":
+            return self._cmd_trade(cmd)
+        elif action == "oblivion":
+            return self._cmd_oblivion(cmd)
+        elif action == "debug":
+            return self._cmd_debug(cmd)
+        elif action in ("quit", "exit"):
+            return {"action": "quit"}
+
+        msg = f"未知命令: {action}"
+        if self.non_interactive:
+            # 脚本里拼错命令必须立刻非零退出，不能打一行字后仍返回成功
+            raise usage_error(msg, hint="运行 dsai --help 查看全部命令")
+        print(msg)
+        return None
+
 
     def _show_help(self):
         print("""
@@ -288,18 +457,27 @@ class DSAIOS:
   debug --system-info     系统信息
   help                     显示帮助
   quit                     退出
+
+非交互用法（脚本/自动化）：
+  dsai <命令> [参数...]        执行一次后退出，退出码见下
+  --json                      输出 {"ok":bool,"data":...}，stdout 只含 JSON
+  --password-stdin            从 stdin 读主密码
+  --no-prompt                 禁止交互提示（缺失即失败）
+  --yes                       跳过二次确认（rm 等不可逆动作）
+  --offline                   禁止出站动作（model update 会被拒）
+  DSAI_PASSWORD               环境变量主密码（同机进程可读，仅限本机自动化）
+
+退出码：0 成功  1 通用错误  2 参数错误  3 数据不存在  4 认证失败  5 部分成功
         """)
 
     def _cmd_put(self, cmd):
         """存入数据"""
         if len(cmd) < 2:
-            print("用法: put <文件路径> [模式] [--mask]")
-            return
+            raise usage_error("用法: put <文件路径> [模式] [--mask]")
 
         file_path = Path(cmd[1])
         if not file_path.exists():
-            print(f"文件不存在: {file_path}")
-            return
+            raise not_found(f"文件不存在: {file_path}")
 
         schema = cmd[2] if len(cmd) > 2 and not cmd[2].startswith("--") else "file"
         want_mask = "--mask" in cmd
@@ -351,6 +529,7 @@ class DSAIOS:
                       f"（{'; '.join(assess['findings'])}）")
 
         # 一键脱敏副本：检测到 PII 且用户要求 --mask
+        masked_ref = None
         if want_mask and sensitive:
             try:
                 full_text = data.decode('utf-8')
@@ -369,6 +548,18 @@ class DSAIOS:
 
         # 数据量变化后刷新 AI 能力阶梯（决策 #1：随数据量自动解锁）
         self._refresh_ai()
+
+        return {
+            "ref": ref,
+            "schema": schema,
+            "classification": detected_class,
+            "tags": tags,
+            "summary": summary,
+            "size": len(data),
+            "pii": pii_types,
+            "masked_ref": masked_ref,
+        }
+
 
     def _resolve_ref(self, ref: str):
         """把完整引用或短前缀解析为完整引用。
@@ -397,19 +588,16 @@ class DSAIOS:
     def _cmd_get(self, cmd):
         """读取数据"""
         if len(cmd) < 2:
-            print("用法: get <引用>（支持完整引用或 ls 显示的短前缀）")
-            return
+            raise usage_error("用法: get <引用>", hint="支持完整引用或 ls 显示的短前缀")
 
         ref = self._resolve_ref(cmd[1])
         if ref is None:
-            print("❌ 数据不存在")
-            return
+            raise not_found(f"数据不存在: {cmd[1]}")
 
         data = self.udi.read(ref)
 
         if data is None:
-            print("❌ 数据不存在")
-            return
+            raise not_found(f"数据不存在: {cmd[1]}")
 
         # PII 提示：读取含敏感信息的数据时，提醒可生成脱敏副本
         meta = self.vault.get_meta(ref)
@@ -422,8 +610,21 @@ class DSAIOS:
             print(text[:2000])
             if len(text) > 2000:
                 print(f"... ({len(text)} 字符)")
+            return {
+                "ref": ref,
+                "schema": (meta or {}).get("schema"),
+                "size": len(data),
+                "text": text,
+                "truncated": len(text) > 2000,
+            }
         except Exception:
             print(f"<二进制数据: {len(data)} bytes>")
+            return {
+                "ref": ref,
+                "schema": (meta or {}).get("schema"),
+                "size": len(data),
+                "binary": True,
+            }
 
     def _cmd_list(self, cmd):
         """列出数据"""
@@ -435,7 +636,7 @@ class DSAIOS:
 
         if not items:
             print("暂无数据")
-            return
+            return {"items": [], "count": 0}
 
         print(f"\n{'引用':<18} {'类型':<10} {'分类':<10} {'大小':<9} {'时间':<10} PII")
         print("-" * 82)
@@ -449,14 +650,27 @@ class DSAIOS:
                   f"{item['classification']:<10} {size:<9} "
                   f"{item['created'][:10]:<10} {pii_str}")
 
+        return {"items": items, "count": len(items)}
+
+
     def _cmd_delete(self, cmd):
         """删除数据（不可逆销毁，统一走消亡期 Shredder 留 tombstone 审计）。"""
         if len(cmd) < 2:
-            print("用法: rm <引用>")
-            return
+            raise usage_error("用法: rm <引用> [--yes]")
 
         ref = cmd[1]
-        confirm = input(f"确认删除 {ref[:16]}...? [y/N] ")
+
+        if self.opts.assume_yes or "--yes" in cmd:
+            confirm = "y"
+        elif self.non_interactive:
+            # 非交互下 input() 会读空串并静默当"取消"，等于假装执行成功。
+            # 删除是不可逆动作，宁可失败也不猜用户意图。
+            raise usage_error(
+                "rm 需要显式确认",
+                hint="非交互模式请追加 --yes；删除不可逆，不做默认同意",
+            )
+        else:
+            confirm = input(f"确认删除 {ref[:16]}...? [y/N] ")
 
         if confirm.lower() == 'y':
             # 删除前预检在途授权（活跃 lease），避免凭证悬空（跨阶段闭环）
@@ -468,19 +682,25 @@ class DSAIOS:
             except Exception:
                 active = []
             if active:
-                print(f"❌ 该数据存在 {len(active)} 张活跃授权凭证，凭证会悬空；")
-                print(f"   请用 oblivion obliterate {ref[:16]}… --yes 端到端遗忘（撤销凭证 + 销毁）")
-                return
+                raise CliError(
+                    f"该数据存在 {len(active)} 张活跃授权凭证，凭证会悬空",
+                    hint=f"请用 oblivion obliterate {ref[:16]}… --yes 端到端遗忘（撤销凭证 + 销毁）",
+                )
 
             try:
                 r = Shredder(self.vault).destroy(ref, reason="用户手动删除", authorized=True)
             except (KeyError, PermissionError, RuntimeError) as e:
-                print(f"❌ {e}")
-                return
+                raise CliError(str(e))
             print("✅ 已不可逆销毁（审计指纹留痕）")
             if r.get("tombstone") and r["tombstone"].get("fingerprint"):
                 print(f"   审计指纹: {r['tombstone']['fingerprint'][:24]}…")
             self._refresh_ai()
+            return {"action": "destroyed", "ref": ref,
+                    "fingerprint": (r.get("tombstone") or {}).get("fingerprint")}
+        # 未确认：交互模式下就是用户拒绝
+        print("已取消")
+        return {"action": "cancelled", "ref": ref}
+
 
     def _cmd_stats(self):
         """数据统计"""
@@ -495,20 +715,19 @@ class DSAIOS:
             print(f"   {cls:<12} {info['count']:>4} 条  "
                   f"{self._format_size(info['size']):>10}")
 
+        return stats
+
     def _cmd_summarize(self, cmd):
         """查看某条数据的摘要"""
         if len(cmd) < 2:
-            print("用法: summarize <引用>")
-            return
+            raise usage_error("用法: summarize <引用>")
 
         ref = self._resolve_ref(cmd[1])
         if ref is None:
-            print("❌ 数据不存在或无摘要")
-            return
+            raise not_found(f"数据不存在: {cmd[1]}")
         meta = self.vault.get_meta(ref)
         if meta is None:
-            print("❌ 数据不存在或无摘要")
-            return
+            raise not_found(f"数据不存在: {cmd[1]}")
         summary = meta.get('summary', '')
         print(f"\n引用: {meta['ref'][:16]}... [{meta['schema']}]")
         print(f"分类: {meta['classification']}")
@@ -516,6 +735,8 @@ class DSAIOS:
         pii = meta.get('pii') or []
         print(f"PII:  {', '.join(pii) if pii else '无'}")
         print(f"摘要: {summary or '(无摘要)'}")
+        return {"meta": meta, "summary": summary}
+
 
     def _cmd_mask(self, cmd):
         """脱敏导出：读取数据，将 PII 打码后输出到文件或控制台"""
@@ -566,7 +787,7 @@ class DSAIOS:
         rows = self.vault.audit_log(limit=limit)
         if not rows:
             print("暂无访问记录")
-            return
+            return {"entries": [], "count": 0}
 
         print(f"\n🔍 访问审计日志（最近 {len(rows)} 条）")
         print(f"{'ID':<5} {'动作':<16} {'引用':<18} {'时间'} {'详情'}")
@@ -574,6 +795,9 @@ class DSAIOS:
         for r in rows:
             print(f"{r['id']:<5} {r['action']:<16} {r['ref'][:16]:<18} "
                   f"{r['timestamp']} {r['details']}")
+
+        return {"entries": rows, "count": len(rows)}
+
 
     def _cmd_monitor(self):
         """数据监控报告"""
@@ -605,6 +829,9 @@ class DSAIOS:
                 print(f"   {cls:<12} {info['count']:>4} 条  "
                       f"{self._format_size(info['size']):>10}")
 
+        return report
+
+
     def _cmd_sec(self, cmd):
         """安全评估入口（成熟期：安全评估常态化）"""
         if not self.security:
@@ -612,11 +839,11 @@ class DSAIOS:
             return
         sub = cmd[1].lower() if len(cmd) > 1 else ""
         if sub == "write" and len(cmd) > 2:
-            self._sec_write(cmd[2])
+            return self._sec_write(cmd[2])
         elif sub == "daily":
-            self._sec_daily()
+            return self._sec_daily()
         elif sub == "weekly":
-            self._sec_weekly()
+            return self._sec_weekly()
         else:
             print("""
 sec 用法（安全评估常态化 — 写入时 + 每日 + 每周）：
@@ -624,6 +851,7 @@ sec 用法（安全评估常态化 — 写入时 + 每日 + 每周）：
   sec daily           每日异常访问：越权尝试 + 高频凭证主体
   sec weekly          每周全面报告：规模/PII/重复/异常 + 处置清单
             """)
+            return {"usage": True}
 
     def _sec_write(self, ref):
         result = self.security.assess_on_write(ref)
@@ -631,18 +859,19 @@ sec 用法（安全评估常态化 — 写入时 + 每日 + 每周）：
         print(f"\n🛡️  写入时敏感扫描 — 风险等级：{self._risk_label(level)}")
         if not result["findings"]:
             print("   ✅ 未发现风险")
-            return
+            return result
         for f in result["findings"]:
             print(f"   ⚠️  {f}")
         for s in result["suggestions"]:
             print(f"   💡  {s}")
+        return result
 
     def _sec_daily(self):
         result = self.security.assess_daily()
         print(f"\n🔍 每日异常访问 — 风险等级：{self._risk_label(result['level'])}")
         if not result["anomalies"]:
             print("   ✅ 未发现异常访问")
-            return
+            return result
         for a in result["anomalies"]:
             icon = {"high": "🔴", "medium": "🟡", "low": "🟢", "critical": "⛔"}.get(
                 a["severity"], "⚪"
@@ -650,6 +879,7 @@ sec 用法（安全评估常态化 — 写入时 + 每日 + 每周）：
             print(f"   {icon} [{a['severity']}] {a['detail']}")
         for s in result["suggestions"]:
             print(f"   💡  {s}")
+        return result
 
     def _sec_weekly(self):
         result = self.security.assess_weekly()
@@ -670,6 +900,8 @@ sec 用法（安全评估常态化 — 写入时 + 每日 + 每周）：
                 print(f"      {i}. {s}")
         else:
             print("\n   ✅ 数据健康，无需处置")
+        return result
+
 
     @staticmethod
     def _risk_label(level: str) -> str:
@@ -1075,16 +1307,17 @@ key 用法（主密钥分片 — 2/3 门限，防单点丢失）：
         """网络双活（成熟期：密文托管，增量同步，多设备迁移）"""
         if len(cmd) < 2:
             self._sync_help()
-            return
+            return {"usage": True}
         sub = cmd[1].lower()
         if sub == "push":
-            self._sync_push(cmd[2:])
+            return self._sync_push(cmd[2:])
         elif sub == "pull":
-            self._sync_pull(cmd[2:])
+            return self._sync_pull(cmd[2:])
         elif sub == "status":
-            self._sync_status(cmd[2:])
-        else:
-            self._sync_help()
+            return self._sync_status(cmd[2:])
+        self._sync_help()
+        return {"usage": True}
+
 
     def _sync_help(self):
         print("""
@@ -1118,15 +1351,14 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         args = [a for a in args if a != "--prune"]
         remote = self._remote_store(args)
         if remote is None:
-            return
+            raise CliError("未找到可用的远端存储", hint="先配置 --remote 路径")
         sync = ResilientSync(NetworkSync(
             self.vault, remote, self.identity.get_master_key()
         ))
         try:
             r = sync.push_resilient(allow_prune=prune)
         except Exception as e:
-            print(f"❌ 同步失败: {e}")
-            return
+            raise CliError(f"同步失败: {e}")
         if r.get("blocked"):
             print("\n⚠️  同步被阻止（版本向量冲突）")
             print(f"   原因: {r['reason']}（本地已落后 / 与远端并发）")
@@ -1135,7 +1367,11 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             print("   处理: 先 `sync pull` 追平远端，再 `sync push` 重传本地新增")
             print(f"   本地版本向量: {r['local_vv']}")
             print(f"   远端版本向量: {r['remote_vv']}")
-            return
+            # 被拒绝的 push 不能给调用方「成功」的假象：脚本会顺势执行下一步
+            raise CliError(
+                f"push 被拒绝：{r['reason']}",
+                hint="先 sync pull 追平远端，或确认授权合并",
+            )
         print("\n☁️  已同步到远端（仅密文 + 加密清单）")
         print(f"   上传: {len(r['uploaded'])} 条   删除: {len(r['deleted'])} 条")
         print(f"   未变: {len(r['unchanged'])} 条   总计: {r['total']} 条")
@@ -1143,19 +1379,20 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             print(f"   ⚠️  保留 {len(r['pending_prune'])} 条远端独有条目（未删除）")
             print("      无墓碑时无法区分「本地已删」与「本地从未有过」，"
                   "确认要清理请 `sync push --prune`")
+        return r
 
     def _sync_status(self, args):
         remote = self._remote_store(args)
         if remote is None:
-            return
+            raise CliError("未找到可用的远端存储", hint="先配置 --remote 路径")
+
         sync = ResilientSync(NetworkSync(
             self.vault, remote, self.identity.get_master_key()
         ))
         try:
             s = sync.status()
         except Exception as e:
-            print(f"❌ {e}")
-            return
+            raise CliError(f"同步状态查询失败: {e}")
         print("\n📊 网络双活状态")
         print(f"   本地: {s['local_count']} 条   远端: {s['remote_count']} 条")
         print(f"   待上传(ahead): {len(s['ahead'])} 条   待拉取(behind): {len(s['behind'])} 条")
@@ -1170,31 +1407,35 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         if s["behind"]:
             print(f"   远端独有: {len(s['behind'])} 条（pull 可拉平，"
                   f"push --prune 才会删除）")
+        return s
+
 
     def _sync_pull(self, args):
         remote = self._remote_store(args)
         if remote is None:
-            return
+            raise CliError("未找到可用的远端存储", hint="先配置 --remote 路径")
         sync = ResilientSync(NetworkSync(
             self.vault, remote, self.identity.get_master_key()
         ))
         try:
             new_vault = sync.pull_resilient(self.identity.data_dir)
         except Exception as e:
-            print(f"❌ 拉取失败: {e}")
-            return
+            raise CliError(f"拉取失败: {e}")
+
         self.vault = new_vault
         self.security = SecurityAssessor(self.vault)
         self.udi = UDI(self.vault, acl=self.acl, embedder=self.embedder)
         self._refresh_ai()
+        total = self.vault.stats()['total_items']
         print("\n✅ 已从远端拉取并重建保险箱")
-        print(f"   条目数: {self.vault.stats()['total_items']}")
+        print(f"   条目数: {total}")
+        return {"total_items": total}
+
 
     def _cmd_search(self, cmd):
         """搜索"""
         if len(cmd) < 2:
-            print("用法: search <关键词>")
-            return
+            raise usage_error("用法: search <关键词>")
 
         query = " ".join(cmd[1:])
         results = list(self.udi.search(query))
@@ -1206,6 +1447,9 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             score = f" (score={item['score']})" if 'score' in item else ""
             print(f"   {item['ref'][:16]}... [{item['schema']}] "
                   f"({item['classification']}){pii_tag}{score}")
+
+        return {"query": query, "results": results, "count": len(results)}
+
 
     def _cmd_model(self, cmd):
         """本地模型管理：model list/status/update（能力随版本更新下发，非用户自选）"""
@@ -1220,25 +1464,34 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
 
         if sub == "list":
             print("\n可用模型：")
-            for name, info in store.list_models().items():
+            models = store.list_models()
+            for name, info in models.items():
                 mark = "✅" if info["ready"] else "⬇️"
                 print(f"  {mark} {name} [{info['kind']}] {info['description']}")
-            return
+            return {"models": models}
 
         if sub == "status":
             name = cmd[2] if len(cmd) > 2 else "minilm"
             try:
                 st = store.status(name)
             except KeyError as e:
-                print(f"❌ {e}")
-                return
+                raise not_found(str(e))
             print(f"\n模型 {name} 就绪: {'✅ 是' if st['ready'] else '❌ 否'}")
             print(f"  已就绪: {', '.join(st['present']) or '(无)'}")
             print(f"  缺失:   {', '.join(st['missing']) or '(无)'}")
-            return
+            return {"name": name, **st}
 
         # update：按当前能力阶梯补齐所需模型
-        self._model_update(store)
+        if self.opts.offline:
+            # 这是全库唯一真实的出站动作，--offline 必须真的挡住它。
+            # 完整的策略判定与 egress_log 留 F5，此处只是不让开关变成装饰。
+            raise CliError(
+                "model update 需要联网下载权重，已指定 --offline",
+                code="E_ERROR",
+                hint="改用离线包：下载 dsai-models-*.zip 后执行 model import <路径>",
+            )
+        return self._model_update(store)
+
 
     def _model_update(self, store):
         """按当前数据量阶梯补齐所需模型（非用户自选，随阶梯升级）。"""
@@ -1259,6 +1512,7 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             else:
                 print(f"\r  ⬇️ {fn}: {done} bytes", end="")
 
+        result = {"tier": tier, "wanted": wanted, "downloaded": [], "failed": []}
         for name in wanted:
             if store.is_ready(name):
                 print(f"  ✅ {name} 已就绪")
@@ -1268,14 +1522,19 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
                 res = store.pull(name, progress=_progress)
             except (KeyError, ValueError) as e:
                 print(f"\n❌ {e}")
+                result["failed"].append({"model": name, "error": str(e)})
                 continue
             print()
             if res["downloaded"]:
                 print(f"  ✅ 已下载: {', '.join(res['downloaded'])}")
+                result["downloaded"].extend(res["downloaded"])
             if res["failed"]:
                 for f in res["failed"]:
                     print(f"  ❌ {f['file']}: {f['error']}")
+                result["failed"].extend(res["failed"])
         print("完成。")
+        return result
+
 
     def _cmd_llm(self, cmd):
         """本地 LLM 能力阶梯状态：llm status"""
@@ -1288,38 +1547,59 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             print(f"  神经模型: {'✅ 是' if ai.is_neural else '❌ 否（规则兜底）'}")
             print(f"  纯本地:   {'✅ 是' if ai.is_local else '❌ 否'}")
             store = ModelStore()
-            st = store.status("qwen2.5-0.5b")
+            try:
+                st = store.status("qwen2.5-0.5b")
+            except KeyError:
+                st = {"ready": False, "present": [], "missing": []}
             print(f"  Qwen2.5-0.5B 权重: {'✅ 就绪' if st['ready'] else '❌ 未就绪（随版本更新下发）'}")
-            return
-        print("用法: llm status")
+            return {
+                "tier": ai.tier,
+                "tier_label": tier_label.get(ai.tier, ai.tier),
+                "item_count": item_count,
+                "backend": ai.backend_name,
+                "neural": ai.is_neural,
+                "local": ai.is_local,
+                "qwen_ready": st["ready"],
+            }
+        raise usage_error("用法: llm status")
 
     def _cmd_analyze(self):
         """深度分析：跨条目关联，产出可解释报告"""
         if self.udi is None:
-            print("❌ 请先登录")
-            return
+            raise auth_error("请先登录")
         analyzer = DeepAnalyzer(self.vault, llm=self.ai, embedder=self.embedder)
         report = analyzer.analyze()
-        print("\n" + analyzer.format_report(report))
+        text = analyzer.format_report(report)
+        print("\n" + text)
+        return report
 
     def _cmd_insights(self):
         """个性化洞察：主动建议（含血缘）"""
         if self.udi is None:
-            print("❌ 请先登录")
-            return
+            raise auth_error("请先登录")
         analyzer = DeepAnalyzer(self.vault, llm=self.ai, embedder=self.embedder)
         insights = analyzer.suggest()
-        print("\n" + analyzer.format_insights(insights))
+        text = analyzer.format_insights(insights)
+        print("\n" + text)
+        return insights
+
 
     def _cmd_classify(self, cmd):
         """AI分类测试"""
-        text = " ".join(cmd[1:]) if len(cmd) > 1 else input("输入文本: ")
+        if len(cmd) > 1:
+            text = " ".join(cmd[1:])
+        elif self.non_interactive:
+            raise usage_error("用法: classify <文本>")
+        else:
+            text = input("输入文本: ")
 
         scores = self.ai.classify(text)
         print("\n分类结果:")
         for cls, score in sorted(scores.items(), key=lambda x: -x[1]):
             bar = "█" * int(score * 20)
             print(f"   {cls:<12} {bar:<20} {score:.2%}")
+        return {"text": text, "scores": scores}
+
 
         sensitive = self.ai.detect_sensitive(text)
         if sensitive:
@@ -1336,21 +1616,21 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
     def _cmd_export(self, cmd):
         """导出数据"""
         if len(cmd) < 2:
-            print("用法: export <引用> [路径]")
-            return
+            raise usage_error("用法: export <引用> [路径]")
 
         ref = cmd[1]
         path = cmd[2] if len(cmd) > 2 else f"export_{ref[:8]}.bin"
 
         data = self.udi.read(ref)
         if data is None:
-            print("❌ 数据不存在")
-            return
+            raise not_found(f"数据不存在: {ref}")
 
         with open(path, "wb") as f:
             f.write(data)
 
         print(f"✅ 已导出到: {path}")
+        return {"ref": ref, "path": path, "size": len(data)}
+
 
     def _cmd_heal(self, cmd):
         """自愈期：存储一致性自检 + 规则化自主执行 + 审计留痕"""
@@ -2025,12 +2305,23 @@ oblivion 用法（消亡期 — 冷数据识别/遗忘建议/冷归档/不可逆
         """调试信息"""
         if "--system-info" in cmd:
             import platform
+            info = {
+                "os": f"{platform.system()} {platform.release()}",
+                "python": platform.python_version(),
+                "data_dir": str(self.identity.data_dir),
+                "did": self.identity.did,
+                "unlocked": self.identity.is_unlocked,
+                "version": __import__("dsai").__version__,
+            }
             print("\n系统信息:")
-            print(f"   OS: {platform.system()} {platform.release()}")
-            print(f"   Python: {platform.python_version()}")
-            print(f"   数据目录: {self.identity.data_dir}")
-            print(f"   DID: {self.identity.did}")
-            print(f"   解锁状态: {self.identity.is_unlocked}")
+            print(f"   OS: {info['os']}")
+            print(f"   Python: {info['python']}")
+            print(f"   数据目录: {info['data_dir']}")
+            print(f"   DID: {info['did']}")
+            print(f"   解锁状态: {info['unlocked']}")
+            return info
+        return {"usage": True}
+
 
     def _format_size(self, size: int) -> str:
         """格式化文件大小"""
@@ -2041,11 +2332,67 @@ oblivion 用法（消亡期 — 冷数据识别/遗忘建议/冷归档/不可逆
         return f"{size:.1f}TB"
 
 
-def main():
-    """命令行入口"""
+_GLOBAL_HELP = """
+DSAI-OS — 数据主权 AI 操作系统
+
+用法：
+  dsai                         进入交互式命令行（REPL）
+  dsai <命令> [参数...]         执行一次后退出，退出码见下
+  dsai --version | --help
+
+全局开关（可放在命令前后）：
+  --json              输出 {"ok":bool,"data":...} —— 供脚本解析，stdout 只含 JSON
+  --password-stdin    从 stdin 读主密码（自动化首选）
+  --no-prompt         禁止任何交互提示，缺失信息直接失败（退出码 4）
+  --yes               跳过二次确认（等价于多数命令的 --yes）
+  --offline           禁止一切出站动作（模型下载等）
+  -v, --verbose       额外诊断信息（输出到 stderr）
+
+环境变量：
+  DSAI_PASSWORD       主密码。注意：同机进程可读取，仅限本机自动化使用
+
+退出码：
+  0 成功   1 通用错误   2 参数错误   3 数据不存在/引用无法解析
+  4 认证失败   5 部分成功
+
+常用命令：
+  ls [分类]          列出条目          stats           统计
+  search <关键词>    搜索              get <引用>      读取
+  put <文件>         存入              export <引用>   导出
+  llm status         AI 能力阶梯       model list      模型状态
+  sync status        同步状态          audit           访问审计
+  help               命令明细
+"""
+
+
+def main(argv=None):
+    """命令行入口。返回进程退出码（``console_scripts`` 会 sys.exit 它）。"""
     _configure_console()
-    app = DSAIOS()
-    app.start()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    opts = parse_global(argv)
+
+    from dsai import __version__
+
+    if opts.show_version:
+        if opts.json:
+            emit_json(json_envelope_ok({"version": __version__, "name": "dsai-os"}))
+        else:
+            print(f"DSAI-OS v{__version__}")
+        return 0
+
+    if opts.show_help:
+        if opts.json:
+            emit_json(json_envelope_ok({"help": _GLOBAL_HELP.strip()}))
+        else:
+            print(_GLOBAL_HELP.strip())
+        return 0
+
+    app = DSAIOS(opts)
+    if opts.interactive:
+        app.start()
+        return 0
+    return app.run(opts)
+
 
 
 def _configure_console():
@@ -2141,4 +2488,4 @@ def _read_password(prompt):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

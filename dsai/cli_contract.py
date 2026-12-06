@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""CLI 对外契约：全局参数、退出码、结构化错误。
+
+这个模块只放「被脚本依赖的东西」——退出码、JSON 包络、错误码字符串。
+命令实现在 ``cli.py``，两者分开是为了让契约能被单独测试与引用：
+一旦退出码变了，外部脚本就会坏，改动代价必须显式可见。
+
+退出码表见 ``docs/delivery-roadmap.md`` §5.3，此处是唯一实现来源。
+"""
+
+import os
+import sys
+
+# ---- 退出码（§5.3）----
+EXIT_OK = 0        # 成功
+EXIT_ERROR = 1     # 通用错误
+EXIT_USAGE = 2     # 参数错误
+EXIT_NOT_FOUND = 3 # 数据不存在 / 引用无法解析
+EXIT_AUTH = 4      # 认证失败
+EXIT_PARTIAL = 5   # 部分成功（批量操作有失败项）
+
+# 错误码字符串 → 退出码。字符串进 JSON，退出码进 shell。
+_CODE_TO_EXIT = {
+    "E_ERROR": EXIT_ERROR,
+    "E_USAGE": EXIT_USAGE,
+    "E_NOT_FOUND": EXIT_NOT_FOUND,
+    "E_AUTH": EXIT_AUTH,
+    "E_PARTIAL": EXIT_PARTIAL,
+}
+
+
+class CliError(Exception):
+    """命令失败的结构化表达。
+
+    携带机器可读的 ``code`` 与人类可读的 ``message``。``exit_code`` 可由
+    code 推导，也可显式指定（少数命令需要 5 而 code 仍是 E_ERROR）。
+    """
+
+    def __init__(self, message, code="E_ERROR", exit_code=None, hint=None):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.hint = hint
+        self.exit_code = (
+            exit_code if exit_code is not None else _CODE_TO_EXIT.get(code, EXIT_ERROR)
+        )
+
+
+def auth_error(message, hint=None):
+    return CliError(message, code="E_AUTH", hint=hint)
+
+
+def usage_error(message, hint=None):
+    return CliError(message, code="E_USAGE", hint=hint)
+
+
+def not_found(message, hint=None):
+    return CliError(message, code="E_NOT_FOUND", hint=hint)
+
+
+# ---- 全局参数 ----
+
+class GlobalOptions:
+    """一次性执行时的全局开关。
+
+    与命令自己的 positional 参数分离：命令实现只看 ``rest``，
+    不需要知道 ``--json`` 这种东西存在。
+    """
+
+    __slots__ = (
+        "json", "password_stdin", "no_prompt", "assume_yes",
+        "offline", "verbose", "show_version", "show_help", "command",
+    )
+
+    def __init__(self):
+        self.json = False
+        self.password_stdin = False
+        self.no_prompt = False
+        self.assume_yes = False
+        self.offline = False
+        self.verbose = False
+        self.show_version = False
+        self.show_help = False
+        self.command = []
+
+    @property
+    def interactive(self):
+        """无命令 → 进 REPL。"""
+        return not self.command
+
+    @property
+    def password_from_env(self):
+        return os.environ.get("DSAI_PASSWORD") or None
+
+
+# 这些开关可以从 argv 任意位置抽出；``--`` 之后一律不动。
+_BOOL_FLAGS = {
+    "--json": "json",
+    "--password-stdin": "password_stdin",
+    "--no-prompt": "no_prompt",
+    "--yes": "assume_yes",
+    "-y": "assume_yes",
+    "--offline": "offline",
+    "--verbose": "verbose",
+    "-v": "verbose",
+}
+
+
+def parse_global(argv):
+    """把全局开关从 argv 里剥出来。
+
+    返回 ``GlobalOptions``。设计约束：
+
+    - ``--yes`` **同时**保留在命令参数中——已有命令（``oblivion``/``rm``）
+      自己在 args 里查 ``--yes``，不能因为收编全局开关而让它们回归成交互确认。
+    - ``--help`` / ``--version`` 在任意位置都识别：``dsai --json --version``
+      必须能正常工作，按位置判断会让它退化成一个要密码的命令。
+    - ``--`` 之后全部原样传递给命令，用于关键词里恰好含 ``--json`` 的极端场景。
+    """
+    opts = GlobalOptions()
+    rest = []
+    passthrough = False
+
+    for arg in argv:
+        if passthrough:
+            rest.append(arg)
+            continue
+        if arg == "--":
+            passthrough = True
+            continue
+        if arg in ("-h", "--help"):
+            opts.show_help = True
+            continue
+        if arg == "--version":
+            opts.show_version = True
+            continue
+        if arg in _BOOL_FLAGS:
+            setattr(opts, _BOOL_FLAGS[arg], True)
+            # --yes 需要同时留在命令参数里（见上方约束）
+            if arg in ("--yes", "-y"):
+                rest.append("--yes")
+            continue
+        rest.append(arg)
+
+    opts.command = rest
+    return opts
+
+
+def json_envelope_ok(data):
+    return {"ok": True, "data": data}
+
+
+def json_envelope_error(err):
+    out = {"ok": False, "error": {"code": err.code, "message": err.message}}
+    if err.hint:
+        out["error"]["hint"] = err.hint
+    return out
+
+
+def emit_json(obj):
+    """把结果写到 stdout，确保 UTF-8 且不带任何额外文本。"""
+    import json
+    text = json.dumps(obj, ensure_ascii=False, default=str)
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()

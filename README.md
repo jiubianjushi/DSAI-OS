@@ -82,6 +82,57 @@ $ python dsai.py
 dsai> help
 ```
 
+### 非交互使用（脚本 / 自动化）
+
+同一个可执行文件既能进 REPL，也能一次跑一条命令后退出——两条路径走**同一份命令解析器**，行为不会漂移。
+
+```bash
+# 一次性执行
+dsai stats
+dsai ls note
+dsai get a3f2b8c9d0e1f2a3      # 支持 ls 显示的短前缀
+
+# JSON 模式：stdout 只含一个 JSON 文档，可直接管道给 jq
+dsai --json ls | jq '.data.items[].ref'
+dsai --json stats | jq '.data.total_items'
+
+# 密码来源（按优先级）
+echo "$PW" | dsai --password-stdin --json stats
+DSAI_PASSWORD="$PW" dsai --json stats     # 同机进程可读，仅限本机自动化
+
+# 禁止任何交互提示；缺信息就失败，不会挂在等待输入上
+dsai --no-prompt --json stats
+
+# 不可逆动作必须显式确认，非交互下不加 --yes 直接失败
+dsai rm a3f2b8c9d0e1f2a3 --yes
+
+# 禁止出站（模型下载会被拒绝，提示改用离线包）
+dsai --offline model update
+```
+
+**退出码**
+
+| 码 | 含义 |
+|---|---|
+| 0 | 成功 |
+| 1 | 通用错误 |
+| 2 | 参数错误（含非交互下缺少 `--yes`） |
+| 3 | 数据不存在 / 引用无法解析 |
+| 4 | 认证失败（含拿不到主密码） |
+| 5 | 部分成功（批量操作有失败项） |
+
+**JSON 形状**
+
+```json
+{"ok": true,  "data": { ... }}
+{"ok": false, "error": {"code": "E_NOT_FOUND", "message": "数据不存在: xyz", "hint": "..."}}
+```
+
+错误码：`E_ERROR` / `E_USAGE` / `E_NOT_FOUND` / `E_AUTH` / `E_PARTIAL`。
+`ls` / `stats` / `get` / `search` / `summarize` / `audit` / `monitor` / `sec` /
+`llm status` / `model list` / `sync status` / `debug` 已返回结构化数据；
+其余命令暂以 `data.text` 给出文本，随版本逐步替换。
+
 ---
 
 ## 核心功能
