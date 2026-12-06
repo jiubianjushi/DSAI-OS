@@ -455,7 +455,7 @@ dsai> sync pull --remote /mnt/network-drive/dsai
 ```
 种子期 ──────► 成长期 ──────► 成熟期 ──────► 自愈期 ──────► 交易期 ──────► 消亡期
 v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
-(已完成)      (已完成)      (已完成)      (规划中)      (计划)        (计划)
+(已完成)      (已完成)      (已完成)      (规划中)      (规划中)      (规划中)
 
 各阶段 AI 角色随数据增长而增强：
   🌱 规则分类      🌿 摘要/标签/去重/审计/监控   🌳 本地 LLM/语义搜索/深度分析
@@ -463,8 +463,8 @@ v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
   🌱 本地存储      🌿 跨平台自带运行时           🌳 纯 NumPy 推理（零原生运行时）
   → 成熟期：本地 LLM、语义搜索、深度分析、安全评估常态化、网络双活（见 docs/maturity-phase-boundary.md）
   → 自愈期（成熟期二期）：存储一致性自检、同步失败自恢复、规则化自主执行（见 docs/self-healing-phase-boundary.md）
-  → 交易期：数据市场协议、隐私计算、脱敏定价
-  → 消亡期：冷数据识别、不可逆遗忘（遗忘权）
+  → 交易期：中心化市场平台、隐私计算、授权凭证/脱敏副本交易（见 docs/trading-phase-boundary.md）
+  → 消亡期：冷数据识别、遗忘建议、不可逆销毁（见 docs/extinction-phase-boundary.md）
 ```
 
 ---
@@ -517,12 +517,14 @@ v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
 
 | 文档 | 轴线 | 说明 |
 |------|------|------|
-| `docs/data-lifecycle-model.md` | 时间轴 | 五阶段生命周期模型（种子→成长→成熟→交易→消亡） |
+| `docs/data-lifecycle-model.md` | 时间轴 | 六阶段生命周期模型（种子→成长→成熟→自愈→交易→消亡） |
 | `docs/collaboration-model.md` | 主体轴 | 多用户协作：交互/衍生/变异/继承 |
 | `docs/capability-spec.md` | 授权凭证 | 交易与协作交汇的「钥匙」 |
 | `docs/growth-phase-boundary.md` | 阶段边界 | 成长期功能边界定义 |
 | `docs/maturity-phase-boundary.md` | 阶段边界 | 成熟期功能边界规划（本地 LLM/语义搜索/安全评估/网络双活） |
 | `docs/self-healing-phase-boundary.md` | 阶段边界 | 自愈期（成熟期二期）功能边界规划（存储一致性自检/同步自恢复/规则化自主执行） |
+| `docs/trading-phase-boundary.md` | 阶段边界 | 交易期功能边界规划（中心化市场/隐私计算/授权凭证·脱敏副本交易） |
+| `docs/extinction-phase-boundary.md` | 阶段边界 | 消亡期功能边界规划（冷数据识别/遗忘建议/不可逆销毁） |
 
 ---
 
