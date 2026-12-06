@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞（私有报告）
+    url: https://github.com/jiubianjushi/DSAI-OS/security/advisories
+    about: 请勿公开提交。点「Report a vulnerability」，或发邮件至 358978726@qq.com。
+  - name: 使用问题 / 想法讨论
+    url: https://github.com/jiubianjushi/DSAI-OS/discussions
+    about: 提问、分享使用经验与产品想法。
