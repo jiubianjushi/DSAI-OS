@@ -43,6 +43,20 @@
 
 > 二进制由 GitHub Actions 在 tag `v*` 或手动触发时自动构建（见 `.github/workflows/build.yml`）。
 
+**模型离线包（可选）**：同一 Release 还附带两个免下载权重的离线包，适合内网/离网机器。
+
+| 资产文件名 | 内容 | 大小 |
+|------|------|------|
+| `dsai-models-zh-lite.zip` | `bge-small-zh`（中文语义向量，语义搜索基线） | 96 MB |
+| `dsai-models-qwen05.zip` | `qwen2.5-0.5b`（L1/L2 轻量神经档） | 1.0 GB |
+
+下载后用 `SHA256SUMS` 校验（只下了一部分可加 `--ignore-missing`）：
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+dsai model import dsai-models-zh-lite.zip   # 全程不出站
+```
+
 ### 方式二：源码运行
 
 ```bash
@@ -537,6 +551,9 @@ dsai> egress log 20                        # 谁、何时、以什么策略、�
 
 AI 能力靠权重，而权重需要下载。想在内网、离网机器上用的做法是**独立离线包**：
 在一台有网的机器上导出，拷过去导入，全程不需要外网。
+
+官方 Release 已附带 `dsai-models-zh-lite.zip`（bge-small-zh）与
+`dsai-models-qwen05.zip`（qwen2.5-0.5b），可直接下载使用；下面是自己打包的流程。
 
 ```bash
 # ① 有网机器：把已就绪的模型打成离线包（zip 或目录）

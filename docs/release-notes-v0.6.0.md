@@ -103,8 +103,8 @@ dsai model import ./models-zh-lite.zip                      # 装包（sha256 �
 | 校验 | `SHA256SUMS` |
 
 ```bash
-sha256sum -c SHA256SUMS            # Linux / macOS
-certutil -hashfile dsai-windows-x64.exe SHA256   # Windows
+sha256sum -c --ignore-missing SHA256SUMS   # 只校验已下载的文件
+certutil -hashfile dsai-windows-x64.exe SHA256   # Windows 手工核对
 chmod +x dsai-macos-arm64 dsai-linux-x64
 ```
 

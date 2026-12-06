@@ -547,6 +547,7 @@ dsai --version / --help
 | 版本号 | `0.5.2 → 0.6.0`，改 5 处：`dsai/__init__.py`、`setup.py`、README（框 / 首次运行示例 / 结尾）、`SECURITY.md`。Banner、`--version`、`debug --system-info` 都读 `__version__`，无第二份版本源 |
 | 三平台二进制 | tag `v0.6.0` 触发 `.github/workflows/build.yml`，PyInstaller 6.22.3 + Python 3.13 + `requirements-lock.txt`；产出 `dsai-windows-x64.exe` / `dsai-macos-arm64` / `dsai-linux-x64` |
 | 官方离线包 | `model export` 生成：`dsai-models-zh-lite.zip`（bge-small-zh，96 MB，语义搜索基线）、`dsai-models-qwen05.zip`（qwen2.5-0.5b，1.0 GB，L1/L2 轻量神经档）。附 `SHA256SUMS` 供 `sha256sum -c` 校验 |
+| 校验和 | `SHA256SUMS` 覆盖全部 5 个资产（3 二进制 + 2 离线包），值取自 GitHub Release 的 asset `digest`（服务端对已上传字节算的 sha256），离线包侧与本地计算逐字相等——上传完整性可自证 |
 | 发布说明 | `docs/release-notes-v0.6.0.md`，同时作为 Release 正文 |
 | 未附带 | `qwen2.5-1.5b` / `qwen2.5-7b` 权重（本地未就绪，不伪造资产）；需要者用 `model update` 或自行 `model export` |
 
