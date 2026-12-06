@@ -40,16 +40,20 @@ _OP_PURPOSE = "purpose"
 _OP_CONSIDERATION = "consideration"
 
 
-def _norm_cav(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """规范化 cav 列表（按 op+value 去重，保持顺序）。"""
-    seen = set()
-    out = []
-    for c in items:
-        key = json.dumps(c, sort_keys=True)
-        if key not in seen:
-            seen.add(key)
-            out.append(c)
-    return out
+def _validate_consideration(consideration: Any) -> Dict[str, Any]:
+    """校验交易对价结构，非法则抛 ``ValueError``。
+
+    对价将写入签名 cav 并关联清算，须为 ``{"amount": 非负数, "currency": 非空}``。
+    """
+    if not isinstance(consideration, dict):
+        raise ValueError("交易对价须为对象，如 {'amount': 30, 'currency': 'credits'}")
+    amount = consideration.get("amount")
+    currency = consideration.get("currency")
+    if not isinstance(amount, (int, float)) or isinstance(amount, bool) or amount < 0:
+        raise ValueError("交易对价 amount 须为非负数值")
+    if not isinstance(currency, str) or not currency.strip():
+        raise ValueError("交易对价 currency 须为非空字符串")
+    return consideration
 
 
 def lease_purpose(cred: Capability) -> Optional[str]:
@@ -127,7 +131,9 @@ class LeaseManager:
 
         cav: List[Dict[str, Any]] = [{"op": _OP_PURPOSE, "value": purpose}]
         if consideration is not None:
-            cav.append({"op": _OP_CONSIDERATION, "value": consideration})
+            cav.append(
+                {"op": _OP_CONSIDERATION, "value": _validate_consideration(consideration)}
+            )
 
         exp = None
         if ttl_hours is not None:
@@ -169,10 +175,13 @@ class LeaseManager:
     def _save_ledger(self):
         if self.ledger_path:
             self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            self.ledger_path.write_text(
+            # 原子写：先写临时文件再 replace，防中断损坏台账
+            tmp = self.ledger_path.with_suffix(self.ledger_path.suffix + ".tmp")
+            tmp.write_text(
                 json.dumps(self._ledger, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            tmp.replace(self.ledger_path)
 
     def list_active(self) -> List[Dict[str, Any]]:
         """列出活跃 lease（未撤销且未过期）。"""

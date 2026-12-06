@@ -139,8 +139,12 @@ class PricingAssistant:
     # ------------------------------------------------------------------
     @staticmethod
     def suggest_price(factors: Dict[str, Any]) -> Dict[str, Any]:
-        """由价值得分给出建议价（钻）+ 价格档位。"""
+        """由价值得分给出建议价（钻）+ 价格档位。
+
+        得分定义域为 [0, 1]，先钳制再查档，防越界值落入默认最低档。
+        """
         score = factors.get("value_score", 0.0)
+        score = max(0.0, min(1.0, float(score)))
         bracket = None
         for low, high, p_low, p_high in _PRICE_BRACKETS:
             if low <= score < high:

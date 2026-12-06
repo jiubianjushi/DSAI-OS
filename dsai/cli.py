@@ -1428,8 +1428,25 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
         anonymized = "--anonymized" in args
         if "--purpose" in args:
             purpose = args[args.index("--purpose") + 1]
+
+        # --anonymized 时真正生成脱敏副本，用其可逆性证明闭环审查
+        # （而非空口声明已脱敏，杜绝谎报绕过）
+        proof = None
+        if anonymized:
+            data = self.vault.get(ref)
+            if data is None:
+                print("❌ 数据不存在")
+                return
+            copy = Anonymizer().sanitize_text(
+                data.decode("utf-8", errors="ignore"), source_ref=ref
+            )
+            proof = copy.proof
+            print(f"   🧼 脱敏证明：打码 {copy.proof['pii_masked']} 处，"
+                  f"风险={copy.risk_level}（可逆={copy.is_reversible}）")
+
         reviewer = ComplianceReviewer(self.vault)
-        r = reviewer.review(ref, trade_type, purpose=purpose, anonymized=anonymized)
+        r = reviewer.review(ref, trade_type, purpose=purpose,
+                            anonymized=anonymized, proof=proof)
         print(f"\n🔍 合规审查 [{trade_type}]")
         for f in r["findings"]:
             print(f"   · {f}")

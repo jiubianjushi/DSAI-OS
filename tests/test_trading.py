@@ -99,6 +99,20 @@ class TestLease:
         assert c2.id() in ids
         assert c1.id() not in ids
 
+    def test_invalid_consideration_raises(self, tmp_path):
+        """交易对价须为合法对象，非法则拒绝签发（写入签名 cav，不可篡改）。"""
+        seller = _identity(tmp_path, "seller", "pw-s")
+        lm = LeaseManager(seller)
+        with pytest.raises(ValueError, match="对价"):
+            lm.issue("did:dsai:buyer", "ref", purpose="analysis",
+                     consideration={"amount": -5, "currency": "credits"})
+        with pytest.raises(ValueError, match="对价"):
+            lm.issue("did:dsai:buyer", "ref", purpose="analysis",
+                     consideration={"amount": 5})  # 缺 currency
+        with pytest.raises(ValueError, match="对价"):
+            lm.issue("did:dsai:buyer", "ref", purpose="analysis",
+                     consideration="30 credits")  # 非对象
+
 
 # ----------------------------------------------------------------------
 # 2. 脱敏副本 + 可逆性证明
@@ -175,6 +189,31 @@ class TestAnonymize:
         assert high["risk_level"] in ("high", "critical")
         assert high["reversible"] is True
 
+    def test_reidentification_report_critical(self):
+        """k<2 且 l<2 → 等价类退化且敏感值唯一，必然重标识，判 critical。"""
+        anon = Anonymizer()
+        r = anon.reidentification_report(k=1, l=1, epsilon=10.0)
+        assert r["risk_level"] == "critical"
+        assert r["reversible"] is True
+
+    def test_sanitize_text_no_pii_reversible(self):
+        """未检出 PII → 视为可逆（可能漏检），须人工复核。"""
+        anon = Anonymizer()
+        copy = anon.sanitize_text("今天天气很好")
+        assert copy.masked is False
+        assert copy.risk_level == "medium"
+        assert copy.is_reversible is True
+
+    def test_laplace_noise_survives_zero_rng(self):
+        """rng.random()==0.0 时 u==-0.5，逆 CDF 会 log(0)；钳制后不抛异常。"""
+        class _ZeroRng:
+            def random(self):
+                return 0.0
+
+        anon = Anonymizer(rng=_ZeroRng())
+        val = anon.laplace_noise(1.0)
+        assert isinstance(val, float)
+
 
 # ----------------------------------------------------------------------
 # 3. AI 定价辅助
@@ -217,6 +256,15 @@ class TestPricing:
         assert r["decided_by"] == "user"
         assert r["final"] == 80
         assert r["suggested"] == 50
+
+    def test_suggest_price_clamps_out_of_range(self):
+        """越界得分钳制到 [0,1]，不落入默认最低档。"""
+        pa = PricingAssistant()
+        hi = pa.suggest_price({"value_score": 1.5})
+        lo = pa.suggest_price({"value_score": -0.5})
+        assert hi["bracket"] == "100~500"  # 越界高值钳到最高档
+        assert lo["bracket"] == "1~5"
+        assert lo["suggested"] == 1
 
 
 # ----------------------------------------------------------------------
@@ -269,3 +317,19 @@ class TestCompliance:
         reviewer, ref = self._mk(tmp_path, classification="critical")
         r = reviewer.review(ref, TRADE_LEASE, purpose="analysis")
         assert r["passed"] is False
+
+    def test_copy_anonymized_requires_valid_proof(self, tmp_path):
+        """「已脱敏」须有可逆性证明支撑，空口自报仅告警，可逆 proof 则拦截。"""
+        reviewer, ref = self._mk(tmp_path, classification="sensitive")
+        # 无 proof → 仅告警，通过（向后兼容简单路径）
+        r = reviewer.review(ref, TRADE_COPY, anonymized=True)
+        assert r["passed"] is True
+        assert any("证明" in w for w in r["warnings"])
+        # 可逆 proof → 拦截
+        r2 = reviewer.review(ref, TRADE_COPY, anonymized=True,
+                             proof={"reversible": True, "risk_level": "high"})
+        assert r2["passed"] is False
+        # 不可逆 + 低风险 proof → 通过
+        r3 = reviewer.review(ref, TRADE_COPY, anonymized=True,
+                             proof={"reversible": False, "risk_level": "low"})
+        assert r3["passed"] is True

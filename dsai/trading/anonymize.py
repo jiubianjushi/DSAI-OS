@@ -87,26 +87,36 @@ class Anonymizer:
         return masked, findings
 
     def sanitize_text(self, text: str, source_ref: str = "") -> SanitizedCopy:
-        """生成文本脱敏副本，附可逆性证明报告。"""
+        """生成文本脱敏副本，附可逆性证明报告。
+
+        语义：
+            - 检出 PII 且已全部打码 → 低风险、不可逆（可交付）。
+            - 未检出 PII → 中风险、视为可逆（可能漏检，需人工复核）。
+        """
         masked, findings = self.mask_text(text)
         pii_types = sorted({f["type"] for f in findings})
-        # 若仍存在未被识别的潜在标识（启发式）：长度极短 + 无打码点视为低风险
+
+        if findings:
+            risk_level = RISK_LOW
+            reversible = False
+            note = (
+                "已对检出的 PII（身份证/手机号/银行卡/邮箱等）做打码，"
+                "原始明文未进入副本。"
+            )
+        else:
+            risk_level = RISK_MEDIUM
+            reversible = True
+            note = "未检出 PII，需人工复核（可能存在漏检）。"
+
         proof = {
             "mode": "text",
             "pii_masked": len(findings),
             "pii_types": pii_types,
             "residual_identifiers": 0,
-            "risk_level": RISK_LOW if findings else RISK_MEDIUM,
-            "reversible": bool(findings) is False,  # 无 PII 检出 → 可能未脱敏，风险中
-            "note": (
-                "已对检出的 PII（身份证/手机号/银行卡/邮箱等）做打码，"
-                "原始明文未进入副本。"
-            ),
+            "risk_level": risk_level,
+            "reversible": reversible,
+            "note": note,
         }
-        # 有 PII 且全部打码 → 低风险；无 PII 检出 → 需人工复核（可能漏检）
-        if findings:
-            proof["risk_level"] = RISK_LOW
-            proof["reversible"] = False
         return SanitizedCopy(
             data=masked.encode("utf-8"),
             proof=proof,
@@ -195,8 +205,13 @@ class Anonymizer:
     # 4. 差分隐私（Laplace 机制）
     # ------------------------------------------------------------------
     def laplace_noise(self, scale: float) -> float:
-        """标准 Laplace 分布采样（逆 CDF 法），用于差分隐私加噪。"""
+        """标准 Laplace 分布采样（逆 CDF 法），用于差分隐私加噪。
+
+        逆 CDF 在 u → ±0.5 时 ``log(0)`` 会溢出；将 u 钳制在开区间内，
+        防 ``rng.random()`` 恰好返回 0.0（``u == -0.5``）导致数学域错误。
+        """
         u = self._rng.random() - 0.5
+        u = max(-0.499999, min(0.499999, u))
         return -scale * math.copysign(1.0, u) * math.log(1.0 - 2.0 * abs(u))
 
     def privatize(self, value: float, epsilon: float,
@@ -227,8 +242,10 @@ class Anonymizer:
         """
         prosecutor_risk = 1.0 / k if k >= 1 else 1.0
 
-        # 风险派生
-        if k < 2 or l < 2:
+        # 风险派生（critical 档：等价类退化为单条且敏感值唯一 → 必然重标识）
+        if k < 2 and l < 2:
+            level = RISK_CRITICAL
+        elif k < 2 or l < 2:
             level = RISK_HIGH
         elif k < 5 or epsilon > 1.0:
             level = RISK_MEDIUM

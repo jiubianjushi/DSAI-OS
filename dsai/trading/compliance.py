@@ -37,7 +37,8 @@ class ComplianceReviewer:
 
     def review(self, ref: str, trade_type: str, *,
                purpose: Optional[str] = None,
-               anonymized: bool = False) -> Dict[str, Any]:
+               anonymized: bool = False,
+               proof: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """审查一笔交易，返回 ``{passed, blocks, warnings, findings}``。
 
         Args:
@@ -45,6 +46,9 @@ class ComplianceReviewer:
             trade_type: ``lease``（使用权）或 ``copy``（副本）。
             purpose: 使用权交易的用途限定（lease 必填）。
             anonymized: 副本是否已脱敏（copy 敏感数据必填 True）。
+            proof: 脱敏可逆性证明报告（``Anonymizer`` 产出的 ``SanitizedCopy.proof``）。
+                当 ``anonymized=True`` 时用于验证「已脱敏」确有证明支撑，
+                而非调用方空口自报；无 proof 时仅告警不拦截（向后兼容）。
 
         Returns:
             ``passed`` 为 True 表示可通过；否则 ``blocks`` 列出拦截原因。
@@ -87,6 +91,21 @@ class ComplianceReviewer:
                 warnings.append("critical 级数据脱敏后仍建议人工复核再交付")
             if anonymized:
                 findings.append("副本已脱敏（附可逆性证明）")
+                # 验证「已脱敏」确有证明支撑（决策 #5：可逆性证明作为合规审查的一部分）
+                if proof is None:
+                    warnings.append(
+                        "脱敏声明未附可逆性证明报告，建议附 SanitizedCopy.proof 复核"
+                    )
+                else:
+                    reversible = proof.get("reversible", True)
+                    risk = proof.get("risk_level", "unknown")
+                    if reversible or risk in ("high", "critical", "unknown"):
+                        blocks.append(
+                            f"脱敏可逆性证明未通过（风险={risk}，可逆={reversible}），"
+                            "副本仍可被重标识，拦截交付"
+                        )
+                    else:
+                        findings.append(f"可逆性证明通过（风险={risk}）")
 
         # 3. 使用权交易（lease）
         if trade_type == TRADE_LEASE:
