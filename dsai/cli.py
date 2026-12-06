@@ -37,6 +37,7 @@ from dsai.trading.compliance import ComplianceReviewer
 from dsai.trading.market import Order, MarketPlatform
 from dsai.trading.federated import LinearModel, FedClient, FedServer
 from dsai.trading.broker import TradeBroker
+from dsai.extinction import LifecycleStage, Shredder, STAGE_COLD
 from dsai.ai.llm import LocalLLM
 from dsai.ai.embedding import LocalEmbedder
 from dsai.ai.model_store import ModelStore
@@ -220,6 +221,8 @@ class DSAIOS:
                     self._cmd_heal(cmd)
                 elif action == "trade":
                     self._cmd_trade(cmd)
+                elif action == "oblivion":
+                    self._cmd_oblivion(cmd)
                 elif action == "debug":
                     self._cmd_debug(cmd)
                 else:
@@ -251,6 +254,7 @@ class DSAIOS:
   sync push/pull/status        网络双活（密文托管，自愈同步：退避重试/分块续传/冲突检测/回滚）
   heal check/run/log/rollback  自愈（一致性自检/规则化自主执行/留痕/回滚）
   trade price/review/lease/anonymize/revoke/leases  交易（授权凭证/脱敏副本/定价/合规审查）
+  oblivion scan/mark/destroy/tombstones  消亡（冷数据识别/不可逆销毁/删除审计，遗忘权）
   model update/status/list   本地模型管理（随版本更新下发，随数据量解锁）
   llm status                   本地 LLM 能力阶梯状态（随数据量自动解锁）
   analyze                      深度分析（跨条目关联，可解释报告，含血缘）
@@ -1707,6 +1711,106 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
                 print(f"   第 {round_i} 轮: 平均损失 {last_loss:.4f}")
         print(f"   （初始损失 {before:.4f} → 5 轮聚合后 {last_loss:.4f}，显著下降）")
         print(f"   不变式：各 client 只上传权重/样本数，原始数据 X/y 从未离开本地")
+
+    def _cmd_oblivion(self, cmd):
+        """消亡期：冷数据识别 + 不可逆销毁（遗忘权）"""
+        if self.vault is None:
+            print("❌ 请先登录")
+            return
+        if len(cmd) < 2:
+            self._oblivion_help()
+            return
+        sub = cmd[1].lower()
+        if sub == "scan":
+            self._oblivion_scan()
+        elif sub == "mark":
+            self._oblivion_mark(cmd[2:])
+        elif sub == "destroy":
+            self._oblivion_destroy(cmd[2:])
+        elif sub == "tombstones":
+            self._oblivion_tombstones(cmd[2:])
+        else:
+            self._oblivion_help()
+
+    def _oblivion_help(self):
+        print("""
+oblivion 用法（消亡期 — 冷数据识别 + 不可逆销毁，遗忘权）：
+  oblivion scan              扫描冷数据（连续 180 天未访问）
+  oblivion mark <引用>       标记冷数据（进入 cold 态）
+  oblivion destroy <引用> [--reason 理由] [--yes]
+                            不可逆销毁（高风险，须 --yes 二次确认）
+  oblivion tombstones [条数] 查看删除审计（指纹留痕，不存原文）
+    """)
+
+    def _oblivion_scan(self):
+        ls = LifecycleStage(self.vault)
+        r = ls.scan()
+        print(f"\n🥶 冷数据扫描（阈值 {r['threshold_days']} 天未访问）")
+        if not r["cold"]:
+            print("   ✅ 无冷数据")
+            return
+        for c in r["cold"]:
+            print(f"   🧊 {c['ref'][:16]}…  [{c['schema']}] {c['size']}B  "
+                  f"最近访问={c['last_access']}")
+        print(f"\n   共 {r['count']} 条冷数据，可 oblivion mark <引用> 标记，"
+              f"或 oblivion destroy <引用> --yes 销毁")
+
+    def _oblivion_mark(self, args):
+        if not args:
+            print("用法: oblivion mark <引用>")
+            return
+        ls = LifecycleStage(self.vault)
+        try:
+            ls.transition(args[0], STAGE_COLD)
+        except (ValueError, PermissionError) as e:
+            print(f"❌ {e}")
+            return
+        print(f"✅ 已标记冷数据 {args[0][:16]}…")
+
+    def _oblivion_destroy(self, args):
+        if not args:
+            print("用法: oblivion destroy <引用> [--reason 理由] [--yes]")
+            return
+        ref = args[0]
+        reason = ""
+        confirmed = "--yes" in args
+        for i, a in enumerate(args):
+            if a == "--reason":
+                if i + 1 < len(args):
+                    reason = args[i + 1]
+            elif a.startswith("--reason="):
+                reason = a.split("=", 1)[1]
+
+        if not confirmed:
+            print(f"⚠️  不可逆销毁 {ref[:16]}… 将彻底删除（不可恢复）！")
+            print("   确认请追加 --yes 再次执行（二次确认）")
+            return
+
+        sh = Shredder(self.vault)
+        try:
+            r = sh.destroy(ref, reason=reason, authorized=True)
+        except (PermissionError, KeyError, RuntimeError) as e:
+            print(f"❌ {e}")
+            return
+        print(f"🗑️  已不可逆销毁 {ref[:16]}…")
+        if reason:
+            print(f"   理由: {reason}")
+        print(f"   审计指纹: {r['tombstone']['fingerprint'][:24]}…")
+
+    def _oblivion_tombstones(self, args):
+        limit = 50
+        if args and args[0].isdigit():
+            limit = int(args[0])
+        rows = Shredder(self.vault).tombstones(limit=limit)
+        if not rows:
+            print("\n（暂无删除审计）")
+            return
+        print(f"\n🪦 删除审计（最近 {len(rows)} 条，指纹留痕不存原文）")
+        for t in rows:
+            print(f"   {t['ref'][:16]}…  [{t['schema']}] {t['size']}B  "
+                  f"{t['deleted_at']}")
+            print(f"      指纹={t['fingerprint'][:24]}…  "
+                  f"理由={t['reason'] or '（未填）'}")
 
     def _cmd_debug(self, cmd):
         """调试信息"""
