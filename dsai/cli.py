@@ -110,8 +110,8 @@ class DSAIOS:
         """引导注册"""
         print("\n🌱 欢迎！创建你的数据主权账号")
 
-        password = getpass.getpass("设置主密码: ")
-        confirm = getpass.getpass("确认密码: ")
+        password = _read_password("设置主密码: ")
+        confirm = _read_password("确认密码: ")
 
         if password != confirm:
             print("❌ 密码不匹配")
@@ -137,7 +137,7 @@ class DSAIOS:
         print("\n🔐 解锁你的数据保险箱")
 
         for attempt in range(3):
-            password = getpass.getpass("主密码: ")
+            password = _read_password("主密码: ")
 
             if id_sys.unlock(password):
                 print(f"✅ 欢迎回来！{id_sys.did[:20]}...")
@@ -995,11 +995,11 @@ key 用法（主密钥分片 — 2/3 门限，防单点丢失）：
             print(f"❌ {e}")
             return
 
-        pw = getpass.getpass("设置分片恢复口令（解密分片所需，勿与主密码混淆）: ")
+        pw = _read_password("设置分片恢复口令（解密分片所需，勿与主密码混淆）: ")
         if not pw:
             print("❌ 口令不能为空")
             return
-        if pw != getpass.getpass("确认口令: "):
+        if pw != _read_password("确认口令: "):
             print("❌ 口令不匹配")
             return
 
@@ -1027,7 +1027,7 @@ key 用法（主密钥分片 — 2/3 门限，防单点丢失）：
                 print(f"❌ 分片文件不存在: {p}")
                 return
 
-        pw = getpass.getpass("分片恢复口令: ")
+        pw = _read_password("分片恢复口令: ")
         try:
             shares = [share_from_file(p, pw) for p in paths]
         except ValueError as e:
@@ -1040,11 +1040,11 @@ key 用法（主密钥分片 — 2/3 门限，防单点丢失）：
             print(f"❌ 恢复失败: {e}")
             return
 
-        new_pw = getpass.getpass("设置新主密码（至少 8 位）: ")
+        new_pw = _read_password("设置新主密码（至少 8 位）: ")
         if len(new_pw) < 8:
             print("❌ 密码至少 8 位")
             return
-        if new_pw != getpass.getpass("确认新主密码: "):
+        if new_pw != _read_password("确认新主密码: "):
             print("❌ 密码不匹配")
             return
 
@@ -2029,20 +2029,95 @@ def main():
 
 
 def _configure_console():
-    """在 Windows 控制台启用 UTF-8，避免 emoji 等字符按 GBK 编码报错。"""
+    """在 Windows 上启用 UTF-8，并修复打包 exe 双击时失效的标准输入输出句柄。
+
+    PyInstaller onefile 打包的控制台程序，由资源管理器双击启动时，子进程的
+    stdin/stdout 句柄可能未被正确继承，导致 input() 与 getpass 读不到键盘
+    （表现为停在「设置主密码:」敲键盘无反应）。这里检测并重连到当前控制台
+    （CONIN$/CONOUT$）恢复交互。仅在打包运行（sys.frozen）时重连，避免干扰
+    源码运行与测试环境。
+    """
     import sys
     if sys.platform == "win32":
+        frozen = bool(getattr(sys, "frozen", False))
         try:
             import ctypes
-            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
-            ctypes.windll.kernel32.SetConsoleCP(65001)
+            k32 = ctypes.windll.kernel32
+            # 打包后若没有控制台（理论上 console=True 会分配），防御性补一个
+            if frozen and k32.GetConsoleWindow() == 0:
+                k32.AllocConsole()
+            k32.SetConsoleOutputCP(65001)
+            k32.SetConsoleCP(65001)
         except Exception:
             pass
+        if frozen:
+            for name, mode, dev in (("stdin", "r", "CONIN$"),
+                                    ("stdout", "w", "CONOUT$"),
+                                    ("stderr", "w", "CONOUT$")):
+                stream = getattr(sys, name, None)
+                bad = stream is None
+                if not bad:
+                    try:
+                        if stream.fileno() < 0:
+                            bad = True
+                    except Exception:
+                        bad = True
+                if bad:
+                    try:
+                        setattr(sys, name, open(
+                            dev, mode, encoding="utf-8", errors="replace",
+                            buffering=1 if mode == "w" else -1,
+                        ))
+                    except Exception:
+                        pass
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
         except Exception:
             pass
+
+
+def _read_password(prompt):
+    """读取密码。
+
+    Windows 下直接走控制台（msvcrt.getwch 逐字符读取并回显 ``*``），
+    不依赖 getpass 对 sys.stdin 的判定——打包 exe 双击时 stdin 可能失效，
+    getpass 会回退读 stdin 而卡死。控制台不可用或非 Windows 时回退 getpass，
+    最后回退 input()。三者都失败才抛异常。
+    """
+    if sys.platform == "win32":
+        try:
+            import msvcrt
+            sys.stdout.write(prompt)
+            sys.stdout.flush()
+            chars = []
+            while True:
+                ch = msvcrt.getwch()
+                if ch in ("\r", "\n"):
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    return "".join(chars)
+                if ch == "\x08":  # 退格
+                    if chars:
+                        chars.pop()
+                        sys.stdout.write("\b \b")
+                        sys.stdout.flush()
+                elif ch in ("\x00", "\xe0"):  # 功能键/方向键前缀，吞掉下一字节
+                    msvcrt.getwch()
+                elif ch == "\x03":  # Ctrl-C
+                    raise KeyboardInterrupt
+                else:
+                    chars.append(ch)
+                    sys.stdout.write("*")
+                    sys.stdout.flush()
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            pass
+    try:
+        return getpass.getpass(prompt)
+    except Exception:
+        return input(prompt)
 
 
 if __name__ == "__main__":

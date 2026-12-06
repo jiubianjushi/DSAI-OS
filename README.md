@@ -7,7 +7,7 @@
 
 ```
 ┌─────────────────────────────────────────┐
-│  版本：v0.5.0-maturity                  │
+│  版本：v0.5.1-maturity                  │
 │  状态：成熟期可交付产品                   │
 │  代码量：~7,000 行 Python（含测试）       │
 │  依赖：Python 3.10+ + cryptography + qrcode │
@@ -33,10 +33,12 @@
 
 | 平台 | 资产文件名 | 运行 |
 |------|-----------|------|
-| Windows | `dsai-windows-x64.exe` | 双击，或命令行 `.\dsai-windows-x64.exe` |
+| Windows | `dsai-windows-x64.exe` | 双击，或命令行 `.\dsai-windows-x64.exe`（推荐命令行，见下方提示） |
 | macOS (Apple Silicon) | `dsai-macos-arm64` | `chmod +x dsai-macos-arm64 && ./dsai-macos-arm64` |
 | Linux (x64) | `dsai-linux-x64` | `chmod +x dsai-linux-x64 && ./dsai-linux-x64` |
 
+> **Windows 输入提示**：若双击运行后停在「设置主密码:」敲键盘无反应，请在命令行（cmd / PowerShell）中 `cd` 到文件所在目录后执行 `.\dsai-windows-x64.exe`。单文件打包的程序双击时个别环境的标准输入句柄会失效，命令行启动最稳（v0.5.1 起已对双击做了控制台重连兜底，仍无反应时请用命令行）。
+>
 > 若浏览器下载时提示 SSL 错误（如 `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`），多半是第三方下载加速器改写了链接——请绕过加速器，直接用上面的 Releases 官方页面下载。
 
 > 二进制由 GitHub Actions 在 tag `v*` 或手动触发时自动构建（见 `.github/workflows/build.yml`）。
@@ -64,7 +66,7 @@ python dsai.py
 ```bash
 $ python dsai.py
 ==================================================
-  DSAI-OS 成熟期 v0.5.0
+  DSAI-OS 成熟期 v0.5.1
   数据主权 · AI原生 · 渐进生长
 ==================================================
 
@@ -587,4 +589,4 @@ v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
 └─────────────────────────────────────────┘
 ```
 
-**DSAI-OS 成熟期 v0.5.0 | 2026-12-06**
+**DSAI-OS 成熟期 v0.5.1 | 2026-12-06**

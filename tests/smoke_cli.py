@@ -21,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from dsai.cli import DSAIOS
+import dsai.cli as _cli
 from dsai.core.identity import SovereignIdentity
 
 # 自动应答栈：input() 依次取用，取空则返回默认值
@@ -38,7 +39,7 @@ def _fake_getpass(prompt=""):
 
 def main():
     builtins.input = _fake_input
-    getpass.getpass = _fake_getpass
+    _cli._read_password = _fake_getpass
 
     results = []
 

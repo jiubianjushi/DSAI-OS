@@ -56,7 +56,7 @@ class TestKeySplitRecoverCLI:
 
         out_dir = tmp_path / "shares"
         answers = iter(["recovery-pw", "recovery-pw"])  # 两次口令确认
-        monkeypatch.setattr("dsai.cli.getpass.getpass", lambda *a, **k: next(answers))
+        monkeypatch.setattr("dsai.cli._read_password", lambda *a, **k: next(answers))
         app._key_split(["--out", str(out_dir)])
 
         assert (out_dir / "share-1-of-3.share").is_file()
@@ -65,7 +65,7 @@ class TestKeySplitRecoverCLI:
 
         # 恢复：用 1、3 两份 + 恢复口令 + 新主密码（两次）
         answers = iter(["recovery-pw", "new-master-pw", "new-master-pw"])
-        monkeypatch.setattr("dsai.cli.getpass.getpass", lambda *a, **k: next(answers))
+        monkeypatch.setattr("dsai.cli._read_password", lambda *a, **k: next(answers))
         app._key_recover([
             str(out_dir / "share-1-of-3.share"),
             str(out_dir / "share-3-of-3.share"),
