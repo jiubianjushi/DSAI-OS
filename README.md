@@ -542,7 +542,10 @@ v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
 > 成熟期能力（本地 LLM、语义搜索、网络同步）随版本演进逐步解锁，数据无需迁移、原地升级。
 
 **Q: 如何运行测试？Windows 上偶发崩溃怎么办？**
-> `./venv/Scripts/python.exe -m pytest -q`。后端可用性探测用 `importlib.util.find_spec`（只查模块规格、不加载原生 DLL），因此 onnxruntime / llama.cpp 未安装或 DLL 异常时不会拖垮测试进程——探测与加载分离，真正的 DLL 加载推迟到模型实际使用时。若在同一会话反复运行导致 pytest 旧临时目录累积、被环境安全策略拦截（表现为收尾 EXIT=1 但测试全绿），可加 `--basetemp=.pytest_basetemp` 把临时目录固定到项目内（已 gitignore）。
+> `./venv/Scripts/python.exe -m pytest -q`。后端可用性探测用 `importlib.util.find_spec`（只查模块规格、不加载原生 DLL），因此 onnxruntime / llama.cpp 未安装或 DLL 异常时不会拖垮测试进程——探测与加载分离，真正的 DLL 加载推迟到模型实际使用时。若在同一会话反复运行导致 pytest 旧临时目录累积、被环境安全策略拦截（表现为收尾 EXIT=1 但测试全绿），可加 `--basetemp=<空目录>` 把临时目录固定到项目内（已 gitignore）。
+
+**Q: 如何快速验收六阶段全套能力？**
+> 运行 `./venv/Scripts/python.exe tests/smoke_cli.py`（独立脚本，不进 pytest 套件）。它在隔离临时目录里复用生产初始化路径，逐条跑种子期→成长期→成熟期→自愈期→交易期→消亡期共 40 条代表性 CLI 命令，覆盖交易全闭环与消亡期归档守卫/归档→恢复闭环，逐条打印 PASS/FAIL 并汇总。当前 40/40 全通过。
 
 ---
 

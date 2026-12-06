@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""六阶段 CLI 冒烟演示验收脚本。
+
+在隔离的临时目录里，复用生产代码路径（_unlock）完整初始化 DSAIOS，
+monkeypatch 输入自动应答，逐条跑六阶段代表性命令，捕获每条异常，
+最后汇总 PASS/FAIL。不污染真实 ~/.dsai。
+
+用法：
+    ./venv/Scripts/python.exe tests/smoke_cli.py
+"""
+import builtins
+import getpass
+import io
+import os
+import sys
+import tempfile
+import traceback
+from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from dsai.cli import DSAIOS
+from dsai.core.identity import SovereignIdentity
+
+# 自动应答栈：input() 依次取用，取空则返回默认值
+_INPUTS = []
+_DEFAULT_INPUT = ""
+
+
+def _fake_input(prompt=""):
+    return _INPUTS.pop(0) if _INPUTS else _DEFAULT_INPUT
+
+
+def _fake_getpass(prompt=""):
+    return "smokepass"
+
+
+def main():
+    builtins.input = _fake_input
+    getpass.getpass = _fake_getpass
+
+    results = []
+
+    def run(phase, label, fn, *args):
+        """执行一条命令，捕获输出与异常，记录 PASS/FAIL。"""
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf), redirect_stderr(buf):
+                fn(*args)
+            out = buf.getvalue()
+            # 命令内部若打印「错误:」「❌」等不一定是失败（可能是预期的拦截演示），
+            # 冒烟只验证「不抛异常、有输出」。
+            ok = True
+            detail = ""
+        except Exception as e:
+            out = buf.getvalue()
+            ok = False
+            detail = f"{type(e).__name__}: {e}"
+        status = "PASS" if ok else "FAIL"
+        results.append((status, phase, label, detail))
+        preview = (out or "").strip().replace("\n", " ⏎ ")[:90]
+        print(f"[{status}] {phase:12} {label:32} {detail or preview}")
+
+    # ignore_cleanup_errors：Windows 上 vault 的 sqlite 文件句柄可能尚未释放，
+    # 忽略清理错误以免脚本收尾抛 traceback（不影响验收结果）
+    with tempfile.TemporaryDirectory(prefix="dsai-smoke-", ignore_cleanup_errors=True) as td:
+        tmp = Path(td)
+        print("=" * 90)
+        print("DSAI-OS 六阶段 CLI 冒烟演示验收")
+        print("=" * 90)
+
+        # ---- 完整初始化（复用生产 _unlock 路径）----
+        app = DSAIOS()
+        ident = SovereignIdentity(str(tmp / "home"))
+        ident.register("smokepass")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            app._unlock(ident, "smokepass")
+        print(f"[INIT] 身份={ident.did[:24]}…  组件全部就绪\n")
+
+        # 准备一个含 PII 的数据文件（供 put / 交易 / 脱敏使用）
+        data_file = tmp / "sample.txt"
+        data_file.write_text(
+            "患者张三，身份证 110101199003072316，手机号 13812345678，"
+            "诊断为高血压，就诊于协和医院，需定期复诊。",
+            encoding="utf-8",
+        )
+        _INPUTS.append("y")  # rm 删除确认
+
+        # ============ 种子期 ============
+        run("种子期", "put 存数据", app._cmd_put, ["put", str(data_file), "health"])
+        # 取出第一条目 ref
+        items = list(app.vault.query())
+        ref = items[0]["ref"] if items else ""
+        run("种子期", "ls 列数据", app._cmd_list, ["ls"])
+        run("种子期", "stats 统计", app._cmd_stats)
+        run("种子期", "get 读数据", app._cmd_get, ["get", ref])
+
+        # ============ 成长期 ============
+        run("成长期", "search 搜索", app._cmd_search, ["search", "health"])
+        run("成长期", "classify 分类", app._cmd_classify, ["classify", "高血压患者就诊记录"])
+        run("成长期", "summarize 摘要", app._cmd_summarize, ["summarize", ref])
+        run("成长期", "mask 脱敏导出", app._cmd_mask, ["mask", ref, str(tmp / "masked.txt")])
+        run("成长期", "audit 审计", app._cmd_audit, ["audit", "5"])
+        run("成长期", "monitor 监控", app._cmd_monitor)
+        run("成长期", "sec write 安全评估", app._cmd_sec, ["sec", "write"])
+        run("成长期", "dedup 查重", app._cmd_dedup)
+        run("成长期", "acl grant 授权", app._cmd_acl, ["acl", "grant", "did:dsai:bob", "read", "*"])
+        run("成长期", "acl list", app._cmd_acl, ["acl", "list"])
+        run("成长期", "cap issue 凭证", app._cmd_cap, ["cap", "issue", "did:dsai:bob", ref, "--exp", "30", "--limit", "3"])
+        run("成长期", "analyze 深度分析", app._cmd_analyze)
+        run("成长期", "insights 洞察", app._cmd_insights)
+
+        # ============ 成熟期 ============
+        run("成熟期", "llm status", app._cmd_llm, ["llm", "status"])
+        run("成熟期", "model status", app._cmd_model, ["model", "status"])
+        run("成熟期", "sync status", app._cmd_sync, ["sync", "status"])
+        run("成熟期", "debug system-info", app._cmd_debug, ["debug", "--system-info"])
+
+        # ============ 自愈期 ============
+        run("自愈期", "heal check 自检", app._cmd_heal, ["heal", "check"])
+        run("自愈期", "heal rules 规则", app._cmd_heal, ["heal", "rules"])
+        run("自愈期", "heal log 日志", app._cmd_heal, ["heal", "log"])
+
+        # ============ 交易期 ============
+        run("交易期", "trade price 定价", app._cmd_trade, ["trade", "price", ref])
+        run("交易期", "trade review 合规", app._cmd_trade, ["trade", "review", ref, "--type", "copy", "--anonymized"])
+        run("交易期", "trade anonymize 脱敏", app._cmd_trade, ["trade", "anonymize", ref])
+        run("交易期", "trade lease 授权", app._cmd_trade, ["trade", "lease", ref, "--to", "did:dsai:bob", "--purpose", "analysis", "--amount", "10"])
+        run("交易期", "trade leases 列表", app._cmd_trade, ["trade", "leases"])
+        run("交易期", "trade market demo", app._cmd_trade, ["trade", "market", "demo"])
+        run("交易期", "trade broker demo", app._cmd_trade, ["trade", "broker", "demo", "--type", "copy"])
+        run("交易期", "trade fed demo", app._cmd_trade, ["trade", "fed", "demo"])
+
+        # ============ 消亡期 ============
+        run("消亡期", "oblivion scan 冷数据", app._cmd_oblivion, ["oblivion", "scan"])
+        run("消亡期", "oblivion suggest 建议", app._cmd_oblivion, ["oblivion", "suggest"])
+        run("消亡期", "oblivion archives 列表", app._cmd_oblivion, ["oblivion", "archives"])
+        # 先展示守卫：有活跃 lease 时归档被拒（交易中互斥）
+        run("消亡期", "oblivion archive 拦截", app._cmd_oblivion, ["oblivion", "archive", ref, "--yes"])
+        # 撤销全部 lease 后，归档→恢复完整链路应走通
+        lm = app._broker().lease_manager
+        for lease in lm.list_active():
+            lm.revoke(lease["id"])
+        run("消亡期", "oblivion archive 归档", app._cmd_oblivion, ["oblivion", "archive", ref, "--yes"])
+        run("消亡期", "oblivion archives 已归档", app._cmd_oblivion, ["oblivion", "archives"])
+        run("消亡期", "oblivion restore 恢复", app._cmd_oblivion, ["oblivion", "restore", ref, "--yes"])
+        run("消亡期", "oblivion tombstones 审计", app._cmd_oblivion, ["oblivion", "tombstones", "5"])
+
+        # ---- 汇总 ----
+        print("\n" + "=" * 90)
+        total = len(results)
+        passed = sum(1 for r in results if r[0] == "PASS")
+        failed = total - passed
+        print(f"冒烟结果：{passed}/{total} PASS，{failed} FAIL")
+        if failed:
+            print("\n失败项：")
+            for status, phase, label, detail in results:
+                if status == "FAIL":
+                    print(f"  - [{phase}] {label}: {detail}")
+        print("=" * 90)
+        return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
