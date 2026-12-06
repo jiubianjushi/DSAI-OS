@@ -26,6 +26,7 @@ tests/fixtures/
 
 # 测试与覆盖率
 .pytest_cache/
+.pytest_basetemp/
 .coverage
 htmlcov/
 

@@ -421,7 +421,7 @@ class DSAIOS:
                   f"{item['created'][:10]:<10} {pii_str}")
 
     def _cmd_delete(self, cmd):
-        """删除数据"""
+        """删除数据（不可逆销毁，统一走消亡期 Shredder 留 tombstone 审计）。"""
         if len(cmd) < 2:
             print("用法: rm <引用>")
             return
@@ -430,10 +430,28 @@ class DSAIOS:
         confirm = input(f"确认删除 {ref[:16]}...? [y/N] ")
 
         if confirm.lower() == 'y':
-            if self.udi.delete(ref, "用户手动删除"):
-                print("✅ 已删除（密码学销毁）")
-            else:
-                print("❌ 删除失败")
+            # 删除前预检在途授权（活跃 lease），避免凭证悬空（跨阶段闭环）
+            try:
+                active = [
+                    r for r in self._broker().lease_manager.list_active()
+                    if r.get("res") == ref
+                ]
+            except Exception:
+                active = []
+            if active:
+                print(f"❌ 该数据存在 {len(active)} 张活跃授权凭证，凭证会悬空；")
+                print(f"   请用 oblivion obliterate {ref[:16]}… --yes 端到端遗忘（撤销凭证 + 销毁）")
+                return
+
+            try:
+                r = Shredder(self.vault).destroy(ref, reason="用户手动删除", authorized=True)
+            except (KeyError, PermissionError, RuntimeError) as e:
+                print(f"❌ {e}")
+                return
+            print("✅ 已不可逆销毁（审计指纹留痕）")
+            if r.get("tombstone") and r["tombstone"].get("fingerprint"):
+                print(f"   审计指纹: {r['tombstone']['fingerprint'][:24]}…")
+            self._refresh_ai()
 
     def _cmd_stats(self):
         """数据统计"""
@@ -1838,6 +1856,7 @@ oblivion 用法（消亡期 — 冷数据识别/遗忘建议/冷归档/不可逆
             return
         print(f"📦 已冷归档 {ref[:16]}…（本地+网络冷存储，checksum={r['checksum'][:16]}…）")
         print(f"   可 oblivion restore {ref[:16]}… --yes 恢复")
+        self._refresh_ai()
 
     def _oblivion_restore(self, args):
         if not args:
@@ -1855,6 +1874,7 @@ oblivion 用法（消亡期 — 冷数据识别/遗忘建议/冷归档/不可逆
             print(f"❌ {e}")
             return
         print(f"♻️  已从归档恢复 {ref[:16]}…（回到 active）")
+        self._refresh_ai()
 
     def _oblivion_archives(self):
         ca = ColdArchive(self.vault)
@@ -1898,6 +1918,7 @@ oblivion 用法（消亡期 — 冷数据识别/遗忘建议/冷归档/不可逆
               f"下架 {len(deps['cancelled_listings'])} 个挂牌）")
         if r.get("tombstone") and r["tombstone"].get("fingerprint"):
             print(f"   审计指纹: {r['tombstone']['fingerprint'][:24]}…")
+        self._refresh_ai()
 
     def _oblivion_destroy(self, args):
         if not args:
@@ -1928,6 +1949,7 @@ oblivion 用法（消亡期 — 冷数据识别/遗忘建议/冷归档/不可逆
         if reason:
             print(f"   理由: {reason}")
         print(f"   审计指纹: {r['tombstone']['fingerprint'][:24]}…")
+        self._refresh_ai()
 
     def _oblivion_tombstones(self, args):
         limit = 50
