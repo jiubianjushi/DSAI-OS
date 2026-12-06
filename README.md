@@ -317,11 +317,12 @@ dsai> acl check <did> <引用>              # 检查某 DID 对某数据的权�
 | **离线载体** | 分片输出 `.share` 文件 + PNG/SVG 二维码，可分散存放（多设备/亲友/纸质） |
 | **加密托管** | 只上传密文 + 主密钥加密的清单，网络存储方永不接触主密钥或分片 |
 | **增量同步** | `sync push` 只传远端缺失的密文，删除远端多出的条目 |
+| **同步自恢复** | 指数退避重试 5 次 + 分块断点续传 + 版本向量冲突检测 + 回滚快照 |
 | **可迁移** | `sync pull` 在新设备重建保险箱，多设备数据一致 |
 
 实现见 `dsai/core/shamir.py`（分片）、`dsai/core/qrshare.py`（二维码）、
-`dsai/core/sync.py`（同步）。签名密钥由主密钥确定性派生，因此「恢复主密钥 =
-完整恢复身份与 DID」。
+`dsai/core/sync.py`（同步）、`dsai/core/sync_recovery.py`（同步自恢复）。
+签名密钥由主密钥确定性派生，因此「恢复主密钥 = 完整恢复身份与 DID」。
 
 ```bash
 # 主密钥分片（3 份，任意 2 份可恢复，口令保护，输出文件 + 二维码）
@@ -377,9 +378,9 @@ dsai> sync pull --remote /mnt/network-drive/dsai
 网络双活与密钥分片
   key split [--out 目录]        主密钥分片（2/3 门限，口令保护，文件+二维码）
   key recover <分片1> <分片2>   用任意 2 份分片恢复主密钥并重建身份
-  sync push [--remote 路径]     增量上传密文 + 加密清单
-  sync pull [--remote 路径]     从远端重建保险箱（新设备迁移）
-  sync status [--remote 路径]   对比本地与远端
+  sync push [--remote 路径]     增量上传密文 + 加密清单（自愈：退避重试 + 分块续传 + 冲突检测 + 回滚）
+  sync pull [--remote 路径]     从远端重建保险箱（新设备迁移，分块续传）
+  sync status [--remote 路径]   对比本地与远端（ahead/behind + 版本向量状态）
 
 自愈（规则化自主执行，中低风险自动、高风险授权）
   heal check               存储一致性自检（孤儿密文/孤儿索引/长度漂移）

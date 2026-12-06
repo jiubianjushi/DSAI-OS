@@ -22,6 +22,7 @@ from dsai.core.shamir import (
 )
 from dsai.core.qrshare import share_to_qr_png, share_to_qr_svg
 from dsai.core.sync import NetworkSync, FilesystemRemoteStore
+from dsai.core.sync_recovery import ResilientSync
 from dsai.core.self_heal import SelfHealEngine
 from dsai.core.capability import (
     Capability,
@@ -238,7 +239,7 @@ class DSAIOS:
   acl grant/revoke/list/check  权限分级管理（谁可读/可写）
   cap issue/verify/revoke      授权凭证（签发/校验/撤销，共享不失去主权）
   key split/recover            主密钥分片（2/3 门限，口令保护，文件+二维码）
-  sync push/pull/status        网络双活（密文托管，增量同步，多设备迁移）
+  sync push/pull/status        网络双活（密文托管，自愈同步：退避重试/分块续传/冲突检测/回滚）
   heal check/run/log/rollback  自愈（一致性自检/规则化自主执行/留痕/回滚）
   model update/status/list   本地模型管理（随版本更新下发，随数据量解锁）
   llm status                   本地 LLM 能力阶梯状态（随数据量自动解锁）
@@ -998,9 +999,9 @@ key 用法（主密钥分片 — 2/3 门限，防单点丢失）：
     def _sync_help(self):
         print("""
 sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地）：
-  sync push [--remote 路径]   增量上传密文 + 加密清单（仅上传远端缺失的）
-  sync pull [--remote 路径]   从远端下载密文并重建保险箱（新设备迁移）
-  sync status [--remote 路径] 对比本地与远端（ahead/behind）
+  sync push [--remote 路径]   增量上传密文 + 加密清单（自愈：指数退避重试 + 分块续传 + 冲突检测 + 回滚快照）
+  sync pull [--remote 路径]   从远端下载密文并重建保险箱（新设备迁移，分块续传）
+  sync status [--remote 路径] 对比本地与远端（ahead/behind + 版本向量状态）
 默认远端：~/.dsai-remote（本地目录模拟，可换对象存储/WebDAV 实现）
     """)
 
@@ -1021,11 +1022,20 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         remote = self._remote_store(args)
         if remote is None:
             return
-        sync = NetworkSync(self.vault, remote, self.identity.get_master_key())
+        sync = ResilientSync(NetworkSync(
+            self.vault, remote, self.identity.get_master_key()
+        ))
         try:
-            r = sync.push()
+            r = sync.push_resilient()
         except Exception as e:
             print(f"❌ 同步失败: {e}")
+            return
+        if r.get("blocked"):
+            print("\n⚠️  同步被阻止（版本向量冲突）")
+            print(f"   原因: {r['reason']}（本地已落后 / 与远端并发）")
+            print(f"   处理: 先 `sync pull` 拉取远端，或确认后授权合并")
+            print(f"   本地版本向量: {r['local_vv']}")
+            print(f"   远端版本向量: {r['remote_vv']}")
             return
         print("\n☁️  已同步到远端（仅密文 + 加密清单）")
         print(f"   上传: {len(r['uploaded'])} 条   删除: {len(r['deleted'])} 条")
@@ -1035,7 +1045,9 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         remote = self._remote_store(args)
         if remote is None:
             return
-        sync = NetworkSync(self.vault, remote, self.identity.get_master_key())
+        sync = ResilientSync(NetworkSync(
+            self.vault, remote, self.identity.get_master_key()
+        ))
         try:
             s = sync.status()
         except Exception as e:
@@ -1045,14 +1057,19 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         print(f"   本地: {s['local_count']} 条   远端: {s['remote_count']} 条")
         print(f"   待上传(ahead): {len(s['ahead'])} 条   待拉取(behind): {len(s['behind'])} 条")
         print(f"   已同步: {len(s['synced'])} 条")
+        vv = {"ok": "✅ 一致", "stale": "⚠️ 本地落后（建议 sync pull）",
+              "conflict": "🔴 并发冲突（须授权合并）"}[s['vv_status']]
+        print(f"   版本向量: {vv}")
 
     def _sync_pull(self, args):
         remote = self._remote_store(args)
         if remote is None:
             return
-        sync = NetworkSync(self.vault, remote, self.identity.get_master_key())
+        sync = ResilientSync(NetworkSync(
+            self.vault, remote, self.identity.get_master_key()
+        ))
         try:
-            new_vault = sync.pull(self.identity.data_dir)
+            new_vault = sync.pull_resilient(self.identity.data_dir)
         except Exception as e:
             print(f"❌ 拉取失败: {e}")
             return
