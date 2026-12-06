@@ -30,6 +30,15 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from dsai.trading.constants import (
+    TRADE_LEASE,
+    TRADE_COPY,
+    TRADE_TYPES,
+    CLASSIFICATIONS,
+    CLASSIFICATION_CRITICAL,
+    CURRENCY,
+    DELIVERABLE_RISKS,
+)
 from dsai.trading.lease import PURPOSES
 
 # 挂牌 / 出价 / 成交状态
@@ -38,14 +47,11 @@ STATUS_MATCHED = "matched"
 STATUS_CANCELLED = "cancelled"
 STATUS_CLEARED = "cleared"
 
-# 数据分类（与核心保险箱/安全评估的规范分类一致）
-CLASSIFICATIONS = ("public", "personal", "sensitive", "critical")
-
-# 交易类型（lease 使用权 / copy 脱敏副本）
-_TRADE_TYPES = ("lease", "copy")
+# 向后兼容：历史代码从 market 导入 _TRADE_TYPES / CLASSIFICATIONS 仍可用
+_TRADE_TYPES = TRADE_TYPES
 
 # 可交付的脱敏证明风险档（高风险/不可逆副本不得挂牌）
-_DELIVERABLE_RISKS = ("low", "medium")
+_DELIVERABLE_RISKS = DELIVERABLE_RISKS
 
 
 def _now_iso() -> str:
@@ -193,19 +199,23 @@ class MarketPlatform:
         """
         if listing.trade_type not in _TRADE_TYPES:
             raise ValueError(f"交易类型非法: {listing.trade_type!r}")
-        if listing.trade_type == "lease" and listing.purpose not in PURPOSES:
+        if listing.trade_type == TRADE_LEASE and listing.purpose not in PURPOSES:
             raise ValueError(f"lease 挂牌须限定用途（{', '.join(PURPOSES)}）")
         if listing.classification not in CLASSIFICATIONS:
             raise ValueError(
                 f"数据分类非法: {listing.classification!r}，须为 {', '.join(CLASSIFICATIONS)}"
             )
+        if listing.trade_type == TRADE_LEASE and listing.classification == CLASSIFICATION_CRITICAL:
+            # 零知识平台自身的合规底线：critical 级数据永不开放使用权交易
+            # （即使卖方绕过本地合规审查直接挂牌，平台也兜底拦截）
+            raise ValueError("critical 级数据不开放使用权交易（lease）")
         if not listing.data_ref or not listing.data_ref.strip():
             raise ValueError("data_ref 不能为空（须为密文引用）")
         if listing.size < 0:
             raise ValueError("数据量不能为负")
         if listing.suggested_price < 0:
             raise ValueError("挂牌价不能为负")
-        if listing.trade_type == "copy" and not _valid_proof_summary(listing.proof_summary):
+        if listing.trade_type == TRADE_COPY and not _valid_proof_summary(listing.proof_summary):
             raise ValueError(
                 "copy 挂牌须附可逆性证明摘要（reversible=False 且风险档 low/medium），"
                 "证明副本已脱敏、不可逆向还原明文"
@@ -288,9 +298,9 @@ class MarketPlatform:
             )
 
         # 交付物与交易类型绑定：lease 交付授权凭证，copy 交付脱敏副本
-        if listing.trade_type == "lease" and not credential_id:
+        if listing.trade_type == TRADE_LEASE and not credential_id:
             raise ValueError("lease 交易清算须提供授权凭证 ID（交付的是凭证）")
-        if listing.trade_type == "copy" and credential_id:
+        if listing.trade_type == TRADE_COPY and credential_id:
             raise ValueError("copy 交易交付脱敏副本，不应携带 lease 凭证 ID")
 
         # 成交价以平台内登记的挂牌/出价为权威来源
@@ -304,7 +314,7 @@ class MarketPlatform:
             data_ref=listing.data_ref,
             trade_type=listing.trade_type,
             price=price,
-            currency="credits",
+            currency=CURRENCY,
             credential_id=credential_id,
             cleared_at=_now_iso(),
         )

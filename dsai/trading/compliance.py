@@ -18,14 +18,21 @@ DSAI-OS 交易期 — 交易前合规审查
 from typing import Any, Dict, List, Optional
 
 from dsai.ai.classifier import SeedClassifier
+from dsai.trading.constants import (
+    TRADE_LEASE,
+    TRADE_COPY,
+    TRADE_PLAINTEXT,
+    TRADE_TYPES,
+    CLASSIFICATION_SENSITIVE,
+    CLASSIFICATION_CRITICAL,
+    DELIVERABLE_RISKS,
+)
 from dsai.trading.lease import PURPOSES
 
-# 交易类型
-TRADE_LEASE = "lease"   # 数据使用权（授权凭证）
-TRADE_COPY = "copy"     # 脱敏后副本（一次性买断）
-TRADE_PLAINTEXT = "plaintext"  # 明文交易（永不）
+# 向后兼容：历史代码/测试从 compliance 导入 TRADE_* 仍可用
+_TRADE_TYPES = TRADE_TYPES
 
-_TRADE_TYPES = (TRADE_LEASE, TRADE_COPY)
+__all__ = ["TRADE_LEASE", "TRADE_COPY", "TRADE_PLAINTEXT", "ComplianceReviewer"]
 
 
 class ComplianceReviewer:
@@ -81,13 +88,13 @@ class ComplianceReviewer:
 
         # 2. 副本交易
         if trade_type == TRADE_COPY:
-            if classification in ("critical", "sensitive") and not anonymized:
+            if classification in (CLASSIFICATION_CRITICAL, CLASSIFICATION_SENSITIVE) and not anonymized:
                 blocks.append(
                     f"{classification} 级数据的副本必须脱敏后才能交易"
                 )
             if pii and not anonymized:
                 blocks.append("含 PII 的副本必须脱敏后才能交易")
-            if classification == "critical" and anonymized:
+            if classification == CLASSIFICATION_CRITICAL and anonymized:
                 warnings.append("critical 级数据脱敏后仍建议人工复核再交付")
             if anonymized:
                 findings.append("副本已脱敏（附可逆性证明）")
@@ -99,7 +106,7 @@ class ComplianceReviewer:
                 else:
                     reversible = proof.get("reversible", True)
                     risk = proof.get("risk_level", "unknown")
-                    if reversible or risk in ("high", "critical", "unknown"):
+                    if reversible or risk not in DELIVERABLE_RISKS:
                         blocks.append(
                             f"脱敏可逆性证明未通过（风险={risk}，可逆={reversible}），"
                             "副本仍可被重标识，拦截交付"
@@ -113,9 +120,9 @@ class ComplianceReviewer:
                 blocks.append(
                     f"使用权交易必须限定用途（{', '.join(PURPOSES)}）"
                 )
-            if classification == "critical":
+            if classification == CLASSIFICATION_CRITICAL:
                 blocks.append("critical 级数据不开放使用权交易")
-            if classification == "sensitive":
+            if classification == CLASSIFICATION_SENSITIVE:
                 warnings.append("sensitive 级数据使用权交易建议设次数上限 + 有效期")
             if pii:
                 warnings.append("含 PII 数据建议限制用途为 analysis，避免 modeling/training")

@@ -14,8 +14,7 @@ AI 只报价不成交，契合「AI 是代理人非决策者」。
 import datetime
 from typing import Any, Dict, Optional
 
-# 虚拟货币单位（决策：1 元 = 1 钻）
-CURRENCY = "credits"
+from dsai.trading.constants import CURRENCY
 
 # 分类 → 敏感度（高敏数据价值更高，但也需更严格的脱敏）
 _CLASS_SENSITIVITY = {
