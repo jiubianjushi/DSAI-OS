@@ -111,12 +111,17 @@ class Shredder:
 
         # 1. 写入 tombstone（删除前，不存原文）
         self._record_tombstone(snap, reason)
+        # 1b. 同步墓碑（v0.6.0 F7）：这是「跨设备删除」的唯一权威。必须在
+        # 删行之前写，才能拿到条目最后一版 rev——删除是比任何编辑都新的一次
+        # 修改；rev 落后于对端编辑，删掉的东西会在下一次同步里复活。
+        self.vault.record_tombstone(ref, reason=reason)
 
         # 2. 覆写删除（复用 DataVault.delete 的 3 次覆写）
         ok = self.vault.delete(ref, reason=reason)
         if not ok:
             # tombstone 已写但删除失败——回滚，避免「没删却留痕」
             self._remove_tombstone(ref)
+            self.vault.clear_tombstone(ref)
             raise RuntimeError(f"删除失败（密文不存在）: {ref}")
 
         # 3. 网络侧同步销毁（只销毁这一条，不连带清掉其他设备的远端条目）

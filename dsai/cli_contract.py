@@ -63,6 +63,15 @@ def not_found(message, hint=None):
     return CliError(message, code="E_NOT_FOUND", hint=hint)
 
 
+def partial_error(message, hint=None):
+    """部分成功：动作执行了，但有子项没达到预期（退出码 5）。
+
+    典型场景是批量导入/离线包导入——「写了 12 个文件、2 个没写」既不是
+    成功也不是失败，脚本按 0 继续会带着半个状态往下跑。
+    """
+    return CliError(message, code="E_PARTIAL", hint=hint)
+
+
 def policy_denied(message, code="E_POLICY_NEVER", hint=None):
     """出站被策略拒绝。
 

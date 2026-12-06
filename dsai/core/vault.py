@@ -16,6 +16,16 @@ from dataclasses import dataclass
 from dsai.core import vpath
 
 
+def now_ts() -> str:
+    """统一时间戳格式（UTC，与 SQLite ``datetime('now')`` 同格式）。
+
+    合并时按字符串比较先后，格式必须一致——一半 ``datetime('now')``、
+    一半 ISO8601 带 ``T``，字典序会对不上真实先后，静默选出错的赢家。
+    """
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
 @dataclass
 class DataItem:
     """统一数据项"""
@@ -41,6 +51,23 @@ class DataVault:
         self.raw_dir.mkdir(parents=True, exist_ok=True)
         self.meta_dir.mkdir(parents=True, exist_ok=True)
         self._init_index()
+
+    @property
+    def device_id(self) -> str:
+        """本机在该保险箱下的设备标识（``.sync_device_id``，首次访问即生成）。
+
+        ``origin_device`` 要与同步看到的 ``device_id`` 是同一个东西，否则
+        合并时的「设备字典序」会拿两个不同的命名空间比较，结果不可复现。
+        因此这里和 ``ResilientSync`` 共用同一个文件，只此一处生成。
+        """
+        path = self.data_dir / ".sync_device_id"
+        if path.is_file():
+            did = path.read_text(encoding="utf-8").strip()
+            if did:
+                return did
+        did = secrets.token_hex(16)
+        path.write_text(did, encoding="utf-8")
+        return did
 
     def _init_index(self):
         """初始化 SQLite 索引"""
@@ -103,6 +130,23 @@ class DataVault:
             END
             WHERE egress_policy IS NULL OR egress_policy = ''
         """)
+
+        # v0.6.0 M4：合并语义需要「谁改的、改了几次、什么时候改的」。
+        # 没有这三列，两台设备对同一 ref 的元数据分歧只能靠「本地优先」蒙，
+        # 而本地优先在双向同步里必然产生两种结果——两端各留一份自己的版本。
+        if "rev" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN rev INTEGER DEFAULT 0")
+        if "updated_at" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN updated_at TEXT")
+        if "origin_device" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN origin_device TEXT")
+        # 旧条目回填：rev 从 1 起（0 无法与「远端没有版本号」区分），
+        # updated_at 退回 created，origin_device 留空（未知写入设备）。
+        conn.execute("UPDATE items SET rev = 1 WHERE rev IS NULL OR rev = 0")
+        conn.execute(
+            "UPDATE items SET updated_at = COALESCE(NULLIF(created, ''), "
+            "datetime('now')) WHERE updated_at IS NULL OR updated_at = ''"
+        )
 
         # 旧条目回填：name 保持空（显示与导出回退到 ref 前缀，不编造假文件名），
         # mime 用通用二进制类型，path 落根目录。
@@ -168,6 +212,34 @@ class DataVault:
             )
         """)
 
+        # 同步墓碑（v0.6.0 M4）。它和消亡期的 ``tombstone`` 审计表不是一回事：
+        # 那张表记的是「销毁了什么」（含指纹、原因，只在本机），这张表记的是
+        # 「这个 ref 在同步世界里已经死了」——只带最小字段，随清单上传，是
+        # 跨设备删除的唯一权威。名字分开（sync_）避免两套语义混用。
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sync_tombstones (
+                ref TEXT PRIMARY KEY,
+                deleted_at TEXT,
+                rev INTEGER DEFAULT 0,
+                origin_device TEXT,
+                reason TEXT
+            )
+        """)
+
+        # 元数据冲突副本（M4）。刻意不写进 items：ref 是密文哈希，往 items
+        # 里塞 ``ref.conflict.xxx`` 这种伪条目，会让 pull 去找一份并不存在的
+        # 密文，也破坏「ref 即内容」的不变式。落败版本原样存这里，可查可查回。
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sync_conflicts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ref TEXT,
+                winner_device TEXT,
+                loser_device TEXT,
+                loser_meta TEXT,
+                detected_at TEXT
+            )
+        """)
+
         conn.commit()
         conn.close()
 
@@ -216,12 +288,12 @@ class DataVault:
         conn.execute("""
             INSERT OR REPLACE INTO items
             (ref, schema, size, classification, created, tags, summary, fingerprint,
-             pii, name, mime, path, egress_policy)
-            VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?)
+             pii, name, mime, path, egress_policy, rev, updated_at, origin_device)
+            VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
         """, (ref, schema, len(raw_data), classification, json.dumps(tags),
               summary, fingerprint, json.dumps(pii),
               name or "", mime or "application/octet-stream", dirpath,
-              egress_policy))
+              egress_policy, now_ts(), self.device_id))
         # 目录登记与写入同一事务连接：否则并发下会出现「有父无子」的悬空目录
         for ancestor in vpath.ancestors(dirpath):
             conn.execute(
@@ -269,7 +341,8 @@ class DataVault:
         conn = sqlite3.connect(str(self.db_path))
         row = conn.execute(
             "SELECT ref, schema, size, classification, created, tags, summary, pii, "
-            "name, mime, path, egress_policy FROM items WHERE ref = ?", (ref,),
+            "name, mime, path, egress_policy, rev, updated_at, origin_device, "
+            "fingerprint FROM items WHERE ref = ?", (ref,),
         ).fetchone()
         conn.close()
 
@@ -288,18 +361,25 @@ class DataVault:
             "mime": row[9] or "application/octet-stream",
             "path": row[10] or "/",
             "egress_policy": row[11] or "gated",
+            "rev": int(row[12] or 0),
+            "updated_at": row[13] or "",
+            "origin_device": row[14] or "",
+            "fingerprint": row[15],
         }
 
     def set_egress_policy(self, ref: str, policy: str) -> bool:
         """改某条目的出站策略；条目不存在返回 ``False``。
 
         只改元数据，不重写密文、不改 ``ref``——策略是「怎么对待它」的意见，
-        不是「它是什么」的事实。
+        不是「它是什么」的事实。改元数据即 ``rev + 1``：这是合并时判断
+        「谁的版本更新」的唯一依据，藏在策略里的改动也得算一次写入。
         """
         conn = sqlite3.connect(str(self.db_path))
         try:
             cur = conn.execute(
-                "UPDATE items SET egress_policy = ? WHERE ref = ?", (policy, ref)
+                "UPDATE items SET egress_policy = ?, rev = COALESCE(rev, 0) + 1, "
+                "updated_at = ?, origin_device = ? WHERE ref = ?",
+                (policy, now_ts(), self.device_id, ref),
             )
             conn.commit()
             ok = cur.rowcount > 0
@@ -308,6 +388,171 @@ class DataVault:
         if ok:
             self._log_access(ref, "EGRESS_POLICY", f"policy={policy}")
         return ok
+
+    # ---- 同步墓碑与冲突（v0.6.0 M4） ----
+
+    def record_tombstone(self, ref: str, rev: Optional[int] = None,
+                         reason: str = "") -> dict:
+        """写入同步墓碑：标记「这个 ref 在同步世界里已删除」。
+
+        ``rev`` 不给时取条目当前版次 +1——删除是比任何一次编辑都新的一次
+        「修改」，否则一条 rev 更高的编辑会让墓碑失效、把删掉的东西复活。
+        条目已不在库里（如重复写墓碑）就沿用旧墓碑的 rev。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            row = conn.execute("SELECT rev FROM items WHERE ref = ?", (ref,)).fetchone()
+            old = conn.execute(
+                "SELECT rev FROM sync_tombstones WHERE ref = ?", (ref,)
+            ).fetchone()
+            if rev is None:
+                base = int(row[0] or 0) if row else int(old[0] or 0) if old else 0
+                rev = base + 1
+            ts = now_ts()
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_tombstones "
+                "(ref, deleted_at, rev, origin_device, reason) VALUES (?, ?, ?, ?, ?)",
+                (ref, ts, rev, self.device_id, reason),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return {"ref": ref, "deleted_at": ts, "rev": rev,
+                "origin_device": self.device_id, "reason": reason}
+
+    def list_tombstones(self) -> dict:
+        """全部同步墓碑，``{ref: {...}}``。"""
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT ref, deleted_at, rev, origin_device, reason FROM sync_tombstones"
+        ).fetchall()
+        conn.close()
+        return {
+            r[0]: {"ref": r[0], "deleted_at": r[1] or "", "rev": int(r[2] or 0),
+                   "origin_device": r[3] or "", "reason": r[4] or ""}
+            for r in rows
+        }
+
+    def clear_tombstone(self, ref: str) -> bool:
+        """撤销墓碑（条目在更高 rev 上被重新编辑过）。"""
+        conn = sqlite3.connect(str(self.db_path))
+        cur = conn.execute("DELETE FROM sync_tombstones WHERE ref = ?", (ref,))
+        conn.commit()
+        conn.close()
+        return cur.rowcount > 0
+
+    def apply_tombstone(self, tomb: dict) -> None:
+        """原样写入一条合并后的墓碑（rev 由合并结果决定，不在此 +1）。"""
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_tombstones "
+            "(ref, deleted_at, rev, origin_device, reason) VALUES (?, ?, ?, ?, ?)",
+            (tomb["ref"], tomb.get("deleted_at") or now_ts(),
+             int(tomb.get("rev") or 0), tomb.get("origin_device") or "",
+             tomb.get("reason") or ""),
+        )
+        conn.commit()
+        conn.close()
+
+    def drop_item(self, ref: str) -> None:
+        """只摘索引、不动密文：墓碑落地的执行动作。
+
+        密文留着是有意的——``rm`` 仍走 Shredder 立即销毁，但「别的设备删了
+        这一条」的本地落地没必要做密码学擦除（数据本来就有另一份），
+        留给 ``sync gc`` 统一清理，避免 pull 时长时间占用。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute("DELETE FROM items WHERE ref = ?", (ref,))
+        conn.execute("DELETE FROM embeddings WHERE ref = ?", (ref,))
+        conn.commit()
+        conn.close()
+        self._log_access(ref, "SYNC_DELETE", "tombstone applied")
+
+    def record_conflict(self, ref: str, winner: dict, loser: dict) -> int:
+        """落败的元数据版本另存一行（不静默丢弃）。
+
+        同一条冲突会被两端、以及反复 push 重复检测到。按 ``(ref, loser_meta)``
+        去重：否则每同步一次就多一条副本，用户看到的是「冲突越来越多」，
+        实际上只有一次。
+        """
+        payload = json.dumps(loser, ensure_ascii=False, sort_keys=True)
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            for row in conn.execute(
+                "SELECT id, loser_meta FROM sync_conflicts WHERE ref = ?", (ref,)
+            ):
+                if row[1] and json.dumps(
+                    json.loads(row[1]), ensure_ascii=False, sort_keys=True
+                ) == payload:
+                    return row[0]
+            cur = conn.execute(
+                "INSERT INTO sync_conflicts "
+                "(ref, winner_device, loser_device, loser_meta, detected_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (ref, winner.get("origin_device") or "",
+                 loser.get("origin_device") or "",
+                 payload, now_ts()),
+            )
+            cid = cur.lastrowid
+            conn.commit()
+            return cid
+        finally:
+            conn.close()
+
+    def list_conflicts(self) -> List[dict]:
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT id, ref, winner_device, loser_device, loser_meta, detected_at "
+            "FROM sync_conflicts ORDER BY id"
+        ).fetchall()
+        conn.close()
+        return [
+            {"id": r[0], "ref": r[1], "winner_device": r[2] or "",
+             "loser_device": r[3] or "", "detected_at": r[5] or "",
+             "loser_meta": json.loads(r[4]) if r[4] else {}}
+            for r in rows
+        ]
+
+    def drop_conflict(self, conflict_id: int) -> bool:
+        conn = sqlite3.connect(str(self.db_path))
+        cur = conn.execute("DELETE FROM sync_conflicts WHERE id = ?", (conflict_id,))
+        conn.commit()
+        conn.close()
+        return cur.rowcount > 0
+
+    def apply_meta(self, item: dict) -> None:
+        """写入一条来自远端的元数据（不改密文、不加 rev）。
+
+        合并结果直接落库，所以这里必须原样写 ``rev``/``updated_at``/
+        ``origin_device``——若走普通 UPDATE 顺手 +1，每次同步都会造出
+        新版本，两端会永远在「谁更新」上打转。
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO items
+            (ref, schema, size, classification, created, tags, summary, fingerprint,
+             pii, name, mime, path, egress_policy, rev, updated_at, origin_device)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (item["ref"], item.get("schema"), item.get("size"),
+             item.get("classification"), item.get("created"),
+             json.dumps(item.get("tags") or []), item.get("summary") or "",
+             item.get("fingerprint"), json.dumps(item.get("pii") or []),
+             item.get("name") or "", item.get("mime") or "application/octet-stream",
+             vpath.normalize(item.get("path") or vpath.ROOT),
+             item.get("egress_policy") or "gated",
+             int(item.get("rev") or 0), item.get("updated_at") or "",
+             item.get("origin_device") or ""),
+        )
+        for ancestor in vpath.ancestors(
+                vpath.normalize(item.get("path") or vpath.ROOT)):
+            conn.execute(
+                "INSERT OR IGNORE INTO dirs (path, created) "
+                "VALUES (?, datetime('now'))", (ancestor,),
+            )
+        conn.commit()
+        conn.close()
 
     def set_embedding(self, ref: str, vector: List[float]) -> None:
         """存储语义向量（供语义搜索/去重）。
@@ -402,7 +647,8 @@ class DataVault:
 
         cursor = conn.execute(
             f"SELECT ref, schema, size, classification, created, tags, summary, pii, "
-            f"fingerprint, name, mime, path, egress_policy FROM items WHERE {where} "
+            f"fingerprint, name, mime, path, egress_policy, rev, updated_at, "
+            f"origin_device FROM items WHERE {where} "
             f"ORDER BY created DESC",
             params
         )
@@ -422,6 +668,9 @@ class DataVault:
                 "mime": row[10] or "application/octet-stream",
                 "path": row[11] or "/",
                 "egress_policy": row[12] or "gated",
+                "rev": int(row[13] or 0),
+                "updated_at": row[14] or "",
+                "origin_device": row[15] or "",
             }
 
         conn.close()
@@ -546,7 +795,11 @@ class DataVault:
         """单条条目改所在目录（不改内容、不改 ref）。"""
         target = vpath.normalize(path)
         conn = sqlite3.connect(str(self.db_path))
-        cur = conn.execute("UPDATE items SET path = ? WHERE ref = ?", (target, ref))
+        cur = conn.execute(
+            "UPDATE items SET path = ?, rev = COALESCE(rev, 0) + 1, "
+            "updated_at = ?, origin_device = ? WHERE ref = ?",
+            (target, now_ts(), self.device_id, ref),
+        )
         for ancestor in vpath.ancestors(target):
             conn.execute(
                 "INSERT OR IGNORE INTO dirs (path, created) VALUES (?, datetime('now'))",
@@ -559,7 +812,11 @@ class DataVault:
     def rename(self, ref: str, name: str) -> bool:
         """单条条目改名（name 是展示名，不参与寻址）。"""
         conn = sqlite3.connect(str(self.db_path))
-        cur = conn.execute("UPDATE items SET name = ? WHERE ref = ?", (name, ref))
+        cur = conn.execute(
+            "UPDATE items SET name = ?, rev = COALESCE(rev, 0) + 1, "
+            "updated_at = ?, origin_device = ? WHERE ref = ?",
+            (name, now_ts(), self.device_id, ref),
+        )
         conn.commit()
         conn.close()
         return cur.rowcount > 0
@@ -596,8 +853,10 @@ class DataVault:
             )
         for ref, p in moving_items:
             conn.execute(
-                "UPDATE items SET path = ? WHERE ref = ?",
-                (vpath.rebase(p or vpath.ROOT, s, d), ref),
+                "UPDATE items SET path = ?, rev = COALESCE(rev, 0) + 1, "
+                "updated_at = ?, origin_device = ? WHERE ref = ?",
+                (vpath.rebase(p or vpath.ROOT, s, d), now_ts(),
+                 self.device_id, ref),
             )
         conn.commit()
         conn.close()

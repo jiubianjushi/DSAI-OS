@@ -9,23 +9,33 @@ DSAI-OS 成熟期 — 本地模型下载与分发
 2. 镜像回退：ModelScope（国内直连）→ hf-mirror → HuggingFace 依次尝试，
    任一源可用即止（决策 #7 已拍板）。
 3. 零硬依赖：仅用 stdlib urllib 下载，不引入 requests。
-4. 可校验：下载后核对文件大小；预留 sha256 清单字段供未来强化完整性。
+4. 可校验：在线下载核对文件大小（注册表声明 sha256 时一并核对）；离线包
+   **总是**用包内 `MANIFEST.sha256` 逐文件校验——`sha256sum -c` 可直接复核，
+   不需要本工具在场。
+
+离线包（v0.6.0 F6）与在线下载共用同一份 ``MODEL_REGISTRY``：注册表决定
+「这个模型应该有哪些文件、多大」，包里的清单决定「这次拷来的字节是不是
+原件」。两者都对得上才算导入成功——只对一半意味着包被截断或来源不对。
 
 模型目录布局（默认 ``~/.dsai/models``，可用 ``DSAI_MODEL_DIR`` 覆盖）：:
 
     ~/.dsai/models/
-    ├── minilm/            # embedding 档
-    │   ├── model.onnx
-    │   ├── tokenizer.json
-    │   └── vocab.txt
-    └── qwen2.5-1.5b/      # LLM 档（下载后可配 llama.cpp 运行时使用）
-        └── qwen2.5-1.5b-instruct-q4_k_m.gguf
+    ├── bge-small-zh/
+    │   ├── model.safetensors
+    │   ├── config.json
+    │   └── ...
+    └── qwen2.5-0.5b/
+        └── model.safetensors
 """
 
+import hashlib
+import json
 import os
-import sys
+import shutil
+import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Callable
+from typing import Dict, List, Optional, Callable
 
 import urllib.request
 from urllib.parse import urlsplit
@@ -35,6 +45,11 @@ DEFAULT_MODEL_DIR = Path(os.environ.get("DSAI_MODEL_DIR", str(Path.home() / ".ds
 
 # 镜像回退顺序（决策 #7：ModelScope → hf-mirror → HuggingFace）
 MIRROR_ORDER = ["modelscope", "hf-mirror", "huggingface"]
+
+# 离线包格式
+PACKAGE_FORMAT = 1
+MANIFEST_JSON = "MANIFEST.json"     # 机器读：结构 + 每文件 sha256
+MANIFEST_SUMS = "MANIFEST.sha256"   # 人读 / sha256sum -c 读：`<hash>  <path>`
 
 # 模型注册表：name -> {kind, description, files, mirrors}
 # files 中 remote 为源端相对路径，local 为本地文件名，size 为期望字节数（None 则不校验）
@@ -146,6 +161,27 @@ class ModelStore:
             }
         return out
 
+    @staticmethod
+    def _sha256_of(path) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 256), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    @classmethod
+    def _file_ok(cls, path, spec: dict) -> bool:
+        """文件是否「就是注册表要的那一份」：大小必查，声明了 sha256 也查。"""
+        path = Path(path)
+        if not path.is_file():
+            return False
+        if spec.get("size") is not None and path.stat().st_size != spec["size"]:
+            return False
+        declared = spec.get("sha256")
+        if declared and cls._sha256_of(path) != declared:
+            return False
+        return True
+
     def status(self, name: str) -> dict:
         """返回某模型的文件就绪状态。"""
         spec = self._require(name)
@@ -153,8 +189,7 @@ class ModelStore:
         present, missing = [], []
         for f in spec["files"]:
             path = model_dir / f["local"]
-            ok = path.is_file() and (f["size"] is None or path.stat().st_size == f["size"])
-            (present if ok else missing).append(f["local"])
+            (present if self._file_ok(path, f) else missing).append(f["local"])
         return {"ready": not missing, "present": present, "missing": missing}
 
     def is_ready(self, name: str) -> bool:
@@ -209,7 +244,7 @@ class ModelStore:
 
         for f in spec["files"]:
             dest = model_dir / f["local"]
-            already = dest.is_file() and (f["size"] is None or dest.stat().st_size == f["size"])
+            already = self._file_ok(dest, f)
             if already and not force:
                 skipped.append(f["local"])
                 continue
@@ -221,7 +256,7 @@ class ModelStore:
                 if guard is not None:
                     guard(url)
                 try:
-                    self._fetch(url, dest, f["size"],
+                    self._fetch(url, dest, f["size"], f.get("sha256"),
                                 progress and (lambda done, total, _n=f["local"]: progress(_n, done, total)))
                     ok = True
                     downloaded.append(f["local"])
@@ -237,10 +272,11 @@ class ModelStore:
 
     def _fetch(self, url: str, dest: Path,
                expected_size: Optional[int],
+               expected_sha: Optional[str] = None,
                progress: Optional[Callable[[int, int], None]] = None) -> None:
-        """下载单个文件，流式写盘，完成后核对大小。
+        """下载单个文件，流式写盘，完成后核对大小（及声明的 sha256）。
 
-        网络异常、HTTP 错误、大小不符均抛异常（由上层切换下一镜像）。
+        网络异常、HTTP 错误、大小或哈希不符均抛异常（由上层切换下一镜像）。
         """
         req = urllib.request.Request(url, headers={"User-Agent": "dsai-os/0.3"})
         with urllib.request.urlopen(req, timeout=60) as resp:
@@ -265,8 +301,229 @@ class ModelStore:
                 raise IOError(
                     f"size mismatch for {dest.name}: expected {expected_size}, got {actual}"
                 )
+            if expected_sha and self._sha256_of(tmp) != expected_sha:
+                tmp.unlink(missing_ok=True)
+                raise IOError(f"sha256 mismatch for {dest.name}")
 
             tmp.replace(dest)
+
+    # ---- 离线包：导出 / 导入（不出站，不过闸门） ----
+
+    def export_package(self, names: List[str], out_path,
+                       overwrite: bool = False) -> dict:
+        """把已就绪模型打成离线包（``.zip`` 或目录）。
+
+        包里两份清单：``MANIFEST.json``（机器读，含每个文件的 sha256 与大小）
+        与 ``MANIFEST.sha256``（``sha256sum -c`` 可直接复核）。包只含权重，
+        不含任何用户数据，因此这一步**不是出站动作**，不经过 ``EgressGate``。
+
+        未就绪模型直接拒绝：打一个缺文件的包，接收方导入后仍然是缺的，
+        与其让它「导入成功但用不了」，不如在源头说清楚缺哪几个文件。
+        """
+        out = Path(out_path)
+        models: Dict[str, dict] = {}
+        entries: List[dict] = []
+
+        for name in names:
+            spec = self._require(name)
+            st = self.status(name)
+            if not st["ready"]:
+                raise ValueError(
+                    f"模型 {name} 未就绪，缺少: {', '.join(st['missing'])}"
+                    f"（先在有网机器上 model update 或导入其他包）"
+                )
+            files = []
+            for f in spec["files"]:
+                src = self.base_dir / name / f["local"]
+                rel = f"{name}/{f['local']}".replace("\\", "/")
+                files.append({
+                    "path": rel,
+                    "size": src.stat().st_size,
+                    "sha256": self._sha256_of(src),
+                })
+            models[name] = {
+                "kind": spec["kind"],
+                "description": spec["description"],
+                "files": files,
+            }
+            for ent in files:
+                entries.append({"src": self.base_dir / ent["path"], **ent})
+
+        manifest = {
+            "format": PACKAGE_FORMAT,
+            "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "models": models,
+        }
+        sums = "".join(
+            f"{e['sha256']}  {e['path']}\n"
+            for e in sorted(entries, key=lambda d: d["path"])
+        )
+
+        as_zip = out.suffix.lower() == ".zip" or (
+            out.exists() and out.is_file() and zipfile.is_zipfile(out)
+        )
+        if as_zip:
+            if out.exists() and not overwrite:
+                raise FileExistsError(f"目标已存在: {out}（加 --force 覆盖）")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_suffix(out.suffix + ".part")
+            # 权重本身已压缩，deflate 只是白烧 CPU：ZIP_STORED
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as zf:
+                zf.writestr(MANIFEST_JSON, json.dumps(manifest, indent=2,
+                                                      ensure_ascii=False))
+                zf.writestr(MANIFEST_SUMS, sums)
+                for e in entries:
+                    zf.write(e["src"], e["path"])
+            tmp.replace(out)
+        else:
+            if out.exists() and any(out.iterdir()) and not overwrite:
+                raise FileExistsError(f"目标目录非空: {out}（加 --force 覆盖）")
+            out.mkdir(parents=True, exist_ok=True)
+            (out / MANIFEST_JSON).write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+            (out / MANIFEST_SUMS).write_text(sums, encoding="utf-8")
+            for e in entries:
+                dest = out / e["path"]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(e["src"], dest)
+
+        return {
+            "out": str(out),
+            "kind": "zip" if as_zip else "dir",
+            "models": {n: {"files": len(m["files"]),
+                           "bytes": sum(f["size"] for f in m["files"])}
+                       for n, m in models.items()},
+            "total_bytes": sum(e["size"] for e in entries),
+        }
+
+    def import_package(self, src, force: bool = False) -> dict:
+        """导入离线包（``.zip`` 或目录）到模型目录。
+
+        两步走：先把清单里的每个文件读进临时文件并核对 sha256，**全部通过
+        才**落到正式路径。半途失败只会留下 ``.import`` 临时文件，不会把
+        模型目录改成半新半旧——那是最难排查的状态。
+        """
+        src = Path(src)
+        if not src.exists():
+            raise FileNotFoundError(f"离线包不存在: {src}")
+
+        zf = zipfile.ZipFile(src) if src.is_file() else None
+        try:
+            manifest = self._read_package_manifest(src, zf)
+            if manifest.get("format") != PACKAGE_FORMAT:
+                raise ValueError(
+                    f"离线包格式不认识: {manifest.get('format')!r}"
+                    f"（本版支持 {PACKAGE_FORMAT}）"
+                )
+
+            report = {"models": {}, "written": [], "skipped": [],
+                      "unknown": [], "source": str(src)}
+            staged: List[tuple] = []
+            try:
+                for name, minfo in sorted(manifest.get("models", {}).items()):
+                    if name not in MODEL_REGISTRY:
+                        # 前向兼容：新版本模型在旧版二进制里导得进来但用不上，
+                        # 说清楚，不把它当成损坏包拒绝
+                        report["unknown"].append(name)
+                    for fmeta in minfo.get("files", []):
+                        rel = self._safe_rel(fmeta["path"])
+                        dest = self.base_dir / rel
+                        want = fmeta["sha256"]
+                        if not force and dest.is_file() and self._sha256_of(dest) == want:
+                            report["skipped"].append(rel)
+                            continue
+                        tmp = dest.with_suffix(dest.suffix + ".import")
+                        size, digest = self._copy_and_hash(src, zf, rel, tmp)
+                        if digest != want:
+                            tmp.unlink(missing_ok=True)
+                            raise ValueError(
+                                f"校验失败: {rel}（清单 {want[:12]}… / 实际 "
+                                f"{digest[:12]}…）——包在传输中损坏或被改动"
+                            )
+                        if fmeta.get("size") is not None and size != fmeta["size"]:
+                            tmp.unlink(missing_ok=True)
+                            raise ValueError(
+                                f"大小不符: {rel}（清单 {fmeta['size']} / 实际 {size}）"
+                            )
+                        staged.append((tmp, dest))
+            except Exception:
+                for tmp, _ in staged:
+                    Path(tmp).unlink(missing_ok=True)
+                raise
+
+            for tmp, dest in staged:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                Path(tmp).replace(dest)
+                report["written"].append(
+                    Path(dest).relative_to(self.base_dir).as_posix())
+
+            for name in manifest.get("models", {}):
+                if name in MODEL_REGISTRY:
+                    st = self.status(name)
+                    report["models"][name] = {
+                        "ready": st["ready"], "missing": st["missing"],
+                    }
+            return report
+        finally:
+            if zf is not None:
+                zf.close()
+
+    @staticmethod
+    def _read_package_manifest(src: Path, zf) -> dict:
+        if zf is not None:
+            try:
+                raw = zf.read(MANIFEST_JSON)
+            except KeyError:
+                raise ValueError(
+                    f"包里没有 {MANIFEST_JSON}——不是本工具生成的离线包"
+                )
+        else:
+            path = src / MANIFEST_JSON
+            if not path.is_file():
+                raise ValueError(f"目录里没有 {MANIFEST_JSON}: {src}")
+            raw = path.read_bytes()
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as e:
+            raise ValueError(f"{MANIFEST_JSON} 解析失败: {e}")
+
+    @staticmethod
+    def _safe_rel(rel: str) -> str:
+        """包内路径安全检查：拒绝绝对路径与 ``..`` 穿越。
+
+        只允许「相对、正斜杠、无空段、无上跳」的路径。这是离线包唯一的
+        攻击面——一个被替换过的 zip 若能让文件写到模型目录之外，导入就
+        变成了任意写。
+        """
+        if not rel or not isinstance(rel, str):
+            raise ValueError(f"非法包内路径: {rel!r}")
+        norm = rel.replace("\\", "/")
+        if norm.startswith("/") or (len(norm) > 1 and norm[1] == ":"):
+            raise ValueError(f"包内路径不得为绝对路径: {rel}")
+        parts = norm.split("/")
+        if any(p in ("", ".", "..") for p in parts):
+            raise ValueError(f"包内路径含非法段: {rel}")
+        return norm
+
+    @classmethod
+    def _copy_and_hash(cls, src: Path, zf, rel: str, tmp: Path) -> tuple:
+        """把包里的一个成员写到临时文件，返回 ``(字节数, sha256)``。"""
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        h = hashlib.sha256()
+        size = 0
+        opener = (zf.open(rel) if zf is not None else open(src / rel, "rb"))
+        try:
+            with open(tmp, "wb") as out:
+                while True:
+                    chunk = opener.read(1024 * 256)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    h.update(chunk)
+                    size += len(chunk)
+        finally:
+            opener.close()
+        return size, h.hexdigest()
 
     # ---- 内部 ----
 

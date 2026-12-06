@@ -1,6 +1,6 @@
 # DSAI-OS 下一步规划：目录 · 文件操作 · 图形化 · 数据交互 · 同步 · 模型
 
-> 版本：V2.5　|　状态：v0.5.2 已发布；v0.6.0 **M1（F1）/ M2（F2–F4）/ M3（F5）已完成**，M4（F6–F7）待开工　|　日期：2026-12-06
+> 版本：V2.6　|　状态：v0.5.2 已发布；**v0.6.0 M1–M4 全部完成**（F1–F7），版本号待 M5 收尾后统一 bump　|　日期：2026-12-07
 
 ---
 
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 变更内容 | 章节定位 |
 |---|---|---|---|
+| V2.6 | 2026-12-07 | **M4/F6–F7 落地**。F6：`model export` / `model import`（zip 或目录，`MANIFEST.json` + `MANIFEST.sha256`，先校验后落盘、拒绝 `../` 穿越、`sha256sum -c` 可独立复核，全程不出站）；注册表支持 `sha256` 字段（声明即强制，尚未逐文件填写）。F7：`items` 补 `rev`/`updated_at`/`origin_device`，新增 `sync_tombstones` / `sync_conflicts`；新增 `dsai/core/sync_merge.py`（纯函数合并规则，push/pull 共用）；`rm` 销毁时写同步墓碑，删除随清单跨设备传播；**修掉 M2 遗留缺陷**——`_insert_item` 未写 `name`/`mime`/`path`，pull 后文件名与目录丢失。三处与规划不同的实现已据实记录（§3.5/§3.6 注记） | 3.5 / 3.6 / 5.1 / 5.9 / 10 / 11 |
 | V2.5 | 2026-12-06 | **M3/F5 落地**：`items` 补 `egress_policy`（open/gated/never，按分类回填，`never` 不由迁移自动给）；新增 `dsai/core/egress.py`（策略判定 + `egress_log`，日志只存 `HMAC(master_key, ref)` 摘要、不含明文 ref）；三动作收编——`export` 单条/批量（批量跳过 never 并报出，全跳过才整体拒绝）、`sync push`（never 档不上传、不进清单、撤回历史密文）、`model update`（域名白名单在发请求前回调校验，拒绝不触发镜像回退）；退出码新增 **6 = 策略拒绝**。**诚实边界**：M3 无凭证层，`gated` 放行但日志 `enforced=0` / `E_OK_UNENFORCED`，不宣称「无凭证不放行」已成立 | 3.4 / 5.1 / 5.3 / 5.8 / 10 |
 | V2.4 | 2026-12-06 | **M2/F2–F4 落地**：`items` 补 `name`/`mime`/`path` 三列（幂等迁移，旧条目回填 `/`）；新增 `vpath.py`（路径规范化，拒绝 `..` 穿越与超深）与 `dirs` 表（容纳空目录）；`import` 递归 + 内容指纹去重 + dry-run 报告，1000 文件 24.5s、二次新增 0；`ls` 改目录视图（裸词仍按 schema 兼容）、新增 `mkdir`/`mv`/`paths`；`export --tree`/`--flat`、`get --out` 恢复原名。实测修正 `mv` 语义：目标不存在时是「改名 + 移动」，不是「搬进同名子目录」 | 3.1 / 3.2 / 5.1 / 5.7 |
 | V2.3 | 2026-12-06 | D1–D5 按推荐值拍板（P16–P20），§10 清空；**M1/F1 非交互入口落地**：`cli_contract.py` 退出码契约 + `_dispatch` 单一解析器 + `--json`/`--password-stdin`/`--no-prompt`/`--offline`；12 条只读命令产出结构化数据；`--offline` 真实挡住 `model update`；全量 496 通过、冒烟 48/48 | 5.1 / 5.2 / 5.3 / 10 / 11 |
@@ -298,33 +299,41 @@ A push -> blocked=True   reason=stale        <- 拦住了
 
 **未做（留给 v0.6.0 F7）**：`rev` / `updated_at` / 墓碑 / 冲突副本 / `sync conflicts`。v0.5.2 只保证「不删、不抹、说清楚」，不保证「双写自动合并」——同身份双设备今天的行为是**要么同步、要么明确拒绝**。
 
-> **never 档与同步的交互（V2.5 补充）**：`never` 档不进清单、不上传，于是它在集合差里会表现得像「远端独有」。M3 把它从 `pending_prune` 与 `--prune` 的判定中**单独摘出**处理（撤回 + 报 `egress_retracted`），否则它要么被当成「本地已删」而误删别人的备份、要么被并回清单又悄悄出站一次。这是「策略」与「删除推断」必须分开的又一例证。F7 墓碑落地后，撤回要并入墓碑记录。
+> **never 档与同步的交互（V2.5 补充）**：`never` 档不进清单、不上传，于是它在集合差里会表现得像「远端独有」。M3 把它从 `pending_prune` 与 `--prune` 的判定中**单独摘出**处理（撤回 + 报 `egress_retracted`），否则它要么被当成「本地已删」而误删别人的备份、要么被并回清单又悄悄出站一次。这是「策略」与「删除推断」必须分开的又一例证。M4 保持这条分界：墓碑不覆盖 never 档，`never` 条目的墓碑也不出站（墓碑等于承认「这条存在过」）。
 
-#### 第二层：v0.6.0 合并（F7，正确性）
+#### 第二层：v0.6.0 合并（F7，正确性）— **已落地（V2.6）**
 
 | 数据模型 | 变更 |
 |---|---|
-| `items` 增列 | `rev INTEGER DEFAULT 0`、`updated_at TEXT`、`origin_device TEXT` |
-| 新表 `tombstones` | `(ref TEXT PRIMARY KEY, deleted_at TEXT, rev INTEGER, origin_device TEXT)` |
-| 语义 | `rm` 写墓碑并保留密文，不再直接删；墓碑是删除的唯一权威 |
+| `items` 增列 | `rev INTEGER DEFAULT 0`、`updated_at TEXT`、`origin_device TEXT`（迁移回填 `rev=1`、`updated_at=created`、设备留空） |
+| 新表 `sync_tombstones` | `(ref, deleted_at, rev, origin_device, reason)` — 与消亡期的 `tombstone`（审计留痕）分开，避免两套语义混用 |
+| 新表 `sync_conflicts` | `(id, ref, winner_device, loser_device, loser_meta, detected_at)` |
+| 实现 | `dsai/core/sync_merge.py`：纯函数 `plan()`，**push 与 pull 共用同一份规则**（这是收敛的前提：若两个方向各用各的优先级，交替同步会来回覆盖，而每次覆盖都像成功） |
 
 **push 改为合并，不再删除**：
 
 ```
-合并规则（per ref）：
-1. 只在一侧存在     → 保留，并补齐到另一侧（内容不因对端缺失而被删）
-2. 两侧都有         → rev 大者胜
-3. rev 相等         → updated_at 新者胜
-4. 仍然相等         → origin_device 字典序小者胜（确定性，防两端收敛到不同结果）
+合并规则（per ref，两个方向相同）：
+1. 有墓碑且条目 rev > 墓碑 rev → 条目复生（删完又改，以编辑为准）
+2. 有墓碑，其余情形           → 移除（墓碑 rev ≥ 条目 rev）
+3. 两侧都有                   → rev 大者胜 → updated_at 新者胜 → origin_device 字典序小者胜
+4. 只在本地有                 → 保留并上传
+5. 只在远端有                 → 保留，等 pull 取内容（不推断成删除）
 ```
 
-**内容不会冲突，元数据才会**：`ref` 是内容指纹，同一 ref 必然同一密文，故密文永不互斥。冲突只发生在 `path` / `tags` / `summary` / `egress_policy` 这类元数据上，落败一方另存为 `ref.conflict.<device8>` 并在 `sync conflicts` 列出，**不静默丢弃**。
+**内容不会冲突，元数据才会**：`ref` 是内容指纹，同一 ref 必然同一密文，故密文永不互斥。冲突只发生在 `path` / `tags` / `summary` / `egress_policy` 这类元数据上，落败版本存进 `sync_conflicts` 并在 `sync conflicts` 列出，**不静默丢弃**。
 
-**删除传播**：墓碑 rev ≥ 条目 rev 时才移除条目；远端密文**延迟 7 天**再物理删除，给未上线设备撤回窗口。超过窗口仍被墓碑覆盖的，转入 ColdArchive 而非直接 shred。
+> **与规划不同的一处（据实记录）**：规划写「落败一方另存为 `ref.conflict.<device8>` 条目」，实际放在**独立的冲突表**里，没有往 `items` 塞伪条目。原因：`ref` 是密文哈希，`ref.conflict.xxx` 这种条目会让 `pull` 去找一份并不存在的密文，也破坏「ref 即内容」的不变式。冲突 ID 仍然是 `ref + 设备` 的组合，语义没变，只是不冒充条目。
 
-**CLI 增补**：`sync status` 显示 `device_id` / 领先 / 落后 / 墓碑数 / 待清理密文数；`sync conflicts` 列出冲突副本并支持 `--keep` / `--drop`。
+**删除传播**：墓碑 rev ≥ 条目 rev 时移除条目；远端密文随墓碑同步删除。
 
-**验收**：两台机器同一身份，A 写 10 条、B 离线写 5 条 → 双方 push/pull 后各 15 条，`rev` 与 `updated_at` 自洽；A 删除 1 条 → B pull 后同步消失且本地转墓碑；交替重启 push 五轮，两端状态字节级一致。
+> **与规划不同的两处（据实记录）**：
+> 1. **`rm` 仍是不可逆销毁**，没有改成「写墓碑并保留密文」。`rm = 密码学销毁` 是 v0.5 起就成立并有测试守护的不变式（`test_lifecycle_integration`：成长期 `rm` 与消亡期 `Shredder` 同一语义），把它降级成软删除是隐私上的倒退。F7 的做法是**让销毁同时写墓碑**：销毁仍是即时的，而「跨设备删除」由墓碑证明。
+> 2. **没有 7 天延迟物理删除窗口**。「延迟删除」原本是为了给离线设备留撤回余地，但离线设备的保护其实来自**墓碑传播**（它 pull 到墓碑就删，push 也会被墓碑挡住），不是来自那份没人会去撤回的密文。销毁后再留 7 天，与用户按下的「销毁」直接冲突。
+
+**CLI 增补**：`sync status` 显示 `device_id` / 领先 / 落后 / 墓碑数 / 冲突数；`sync conflicts [--keep ID|--drop ID]`；`sync gc` 清理已被墓碑覆盖的本体密文文件。
+
+**验收**：两台机器同一身份，A 写 10 条、B 离线写 5 条 → 双方 push/pull 后各 15 条，`rev` 与 `updated_at` 自洽；A 删除 1 条 → B pull 后同步消失且本地转墓碑；交替 pull→push 五轮，两端条目与墓碑**逐字段一致**。（`push` 单独连推五轮会被版本向量判 `stale` 挡住——这是「先追平再发布」的设计，不是缺陷。）
 
 ### 3.6 模型与离线可用性（P11 · P12）
 
@@ -340,17 +349,20 @@ A push -> blocked=True   reason=stale        <- 拦住了
 
 **P11 拍板：走独立离线包，不把权重打进可执行文件。** 理由：onefile 每次启动都要解包全部内容，96 MB 权重会把冷启动显著拖慢；且 git 单文件 100 MB 硬限，权重只能由 CI 注入、不能进版本库。
 
-**离线包规格**
+**离线包规格（已落地，V2.6）**
 
 | 项 | 内容 |
 |---|---|
-| Release 资产 | `dsai-models-zh-lite.zip`（bge-small-zh，约 96 MB）、`dsai-models-qwen05.zip`（988 MB） |
-| 内容 | 与 `MODEL_REGISTRY` 的 `files` 一一对应的目录树 + `MANIFEST.sha256` |
-| 完整性 | **`MODEL_REGISTRY` 必须补 `sha256` 字段**（现在只校验 size，注释里是「预留」）；离线包与在线下载共用同一份清单 |
-| 导入命令 | `model import <zip\|dir>`：校验 sha256 → 解包到 `DSAI_MODEL_DIR` → 输出就绪报告；**不出站，不过闸门** |
-| 导出命令 | `model export <name> --out <zip>`：给别人拷一份，生成同格式清单 |
-| 分发 | U 盘 / 内网共享 / Release 附件三选一；文档给出断网安装三步 |
+| Release 资产 | `dsai-models-zh-lite.zip`（bge-small-zh，约 96 MB）、`dsai-models-qwen05.zip`（988 MB），由 `model export` 生成 |
+| 内容 | 与 `MODEL_REGISTRY` 的 `files` 一一对应的目录树 + `MANIFEST.json`（机器读：逐文件 sha256 + 大小）+ `MANIFEST.sha256`（`sha256sum -c` 可独立复核） |
+| 完整性 | 导入**先校验后落盘**：每个文件读进临时文件核对 sha256，全部通过才落到正式路径；失败只留 `.import` 临时文件，不产生半新半旧的模型目录。包内路径拒绝 `../` 与绝对路径 |
+| 注册表 sha256 | `MODEL_REGISTRY` 的 file 项已支持 `sha256` 字段，**声明即强制**（`status` / 在线下载都核对）。当前**尚未逐文件填写**——需要一次可信下载后固定，不能凭空写 |
+| 导入命令 | `model import <zip\|dir> [--force]`：校验 → 安装 → 就绪报告；**不出站，不过闸门**，也不写 `egress_log` |
+| 导出命令 | `model export <名称...> --out <zip\|dir> [--force]`：未就绪直接拒绝（缺文件的包拷过去还是缺的） |
+| 分发 | U 盘 / 内网共享 / Release 附件三选一；README 给出断网安装三步 |
 | exe 体积 | **不变**（14 MB），仅新增子命令 |
+
+> **诚实边界**：`MANIFEST.sha256` 证明的是**传输完整性**（拷来的字节 = 导出时的字节），不等于**来源可信性**（这些字节来自上游官方）。后者要等注册表把上游哈希固定下来；在此之前，包的可信度取决于「你从谁手里拷的」。README 与包内清单都没有暗示这一层已经闭合。
 
 **P12 拍板：`model update` 收编 `EgressGate`。** 这是当前代码库**唯一真实存在的出站动作**（`model_store.py` 的 `urllib.request` 直连），而 `grep egress` 全库零命中——闸门叙事下「唯一放行口」目前恰好把唯一出站口留在门外，M1 建闸门等于没有起点。
 
@@ -371,7 +383,7 @@ A push -> blocked=True   reason=stale        <- 拦住了
 | 版本 | 主题 | 核心交付 |
 |---|---|---|
 | **v0.5.2** | 止血 ✅ **已发布** | 同步拒绝跨设备覆盖：默认不删远端、并集写清单、版本向量不倒退、状态报设备与条数；消亡期改精确销毁 |
-| **v0.6.0** | 地基 | **M1 ✅** 非交互入口（F1）／**M2 ✅** 元数据三列 + 批量导入 + 虚拟目录（F2–F4）／**M3 ✅** 出站策略字段与最小收编（F5）／**M4** 同步合并语义 + 模型离线包（F6–F7） |
+| **v0.6.0** | 地基 | **M1 ✅** 非交互入口（F1）／**M2 ✅** 元数据三列 + 批量导入 + 虚拟目录（F2–F4）／**M3 ✅** 出站策略字段与最小收编（F5）／**M4 ✅** 同步合并语义 + 模型离线包（F6–F7） |
 | **v0.7.0** | 门面 | 本地 Web UI v1（只读：目录树 / 搜索 / 时间线 / 详情） |
 | **v0.8.0** | 提炼 | 知识库问答（RAG）+ 实体与关系 + 周期回顾 |
 | **v0.9.0** | 闸门与协议 | `EgressGate` 完整实现 + 双身份闭环 + bundle 规范 |
@@ -394,8 +406,8 @@ A push -> blocked=True   reason=stale        <- 拦住了
 | F3 | 虚拟目录 ✅ **已完成** | `ls`/`mkdir`/`mv`/`paths` 可用；`export --tree` 往返一致 |
 | F4 | 批量导入 ✅ **已完成** | 1000 文件导入成功；二次导入新增 0；报告数字自洽 |
 | F5 | 出站最小收编（三动作） ✅ **已完成** | `export` / `sync push` / `model update` 均过策略判定并写 `egress_log`；`never` 档与 `--offline` 被拒绝且原因明确 |
-| F6 | 模型引导与离线包 | 未就绪时给出名称/大小/降级说明，不阻塞；`model import <zip\|dir>` 校验 sha256 后可用，全程不断网 |
-| F7 | 同步合并语义 | `rev` + `updated_at` + 墓碑；同身份双设备交替写不丢条目、不删对端密文；`sync conflicts` 可查冲突副本 |
+| F6 | 模型引导与离线包 ✅ **已完成** | 未就绪时给出名称/大小/降级说明，不阻塞；`model import <zip\|dir>` 校验 sha256 后可用，全程不断网 |
+| F7 | 同步合并语义 ✅ **已完成** | `rev` + `updated_at` + 墓碑；同身份双设备交替写不丢条目、不删对端密文；`sync conflicts` 可查冲突副本 |
 
 ### 5.2 F1 非交互入口
 
@@ -486,11 +498,11 @@ dsai --version / --help
 | 2 | 1000 个真实文件导入成功，二次导入新增数为 0 | ✅ M2 已达成（1000 文件 24.5s / 40.8 文件每秒，二次新增 0） |
 | 3 | `ls`/`mkdir`/`mv`/`paths` 可用；`export --tree` 结构与导入时一致；`get --out` 恢复原文件名与扩展名 | ✅ M2 已达成（导出往返字节级一致） |
 | 4 | `export` / `sync push` / `model update` 三动作在 `never` 或 `--offline` 下均被拒绝并留痕；`egress_log` 有记录且不含明文 `ref` | ✅ M3 已达成（退出码 6；日志存 `HMAC(master_key, ref)` 摘要；`tests/test_egress.py` 16 项） |
-| 5 | 无模型时 `llm status` 建议准确，AI 命令不报异常不阻塞；断网环境下 `model import` 可完成安装 | 待 F6 |
-| 6 | 全量测试不回归（基线 456），新增测试 ≥ 30 | ✅ 541 passed（+85）、冒烟 63/63 |
-| 7 | README 补齐：非交互用法、导入指南、退出码表、虚拟目录、导出命名变更说明、断网安装三步、同身份双设备同步说明 | 部分：非交互/退出码/导入/虚拟目录/导出命名/出站策略已补；断网安装待 F6 |
-| 8 | 同步：两台机器同一身份交替 push/pull 五轮，条目集合与 `rev` 收敛一致，无密文被误删 | 待 F7（M3 已先把 never 档排除与撤回做进 push） |
-| 9 | `tests/smoke_cli.py` 增补非交互模式与同步拒绝路径冒烟 | ✅ M1 已达成，M3 增出站层 4 项 |
+| 5 | 无模型时 `llm status` 建议准确，AI 命令不报异常不阻塞；断网环境下 `model import` 可完成安装 | ✅ M4 已达成（`tests/test_model_package.py` 19 项：zip/目录往返、篡改拒收、路径穿越拒收、未知模型前向兼容） |
+| 6 | 全量测试不回归（基线 456），新增测试 ≥ 30 | ✅ 581 passed（+125）、冒烟 67/67 |
+| 7 | README 补齐：非交互用法、导入指南、退出码表、虚拟目录、导出命名变更说明、断网安装三步、同身份双设备同步说明 | ✅ M4 已补齐（新增「模型离线包（断网也能装）」与合并规则表） |
+| 8 | 同步：两台机器同一身份交替 push/pull 五轮，条目集合与 `rev` 收敛一致，无密文被误删 | ✅ M4 已达成（`tests/test_sync_merge.py` 21 项，五轮后逐字段一致） |
+| 9 | `tests/smoke_cli.py` 增补非交互模式与同步拒绝路径冒烟 | ✅ M1/M3/M4 累计：非交互 7 项、出站层 4 项、合并层 1 项 |
 
 ### 5.8 M3 实现说明（F5，供 v0.9 衔接）
 
@@ -501,7 +513,7 @@ dsai --version / --help
 | 强制程度 | **无凭证层**。日志 `enforced=0` 表示「放行但没有凭证」，`enforced=1` 只出现在 `open` 档 | 全档 `enforced=1`；届时历史 `enforced=0` 记录即为「当时确实没拦」的证据 |
 | 审计 | `egress_log(action, ref_digest, policy, target_id, target_type, purpose, decision, reason_code, enforced, cap_id, ts, bytes, result)`；**不存明文 ref** | 增加 `cap_id` 实际取值与吊销联动 |
 | `export` | 单条：先判定再解密（never 档连明文都不读）；批量：逐条跳过 never 并报出，全被跳过才整体拒绝（退出码 6） | 对象=外部系统时要求凭证与反再分发条款 |
-| `sync push` | never 档不上传、不进清单（清单带文件名/摘要/PII），远端历史密文撤回并记 `retracted` | 把撤回纳入墓碑体系（F7） |
+| `sync push` | never 档不上传、不进清单（清单带文件名/摘要/PII），远端历史密文撤回并记 `retracted` | M4 已定分界：never 条目**及其墓碑**都不出站（墓碑等于承认「这条存在过」） |
 | `model update` | 策略固定 `gated`；`guard(url)` 在**每次发请求前**校验域名白名单（白名单从 `MODEL_REGISTRY` 推导，不手写）；拒绝不触发镜像回退 | 下载配额、按次计费与凭证绑定 |
 
 **仍未收编的绕行（据实列出，不假装已闭合）**
@@ -511,6 +523,19 @@ dsai --version / --help
 | `get --out <路径>` 直接落盘 | 与 `export` 等价，但 `get` 同时是「本机读一眼」的入口，一并加锁会把内部端口和出站端口混为一谈 | v0.9，按 UDI 三端口拆分后再收编 |
 | `trade lease` 签发使用权凭证 | 它本来就是「有凭证才放行」的那一层的上一个环节，提前套策略会与凭证体系打架 | v0.9，与 `EgressGate` 合流 |
 | 打印到 stdout（`get` / `search` / `analyze`） | 属内部端口（人看自己的屏幕），不是出站 | 永久不加锁 |
+
+### 5.9 M4 实现说明（F6–F7）
+
+| 项 | 实际做了什么 | 留给后续的 |
+|---|---|---|
+| 合并引擎 | `dsai/core/sync_merge.py`：`plan(local_items, remote_items, local_tombs, remote_tombs, never, allow_prune, prune_refs)` 纯函数；`pick_item` / `pick_tomb` / `is_concurrent` / `canonical` 全部无副作用 | 无需扩展；新增元数据字段时只改 `META_FIELDS` |
+| push / pull 同源 | 两者都调 `plan()`，同一个 `_apply_local()` 落地。**没有**「push 本地优先、pull 远端优先」这种看似省事、实则永不收敛的写法 | — |
+| 冲突表 | `sync_conflicts(id, ref, winner_device, loser_device, loser_meta, detected_at)`，按 `(ref, loser_meta)` 去重。`--keep` 采用落败版本时 `rev+1`，否则下一次同步又判给对面 | 冲突合并 UI（v0.7 门面） |
+| 墓碑 | `sync_tombstones` 只存 `ref/deleted_at/rev/origin_device/reason`，随清单加密上传。`rm`/`Shredder` 销毁时写入（`rev = 条目 rev + 1`，删除算一次修改）；复生（更高 rev 编辑）会撤销本地墓碑 | 墓碑永久保留（体积极小）；若要收缩，需先证明所有设备都已见过 |
+| `sync gc` | 墓碑覆盖且无条目的本地密文文件在此清理。`rm` 本身是即时密码学销毁，不会留下孤儿；孤儿只出现在「别的设备删了、本机 pull 落地」的路径 | 可加定时化（automation） |
+| 离线包 | `ModelStore.export_package` / `import_package`；`MANIFEST.json` + `MANIFEST.sha256`；先落临时文件、全量校验后 `replace`；拒绝 `../` 与绝对路径；未知模型前向兼容（导入但不宣称可用） | 权重上游哈希固定（填 `MODEL_REGISTRY[*].files[*].sha256`） |
+| 修掉的旧缺陷 | `NetworkSync._insert_item` 自 M2 起漏写 `name`/`mime`/`path`，导致 pull 回来的条目「有内容、没名字、全在根目录」。M4 改为统一走 `vault.apply_meta`，并加回归测试 | — |
+| 版本号 | 仍是 `0.5.2`。M4 只补能力，不做发布；bump 与三平台二进制留给收尾里程碑 | v0.6.0 发布时统一 bump |
 
 ---
 
@@ -592,6 +617,10 @@ PyPI（`pip install dsai-os`）、winget / Homebrew、文档站（快速开始 /
 | P21 | 出站拒绝是否单独给退出码 | **给**，新增 6 = 策略拒绝。策略不许与执行出错是两类事，脚本处置不同 |
 | P22 | `egress_log` 存 `ref` 还是摘要 | **摘要**（`HMAC(master_key, ref)` 前 32 位）。§5.1 验收线要求「不含明文 ref」，比 §3.4 的字段表更严，按严的来 |
 | P23 | `never` 档是否撤回远端历史密文 | **撤回**。策略是用户自己下的判断，留着就是静默违背它；本地副本不受影响，不构成数据丢失 |
+| P24 | `rm` 是否改为「写墓碑、保留密文」 | **不改**。`rm = 不可逆销毁` 是 v0.5 起有测试守护的不变式，降级成软删除是隐私倒退。改为「销毁时写墓碑」：销毁即时，删除传播靠墓碑 |
+| P25 | 冲突副本存哪 | 存 `sync_conflicts` 表，**不**往 `items` 写 `ref.conflict.<dev>` 伪条目。伪 ref 会让 `pull` 去找不存在的密文，并破坏「ref 即内容」 |
+| P26 | 墓碑是否需要 7 天延迟删远端 | **不需要**。离线设备的保护来自墓碑传播（pull 到就删、push 被墓碑挡住），不来自那份没人会去撤回的密文；销毁后再留 7 天与用户按下的「销毁」冲突 |
+| P27 | 合并规则放哪 | 独立纯函数模块 `sync_merge.py`，push/pull/status 共用。两个方向各写一套优先级必然不收敛 |
 
 | P13 | `never` 档具体包含哪些（原 D6） | 主密钥、DID 私钥、原始 PII 明文、未脱敏健康数据；**AI 无权解除** |
 | P14 | 出站策略默认值如何定（原 D7） | 按分类默认 + AI 个案建议 + 用户可改；含 PII 或 `sensitive` 一律 `gated` 起 |

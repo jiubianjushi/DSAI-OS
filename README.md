@@ -390,14 +390,31 @@ dsai> acl check <did> <引用>              # 检查某 DID 对某数据的权�
 | **口令保护分片** | 每份分片经 PBKDF2 + AES-GCM 加密，即使 2 份泄露、无口令也无法恢复 |
 | **离线载体** | 分片输出 `.share` 文件 + PNG/SVG 二维码，可分散存放（多设备/亲友/纸质） |
 | **加密托管** | 只上传密文 + 主密钥加密的清单，网络存储方永不接触主密钥或分片 |
-| **增量同步** | `sync push` 只传远端缺失的密文；默认**不删**远端，清单写「本地 ∪ 远端」并集，远端始终保留完整备份 |
+| **合并同步** | `sync push` / `sync pull` 用**同一套**合并规则：条目按 `rev` → `updated_at` → `origin_device` 逐级定胜负；两个方向同一份规则，两端才不会来回覆盖 |
+| **删除只认墓碑** | 「本地没有」不等于「删了」——默认**永不因缺失删远端**；只有 `rm` 写的墓碑能让条目消失，并随清单传播到其他设备 |
+| **冲突不静默** | 并发改同一份元数据时，落败版本存进 `sync conflicts`，可 `--keep` 采用 / `--drop` 丢弃 |
 | **同步自恢复** | 指数退避重试 5 次 + 分块断点续传 + 版本向量冲突检测 + 回滚快照 |
-| **同身份多设备** | 两台机器写同一身份时由版本向量把关：落后的一方被明确要求先 `pull`，不静默覆盖；`sync status` 显示「写入设备」 |
-| **可迁移** | `sync pull` 在新设备重建保险箱，多设备数据一致 |
+| **同身份多设备** | 两台机器写同一身份时由版本向量把关：落后的一方被明确要求先 `pull`，不静默覆盖；`sync status` 显示「写入设备」/ 墓碑数 / 冲突数 |
+| **可迁移** | `sync pull` 在新设备重建保险箱；`name`/`mime`/`path` 等元数据一并还原 |
 
 实现见 `dsai/core/shamir.py`（分片）、`dsai/core/qrshare.py`（二维码）、
-`dsai/core/sync.py`（同步）、`dsai/core/sync_recovery.py`（同步自恢复）。
+`dsai/core/sync.py`（同步）、`dsai/core/sync_merge.py`（合并规则）、
+`dsai/core/sync_recovery.py`（同步自恢复）。
 签名密钥由主密钥确定性派生，因此「恢复主密钥 = 完整恢复身份与 DID」。
+
+**合并规则（per ref，两个方向共用）**
+
+| # | 情形 | 结果 |
+|---|---|---|
+| 1 | 有墓碑，且条目 `rev > 墓碑 rev` | 条目复生（删完又改，以编辑为准） |
+| 2 | 有墓碑，其余情形 | 移除（`墓碑 rev >= 条目 rev`） |
+| 3 | 两侧都有条目 | `rev` 大者胜 → `updated_at` 新者胜 → `origin_device` 字典序小者胜 |
+| 4 | 只在本地有 | 保留并上传 |
+| 5 | 只在远端有 | 保留，等 `pull` 取内容（不推断成删除） |
+
+> **常用节奏是 `sync pull` → `sync push`**：先追平再发布。顺序反过来时若
+> 对端已推进，`push` 会被明确阻止（退出码 1，附原因与版本向量），不会静默
+> 覆盖别人的更新。
 
 ```bash
 # 主密钥分片（3 份，任意 2 份可恢复，口令保护，输出文件 + 二维码）
@@ -406,10 +423,12 @@ dsai> key split --out ~/key-shares
 # 新设备迁移：用任意 2 份分片恢复主密钥，重建身份
 dsai> key recover ~/key-shares/share-1-of-3.share ~/key-shares/share-3-of-3.share
 
-# 网络双活：密文托管 + 增量同步 + 多设备迁移
-dsai> sync push --remote /mnt/network-drive/dsai
-dsai> sync status --remote /mnt/network-drive/dsai
-dsai> sync pull --remote /mnt/network-drive/dsai
+# 网络双活：密文托管 + 合并同步 + 多设备迁移
+dsai> sync pull --remote /mnt/network-drive/dsai   # 先追平
+dsai> sync push --remote /mnt/network-drive/dsai   # 再发布
+dsai> sync status --remote /mnt/network-drive/dsai # 含墓碑数 / 冲突数 / 写入设备
+dsai> sync conflicts                               # 查看并发元数据冲突副本
+dsai> sync gc                                      # 清理已被墓碑覆盖的本地密文
 ```
 
 > `--remote` 默认 `~/.dsai-remote`（本地目录模拟远端）；生产可对接对象存储 /
@@ -514,6 +533,37 @@ dsai> egress log 20                        # 谁、何时、以什么策略、�
 
 ---
 
+### 11. 模型离线包（断网也能装）
+
+AI 能力靠权重，而权重需要下载。想在内网、离网机器上用的做法是**独立离线包**：
+在一台有网的机器上导出，拷过去导入，全程不需要外网。
+
+```bash
+# ① 有网机器：把已就绪的模型打成离线包（zip 或目录）
+dsai> model export bge-small-zh --out dsai-models-bge.zip
+
+# ② 拷到离线机器（U 盘 / 内网共享 / Release 附件）
+
+# ③ 离线机器：导入并确认就绪（此步全程不出站）
+dsai> model import dsai-models-bge.zip
+dsai> model status bge-small-zh
+```
+
+包里两份清单：`MANIFEST.json`（机器读，逐文件 `sha256` + 大小）与
+`MANIFEST.sha256`（`sha256sum -c` 可直接复核，不必信任本工具）。
+
+> **校验发生在写入之前**：导入先把每个文件读进临时文件并核对哈希，**全部通过**
+> 才落到正式路径；半途失败只留 `.import` 临时文件，不会出现「一半新一半旧」的
+> 模型目录。包内路径一律拒绝 `../` 与绝对路径——被替换过的 zip 不能借导入写到
+> 模型目录之外。
+>
+> **诚实的边界**：`MANIFEST.sha256` 证明的是「这次拷来的字节就是导出时的字节」
+> （传输完整性），不等于「权重来自上游官方」（来源可信性）。后者要等注册表把
+> 上游哈希固定下来；`MODEL_REGISTRY` 已支持 `sha256` 字段，声明后本地与下载都会
+> 强制核对，目前尚未逐文件填写。
+
+---
+
 ## 命令参考
 
 ```
@@ -538,7 +588,10 @@ dsai> egress log 20                        # 谁、何时、以什么策略、�
   mask <引用> [输出路径]   脱敏导出（身份证/手机号/银行卡等打码）
   analyze                 深度分析（跨条目关联，可解释报告，含血缘）
   insights                个性化洞察（主动建议，可回源）
-  model update/status/list  本地模型管理（随版本更新下发，随数据量解锁）
+  model update               按当前能力阶梯补齐模型（联网，过出站闸门）
+  model list/status          模型清单与就绪状态
+  model export <名称...> --out <zip|目录> [--force]  打离线包（本地 IO，不出站）
+  model import <zip|目录> [--force]  导离线包（sha256 校验后安装，全程不出站）
   llm status              本地 LLM 后端状态（神经/规则兜底）
   stats                   数据资产统计
 
@@ -565,9 +618,11 @@ dsai> egress log 20                        # 谁、何时、以什么策略、�
 网络双活与密钥分片
   key split [--out 目录]        主密钥分片（2/3 门限，口令保护，文件+二维码）
   key recover <分片1> <分片2>   用任意 2 份分片恢复主密钥并重建身份
-  sync push [--remote 路径] [--prune]  增量上传密文 + 加密清单（自愈：退避重试 + 分块续传 + 冲突检测 + 回滚；默认不删远端，--prune 才清理）
-  sync pull [--remote 路径]     从远端重建保险箱（新设备迁移，分块续传）
-  sync status [--remote 路径]   对比本地与远端（ahead/behind + 版本向量 + 写入设备）
+  sync push [--remote 路径] [--prune]  合并同步：上传密文 + 加密清单（退避重试 + 分块续传 + 版本向量 + 回滚；只由墓碑删远端）
+  sync pull [--remote 路径]     合并拉取（远端更新覆盖本地、本地更新保留、墓碑落地删除）
+  sync status [--remote 路径]   对比本地与远端（ahead/behind + 版本向量 + 写入设备 + 墓碑 + 冲突）
+  sync conflicts [--keep ID|--drop ID]  查看/处理并发元数据冲突副本
+  sync gc                       清理已被墓碑覆盖的本地密文文件
 
 自愈（规则化自主执行，中低风险自动、高风险授权）
   heal check               存储一致性自检（孤儿密文/孤儿索引/长度漂移）
@@ -617,7 +672,7 @@ dsai> egress log 20                        # 谁、何时、以什么策略、�
 │   └── identity.json        # 加密身份（DID + Ed25519 私钥加密存储）
 ├── .meta/
 │   ├── vault.enc            # 保险箱元数据（加密）
-│   ├── index.db             # SQLite 索引（明文元数据：ref/分类/标签/摘要/访问计数/PII 类型/名称/类型/目录/出站策略；含 egress_log 审计表）
+│   ├── index.db             # SQLite 索引（明文元数据：ref/分类/标签/摘要/访问计数/PII 类型/名称/类型/目录/出站策略/版本三列；含 egress_log 审计表、sync_tombstones 墓碑、sync_conflicts 冲突副本）
 │   ├── acl.json             # 本地权限分级 ACL（所有者私有策略）
 │   ├── revocations.json     # 已撤销凭证注册表
 │   └── usage.json           # 凭证使用次数计数（lease 限次）
@@ -734,7 +789,7 @@ v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
 > `./venv/Scripts/python.exe -m pytest -q`。后端可用性探测用 `importlib.util.find_spec`（只查模块规格、不加载原生 DLL），因此 onnxruntime / llama.cpp 未安装或 DLL 异常时不会拖垮测试进程——探测与加载分离，真正的 DLL 加载推迟到模型实际使用时。若在同一会话反复运行导致 pytest 旧临时目录累积、被环境安全策略拦截（表现为收尾 EXIT=1 但测试全绿），可加 `--basetemp=<空目录>` 把临时目录固定到项目内（已 gitignore）。
 
 **Q: 如何快速验收六阶段全套能力？**
-> 运行 `./venv/Scripts/python.exe tests/smoke_cli.py`（独立脚本，不进 pytest 套件）。它在隔离临时目录里复用生产初始化路径，逐条跑种子期→成长期→成熟期→自愈期→交易期→消亡期共 40 条代表性 CLI 命令，覆盖交易全闭环与消亡期归档守卫/归档→恢复闭环，逐条打印 PASS/FAIL 并汇总。当前 40/40 全通过。
+> 运行 `./venv/Scripts/python.exe tests/smoke_cli.py`（独立脚本，不进 pytest 套件）。它在隔离临时目录里复用生产初始化路径，逐条跑种子期→成长期→成熟期→自愈期→交易期→消亡期共 67 条代表性 CLI 命令，覆盖交易全闭环、消亡期归档守卫/归档→恢复闭环、非交互退出码与墓碑跨设备传播，逐条打印 PASS/FAIL 并汇总。当前 67/67 全通过。
 
 ---
 

@@ -275,6 +275,10 @@ def main():
                  with_password=False)
         run_proc("--offline 挡 model update",
                  ["--json", "--offline", "model", "update"], 6)
+        run_proc("--json sync conflicts", ["--json", "sync", "conflicts"], 0)
+        run_proc("--json sync gc", ["--json", "sync", "gc"], 0)
+        run_proc("model import 缺包",
+                 ["--json", "model", "import", str(tmp / "nope.zip")], 3)
 
         # 同身份双设备：第二台设备未追平前 push 必须被拒（v0.5.2 止血）
         try:
@@ -306,6 +310,34 @@ def main():
         except Exception as e:
             results.append(("FAIL", "同步拒绝", "跨设备 push 被拒", f"{type(e).__name__}: {e}"))
             print(f"[FAIL] 同步拒绝     跨设备 push 被拒           {type(e).__name__}: {e}")
+
+        # ---- 合并层：墓碑跨设备传播（v0.6.0 F7）----
+        try:
+            from dsai.core.sync import NetworkSync as _NS2, FilesystemRemoteStore as _FS2
+            from dsai.core.sync_recovery import ResilientSync as _RS2
+            from dsai.core.vault import DataVault as _V2
+            from dsai.extinction import Shredder as _Shredder
+
+            key2 = ident.get_master_key()
+            rem2 = _FS2(tmp / "merge-remote")
+            va2 = _V2(tmp / "merge-a", key2)
+            vb2 = _V2(tmp / "merge-b", key2)
+            ref2 = _UDI(va2).create(_Packet(schema="note", payload=b"merge-0"))
+            _RS2(_NS2(va2, rem2, key2)).push_resilient()
+            _RS2(_NS2(vb2, rem2, key2)).pull_resilient(tmp / "merge-b")
+            _Shredder(va2).destroy(ref2, authorized=True, reason="smoke")
+            _RS2(_NS2(va2, rem2, key2)).push_resilient()
+            _RS2(_NS2(vb2, rem2, key2)).pull_resilient(tmp / "merge-b")
+            ok = (vb2.stats()["total_items"] == 0
+                  and ref2 in vb2.list_tombstones())
+            results.append(("PASS" if ok else "FAIL", "合并层", "墓碑跨设备传播",
+                            "" if ok else f"items={vb2.stats()['total_items']} "
+                                          f"tomb={ref2 in vb2.list_tombstones()}"))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'合并层':12} {'墓碑跨设备传播':32}")
+        except Exception as e:
+            results.append(("FAIL", "合并层", "墓碑跨设备传播",
+                            f"{type(e).__name__}: {e}"))
+            print(f"[FAIL] 合并层       墓碑跨设备传播             {type(e).__name__}: {e}")
 
         # ---- 汇总 ----
         print("\n" + "=" * 90)

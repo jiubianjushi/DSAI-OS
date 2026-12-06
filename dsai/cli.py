@@ -19,12 +19,13 @@ from dsai.cli_contract import (
     json_envelope_ok,
     not_found,
     parse_global,
+    partial_error,
     policy_denied,
     usage_error,
 )
 
 from dsai.core.identity import SovereignIdentity
-from dsai.core.vault import DataVault
+from dsai.core.vault import DataVault, now_ts
 from dsai.core.udi import UDI, UDIPacket
 from dsai.core.acl import LocalACL
 from dsai.core.security_assess import SecurityAssessor
@@ -531,11 +532,14 @@ class DSAIOS:
   acl grant/revoke/list/check  权限分级管理（谁可读/可写）
   cap issue/verify/revoke      授权凭证（签发/校验/撤销，共享不失去主权）
   key split/recover            主密钥分片（2/3 门限，口令保护，文件+二维码）
-  sync push/pull/status        网络双活（密文托管，自愈同步：退避重试/分块续传/冲突检测/回滚，默认不删远端）
+  sync push/pull/status        网络双活（密文托管，合并同步：rev/墓碑判胜负，先 pull 再 push）
+  sync conflicts/gc            并发元数据冲突副本 / 清理已墓碑的本地密文
   heal check/run/log/rollback  自愈（一致性自检/规则化自主执行/留痕/回滚）
   trade price/review/lease/anonymize/revoke/leases  交易（授权凭证/脱敏副本/定价/合规审查）
   oblivion scan/mark/destroy/tombstones  消亡（冷数据识别/不可逆销毁/删除审计，遗忘权）
   model update/status/list   本地模型管理（随版本更新下发，随数据量解锁）
+  model export <名称...> --out <zip|目录> [--force]   打离线包（不出站）
+  model import <zip|目录> [--force]                  导离线包（sha256 校验后安装）
   llm status                   本地 LLM 能力阶梯状态（随数据量自动解锁）
   analyze                      深度分析（跨条目关联，可解释报告，含血缘）
   insights                     个性化洞察（主动建议，可回源）
@@ -1810,6 +1814,10 @@ key 用法（主密钥分片 — 2/3 门限，防单点丢失）：
             return self._sync_pull(cmd[2:])
         elif sub == "status":
             return self._sync_status(cmd[2:])
+        elif sub == "conflicts":
+            return self._sync_conflicts(cmd[2:])
+        elif sub == "gc":
+            return self._sync_gc(cmd[2:])
         self._sync_help()
         return {"usage": True}
 
@@ -1818,14 +1826,22 @@ key 用法（主密钥分片 — 2/3 门限，防单点丢失）：
         print("""
 sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地）：
   sync push [--remote 路径] [--prune]
-                              增量上传密文 + 加密清单（自愈：指数退避重试 + 分块续传 + 冲突检测 + 回滚快照）
+                              合并同步：上传密文 + 加密清单（自愈：指数退避 + 分块续传 + 版本向量 + 回滚快照）
                               --prune：允许删除远端独有条目（默认保留，无墓碑时不做推断）
-  sync pull [--remote 路径]   从远端下载密文并重建保险箱（新设备迁移，分块续传）
-  sync status [--remote 路径] 对比本地与远端（ahead/behind + 版本向量 + 写入设备）
+  sync pull [--remote 路径]   合并拉取：远端更新覆盖本地、本地更新保留、墓碑落地删除
+  sync status [--remote 路径] 对比本地与远端（ahead/behind + 版本向量 + 设备 + 墓碑 + 冲突）
+  sync conflicts [--keep ID | --drop ID]   查看/处理并发元数据冲突副本
+  sync gc                     清理已被墓碑覆盖的本地密文文件
 默认远端：~/.dsai-remote（本地目录模拟，可换对象存储/WebDAV 实现）
 
-同一身份多设备：两台机器写同一保险箱时，后写者若落后会被告知先 pull 追平，
-不会静默覆盖。各设备身份见 status 的「写入设备」一行。
+合并规则（per ref，两个方向同一套）：
+  1) 有墓碑且条目 rev > 墓碑 rev  → 条目复生（删完又改，以编辑为准）
+  2) 有墓碑，其余情形             → 移除（墓碑是删除的唯一权威）
+  3) rev 大者胜 → updated_at 新者胜 → origin_device 字典序小者胜
+  4) 三级都相同但元数据不同       → 落败版本进 sync conflicts，不静默丢弃
+
+同一身份多设备：交替使用时按 sync pull → sync push 顺序（先追平再发布）。
+后写者若落后会被明确阻止，不会静默覆盖。各设备身份见 status 的「写入设备」。
     """)
 
     def _remote_store(self, args):
@@ -1904,6 +1920,16 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             print(f"   ⚠️  保留 {len(r['pending_prune'])} 条远端独有条目（未删除）")
             print("      无墓碑时无法区分「本地已删」与「本地从未有过」，"
                   "确认要清理请 `sync push --prune`")
+        if r.get("tombstones"):
+            print(f"   🪦 墓碑: {r['tombstones']} 条（删除已随清单传播）")
+        if r.get("resurrected"):
+            print(f"   ↩️  {len(r['resurrected'])} 条在删除后又被编辑，已复生")
+        if r.get("local_deleted"):
+            print(f"   🗑️  按远端墓碑移除本地索引 {len(r['local_deleted'])} 条"
+                  f"（`sync gc` 清理密文文件）")
+        if r.get("conflicts"):
+            print(f"   ⚠️  {len(r['conflicts'])} 条元数据冲突已存副本"
+                  f"（sync conflicts 查看处理）")
         return r
 
     def _sync_status(self, args):
@@ -1932,6 +1958,12 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         if s["behind"]:
             print(f"   远端独有: {len(s['behind'])} 条（pull 可拉平，"
                   f"push --prune 才会删除）")
+        if s.get("tombstones"):
+            print(f"   墓碑: {s['tombstones']} 条（删除的跨设备权威，"
+                  f"不会因对端缺失而复活）")
+        if s.get("conflicts"):
+            print(f"   ⚠️  元数据冲突副本: {s['conflicts']} 条"
+                  f"（sync conflicts 查看；--keep/--drop 处理）")
         blocked = s.get("egress_blocked") or []
         if blocked:
             line = f"   出站策略: 🔒 {len(blocked)} 条 never 档不出本机"
@@ -1950,6 +1982,13 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         ))
         try:
             new_vault = sync.pull_resilient(self.identity.data_dir)
+        except RuntimeError as e:
+            if "no manifest" in str(e):
+                raise not_found(
+                    "远端还没有清单（这个远端从未被推送过）",
+                    hint="在本机先 `sync push` 建立清单；新设备迁移则确认 --remote 指向正确",
+                )
+            raise CliError(f"拉取失败: {e}")
         except Exception as e:
             raise CliError(f"拉取失败: {e}")
 
@@ -1961,6 +2000,88 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         print("\n✅ 已从远端拉取并重建保险箱")
         print(f"   条目数: {total}")
         return {"total_items": total}
+
+
+    def _sync_conflicts(self, args):
+        """并发元数据冲突：查看 + 采用落败版本 / 丢弃副本。"""
+        action, cid = None, None
+        i = 0
+        while i < len(args):
+            if args[i] in ("--keep", "--drop") and i + 1 < len(args):
+                action = args[i][2:]
+                try:
+                    cid = int(args[i + 1])
+                except ValueError:
+                    raise usage_error(f"--{action} 需要一个数字 ID")
+                i += 2
+            else:
+                raise usage_error(f"未知参数: {args[i]}")
+
+        if action == "keep":
+            rows = {r["id"]: r for r in self.vault.list_conflicts()}
+            if cid not in rows:
+                raise not_found(f"冲突副本不存在: {cid}")
+            meta = dict(rows[cid]["loser_meta"])
+            current = self.vault.get_meta(meta.get("ref") or "") or {}
+            # 采用落败版本 = 一次新的本地编辑，rev 必须超过双方，否则下一次
+            # 同步又会把它判给对面
+            meta["rev"] = max(int(current.get("rev") or 0),
+                              int(meta.get("rev") or 0)) + 1
+            meta["updated_at"] = now_ts()
+            meta["origin_device"] = self.vault.device_id
+            self.vault.apply_meta(meta)
+            self.vault.drop_conflict(cid)
+            print(f"✅ 已采用冲突副本 {cid} 的版本（rev={meta['rev']}，"
+                  f"下次 push 生效）")
+            return {"action": "keep", "id": cid, "rev": meta["rev"]}
+
+        if action == "drop":
+            if not self.vault.drop_conflict(cid):
+                raise not_found(f"冲突副本不存在: {cid}")
+            print(f"✅ 已丢弃冲突副本 {cid}（保留当前版本）")
+            return {"action": "drop", "id": cid}
+
+        rows = self.vault.list_conflicts()
+        if not rows:
+            print("\n没有未处理的元数据冲突副本。")
+            return {"count": 0, "conflicts": []}
+
+        print(f"\n⚠️  {len(rows)} 条元数据冲突副本（落败版本，未丢弃）")
+        for r in rows:
+            loser = r["loser_meta"]
+            print(f"   #{r['id']} {r['ref'][:16]}… 落败设备 "
+                  f"{(r['loser_device'] or '(未知)')[:12]}…  "
+                  f"path={loser.get('path')} name={loser.get('name') or '-'} "
+                  f"policy={loser.get('egress_policy')} rev={loser.get('rev')}")
+        print("   处理: sync conflicts --keep <ID>（采用该版本）"
+              " / --drop <ID>（保留当前版本）")
+        return {"count": len(rows), "conflicts": rows}
+
+
+    def _sync_gc(self, args):
+        """清理已被墓碑覆盖、但密文仍留着的本地文件。
+
+        墓碑落地的删除只摘索引不擦密文（数据本来就有另一份，没必要在
+        pull 时长时间做密码学擦除）。这里统一收尾，让「删了」在磁盘上也
+        看得见——留着孤立的密文文件不算泄露，但会让「删干净了没有」说不清。
+        """
+        if args:
+            raise usage_error("用法: sync gc")
+        tombs = self.vault.list_tombstones()
+        live = {it["ref"] for it in self.vault.query()}
+        removed, freed = [], 0
+        for ref in sorted(tombs):
+            if ref in live:
+                continue
+            path = self.vault.raw_dir / ref[:2] / ref[2:]
+            if path.is_file():
+                freed += path.stat().st_size
+                path.unlink()
+                removed.append(ref)
+
+        print(f"\n🧹 已清理 {len(removed)} 个孤儿密文文件"
+              f"（释放 {self._format_size(freed)}）")
+        return {"removed": len(removed), "refs": removed, "freed": freed}
 
 
     def _cmd_search(self, cmd):
@@ -1983,11 +2104,15 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
 
 
     def _cmd_model(self, cmd):
-        """本地模型管理：model list/status/update（能力随版本更新下发，非用户自选）"""
-        if len(cmd) < 2 or cmd[1] not in ("list", "status", "update"):
+        """本地模型管理：model list/status/update/import/export。"""
+        if len(cmd) < 2 or cmd[1] not in ("list", "status", "update",
+                                          "import", "export"):
             print("用法: model list | model status [名称] | model update")
+            print("      model export <名称...> --out <zip|目录> [--force]")
+            print("      model import <zip|目录> [--force]")
             print("说明: AI 能力随数据量自动解锁，模型权重随版本更新下发（非用户自选）。")
-            print("      model update 按当前能力阶梯补齐所需模型（离线预装/升级用）。")
+            print("      model update 按当前能力阶梯补齐所需模型（需联网）。")
+            print("      model import/export 走离线包：全程不出站，断网可完成安装。")
             return
 
         store = ModelStore()
@@ -2011,6 +2136,12 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             print(f"  已就绪: {', '.join(st['present']) or '(无)'}")
             print(f"  缺失:   {', '.join(st['missing']) or '(无)'}")
             return {"name": name, **st}
+
+        if sub == "export":
+            return self._model_export(store, cmd[2:])
+
+        if sub == "import":
+            return self._model_import(store, cmd[2:])
 
         # update：按当前能力阶梯补齐所需模型
         decision = self.gate.judge(
@@ -2106,6 +2237,94 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
                 result["failed"].extend(res["failed"])
         print("完成。")
         return result
+
+    def _model_export(self, store, args):
+        """model export <名称...> --out <zip|目录> [--force]
+
+        打包是本地读写，**不是出站动作**：权重是公开产物，拷给别人不属于
+        「把用户数据递出去」，所以不过 ``EgressGate``，也不写 ``egress_log``。
+        """
+        names, out, force = [], None, False
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--out" and i + 1 < len(args):
+                out = args[i + 1]; i += 2
+            elif a == "--force":
+                force = True; i += 1
+            elif a.startswith("--"):
+                raise usage_error(f"未知参数: {a}")
+            else:
+                names.append(a); i += 1
+
+        if not names or not out:
+            raise usage_error("用法: model export <名称...> --out <zip|目录> [--force]")
+
+        try:
+            r = store.export_package(names, out, overwrite=force)
+        except KeyError as e:
+            raise not_found(str(e))
+        except FileExistsError as e:
+            raise usage_error(str(e))
+        except ValueError as e:
+            raise CliError(str(e), hint="先让模型在本机就绪（model update 或导入已有包）")
+        except OSError as e:
+            raise CliError(f"打包失败: {e}")
+
+        print(f"\n📦 离线包已生成: {r['out']}（{r['kind']}）")
+        for name, info in r["models"].items():
+            print(f"   {name}: {info['files']} 个文件 / "
+                  f"{self._format_size(info['bytes'])}")
+        print(f"   合计: {self._format_size(r['total_bytes'])}")
+        print("   清单: MANIFEST.sha256（可用 sha256sum -c 独立复核）")
+        return r
+
+    def _model_import(self, store, args):
+        """model import <zip|目录> [--force]
+
+        导包同样不出站：校验 ``MANIFEST.sha256`` 后落到本地模型目录。全部
+        文件校验通过才写入正式路径，半途失败不会留下半新半旧的模型目录。
+        """
+        path, force = None, False
+        for a in args:
+            if a == "--force":
+                force = True
+            elif a.startswith("--"):
+                raise usage_error(f"未知参数: {a}")
+            elif path is None:
+                path = a
+            else:
+                raise usage_error("model import 只接受一个包路径")
+
+        if not path:
+            raise usage_error("用法: model import <zip|目录> [--force]")
+
+        try:
+            r = store.import_package(path, force=force)
+        except FileNotFoundError as e:
+            raise not_found(str(e))
+        except ValueError as e:
+            raise CliError(f"离线包不可用: {e}",
+                           hint="确认包完整、未被改动；损坏的包一律拒绝")
+        except OSError as e:
+            raise CliError(f"导入失败: {e}")
+
+        print(f"\n📥 已从 {r['source']} 导入")
+        print(f"   写入: {len(r['written'])} 个文件   跳过（已一致）: "
+              f"{len(r['skipped'])} 个")
+        for name, st in r["models"].items():
+            mark = "✅ 就绪" if st["ready"] else f"❌ 仍缺 {', '.join(st['missing'])}"
+            print(f"   {name}: {mark}")
+        if r["unknown"]:
+            print(f"   ⚠️  包内有本版不认识的模型: {', '.join(r['unknown'])}"
+                  f"（已导入，当前版本用不上）")
+        if any(not st["ready"] for st in r["models"].values()):
+            # 导入「成功」但模型仍不可用，不能给调用方一个干净的 0
+            raise partial_error(
+                "部分模型导入后仍未就绪",
+                hint="包内文件不全：换完整包，或在该模型上重跑 model update",
+            )
+        return r
 
 
     def _cmd_llm(self, cmd):

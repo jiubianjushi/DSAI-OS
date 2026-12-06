@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from dsai.core.self_heal import RISK_LOW, RISK_HIGH
+from dsai.core import sync_merge
 from dsai.core.sync import NetworkSync, MANIFEST_KEY
 from dsai.core.vault import DataVault
 
@@ -230,19 +231,11 @@ class ResilientSync:
         self.sleep_fn = sleep_fn
         self.store = ChunkedStore(self.remote, chunk_size=chunk_size,
                                   sleep_fn=sleep_fn)
-        self.device_id = device_id or self._load_or_create_device_id()
+        self.device_id = device_id or self.vault.device_id
         self._vv = self._load_vv()
         self._ensure_log_table()
 
     # ---- 设备标识 + 版本向量持久化 ----
-    def _load_or_create_device_id(self) -> str:
-        path = self.vault.data_dir / ".sync_device_id"
-        if path.is_file():
-            return path.read_text().strip()
-        did = secrets.token_hex(16)
-        path.write_text(did)
-        return did
-
     def _load_vv(self) -> Dict[str, int]:
         path = self.vault.data_dir / ".sync_vv"
         if path.is_file():
@@ -292,12 +285,16 @@ class ResilientSync:
         conn.close()
         return action_id
 
-    # ---- manifest（注入版本向量） ----
-    def _build_manifest(self) -> dict:
-        manifest = self.sync._build_manifest()
+    # ---- manifest（注入版本向量与设备标识） ----
+    def _manifest_with_vv(self, plan_result: dict) -> dict:
+        manifest = self.sync._manifest(plan_result)
         manifest["vv"] = dict(self._vv)
         manifest["device_id"] = self.device_id
         return manifest
+
+    def _build_manifest(self) -> dict:
+        """本地视角清单（含 vv），不读远端。保留给自检与旧调用。"""
+        return self._manifest_with_vv(self._plan())
 
     def _read_manifest_raw(self) -> Optional[bytes]:
         """读远端清单密文（分块优先，回退整块以兼容旧 NetworkSync 写入）。"""
@@ -316,21 +313,30 @@ class ResilientSync:
         m = self._remote_manifest()
         return (m or {}).get("vv", {})
 
+    def _plan(self, allow_prune: bool = False, prune_refs=()) -> dict:
+        """合并方案。与 NetworkSync 同一套规则，只是远端清单走分块读取。"""
+        local_items = {it["ref"]: it for it in self.vault.query()}
+        remote_items, remote_tombs = NetworkSync._state_from(
+            self._remote_manifest())
+        return sync_merge.plan(
+            local_items, remote_items, self.vault.list_tombstones(),
+            remote_tombs, never=self.sync._never_of(self.vault),
+            allow_prune=allow_prune, prune_refs=prune_refs,
+        )
+
     # ---- push：自恢复增量同步 ----
     def push_resilient(self, allow_prune: bool = False,
                        prune_refs=None) -> dict:
-        """带自恢复的增量同步。
+        """带自恢复的合并同步。
 
-        流程：版本向量冲突检测 → 合并远端版本向量 → 回滚快照 → 分块上传
-        → 删除（仅 ``allow_prune``）→ 版本向量推进。
+        流程：版本向量冲突检测 → 合并远端版本向量 → 回滚快照 → 合并计划
+        → 分块上传/删除 → 本地落地 → 版本向量推进。
 
         远端存在本地未见的更新（``stale``）或并发冲突（``conflict``）时
-        **不自动覆盖**，返回 ``{blocked: True, ...}``（高风险，须用户授权）。
+        **不自动覆盖**，返回 ``{blocked: True, ...}``（须用户先 pull）。
 
-        删除门禁（v0.5.2）：``allow_prune=False`` 时**永不删除远端密文**，
-        远端独有的条目只计入 ``pending_prune`` 报告。原因是没有墓碑就无法
-        区分「本地删了」与「本地从未有过」，任何推断都可能替用户删掉另一台
-        设备唯一的备份。墓碑要到 v0.6.0（F7）才有。
+        删除门禁：只有墓碑能删远端密文；``allow_prune`` 是显式镜像覆盖，
+        ``prune_refs`` 是消亡期精确补充。三者都不是「本地没有就删」。
         """
         remote_vv = self._remote_vv()
         status = vv_status(self._vv, remote_vv)
@@ -377,7 +383,7 @@ class ResilientSync:
             self._record(
                 RULE_SYNC_PRUNE, "远端独有条目保留", RISK_LOW,
                 f"未删除远端独有条目 {len(result['pending_prune'])} 条"
-                f"（无法判定是否已删除，需 --prune 显式清理）",
+                f"（无墓碑无法判定是否已删除，需 --prune 显式清理）",
                 affected=result["pending_prune"],
             )
 
@@ -386,7 +392,7 @@ class ResilientSync:
 
     def _refs(self) -> tuple:
         """(本地 refs, 远端 refs)。"""
-        local_refs = {it["ref"] for it in self.sync._build_manifest()["items"]}
+        local_refs = {it["ref"] for it in self.vault.query()}
         remote_refs = {
             it["ref"] for it in (self._remote_manifest() or {}).get("items", [])
         }
@@ -402,54 +408,23 @@ class ResilientSync:
 
     def _push_impl(self, allow_prune: bool = False,
                    prune_refs=None) -> dict:
-        manifest = self._build_manifest()
-        local_refs = {it["ref"] for it in manifest["items"]}
-        remote_manifest = self._remote_manifest() or {}
-        remote_refs = {it["ref"] for it in remote_manifest.get("items", [])}
+        plan_result = self._plan(allow_prune=allow_prune,
+                                 prune_refs=prune_refs or ())
 
-        to_upload = sorted(local_refs - remote_refs)
-        for ref in to_upload:
+        for ref in plan_result["upload"]:
             local_path = self.vault.raw_dir / ref[:2] / ref[2:]
             if not local_path.is_file():
                 raise RuntimeError(f"local ciphertext missing: {ref}")
             self.store.upload(self.sync._data_key(ref), local_path.read_bytes())
-
-        remote_only = sorted(remote_refs - local_refs)
-        prune_set = set(prune_refs or ())
-        if allow_prune:
-            to_delete = remote_only
-        else:
-            to_delete = [r for r in remote_only if r in prune_set]
-        for ref in to_delete:
+        for ref in plan_result["remote_delete"]:
             self.store.delete(self.sync._data_key(ref))
 
-        deleted_set = set(to_delete)
-        kept = [r for r in remote_only if r not in deleted_set]
-        if kept:
-            # 只留密文不留索引等于没留：pull 按清单遍历，清单里没有就恢复不回来。
-            # 因此把远端独有条目原样并入清单，让远端保持「本地 ∪ 远端」的完整备份。
-            keep = set(kept)
-            remote_items = {it["ref"]: it for it in remote_manifest.get("items", [])}
-            manifest["items"] = list(manifest["items"]) + [
-                remote_items[r] for r in kept if r in remote_items
-            ]
-            remote_emb = {e["ref"]: e for e in remote_manifest.get("embeddings", [])}
-            manifest["embeddings"] = list(manifest.get("embeddings", [])) + [
-                remote_emb[r] for r in kept if r in remote_emb
-            ]
-        else:
-            keep = set()
-
-        self.store.upload(MANIFEST_KEY, self.sync._encrypt_manifest(manifest))
-
-        return {
-            "uploaded": to_upload,
-            "deleted": to_delete,
-            "pending_prune": kept,
-            "kept": sorted(keep),
-            "unchanged": sorted((local_refs & remote_refs) | keep),
-            "total": len(local_refs),
-        }
+        self.sync._apply_local(self.vault, plan_result)
+        self.store.upload(
+            MANIFEST_KEY,
+            self.sync._encrypt_manifest(self._manifest_with_vv(plan_result)),
+        )
+        return self.sync._report(plan_result)
 
     def _restore_manifest(self, snapshot: Optional[bytes]) -> None:
         if snapshot is None:
@@ -457,71 +432,59 @@ class ResilientSync:
         else:
             self.store.upload(MANIFEST_KEY, snapshot)
 
-    # ---- pull：自恢复迁移重建 ----
+    # ---- pull：自恢复合并拉取 ----
     def pull_resilient(self, target_data_dir) -> DataVault:
-        """带自恢复的迁移重建：分块下载 + 重试，并合并远端版本向量。"""
+        """带自恢复的合并拉取：分块下载 + 重试，并合并远端版本向量。"""
         manifest = self._remote_manifest()
         if manifest is None:
             raise RuntimeError("remote has no manifest (nothing to pull)")
 
-        target = DataVault(Path(target_data_dir), self.master_key)
-
-        for item in manifest.get("items", []):
-            ref = item["ref"]
-            local_path = target.raw_dir / ref[:2] / ref[2:]
-            if not local_path.is_file():
-                ciphertext = self.store.download(self.sync._data_key(ref))
-                if ciphertext is None:
-                    raise RuntimeError(f"remote ciphertext missing: {ref}")
-                local_path.parent.mkdir(parents=True, exist_ok=True)
-                local_path.write_bytes(ciphertext)
-            self.sync._insert_item(target, item)
-
-        for emb in manifest.get("embeddings", []):
-            self.sync._insert_embedding(target, emb)
+        target = self.sync.pull(target_data_dir, get=self.store.download,
+                                manifest=manifest)
 
         # 目标目录写入稳定 device_id + 合并远端版本向量（重建后自洽：
         # 基于 target 的新同步实例不再是 stale，可直接 push）
         did_path = target.data_dir / ".sync_device_id"
         if not did_path.is_file():
-            did_path.write_text(secrets.token_hex(16))
+            did_path.write_text(secrets.token_hex(16), encoding="utf-8")
         target_vv_path = target.data_dir / ".sync_vv"
         existing = {}
         if target_vv_path.is_file():
             try:
-                existing = json.loads(target_vv_path.read_text())
+                existing = json.loads(target_vv_path.read_text(encoding="utf-8"))
             except (ValueError, TypeError):
                 existing = {}
         remote_vv = manifest.get("vv", {})
         merged_vv = _vv_merge(existing, remote_vv)
-        target_vv_path.write_text(json.dumps(merged_vv))
+        target_vv_path.write_text(json.dumps(merged_vv), encoding="utf-8")
 
         # 若 target 就是当前实例的 vault 目录，同步内存版本向量，保持实例自洽
         # （否则复用同一实例继续 push 会用过期的 vv，误判 stale/conflict）
         if Path(target_data_dir).resolve() == self.vault.data_dir.resolve():
             self._vv = merged_vv
+            self.vault = target
         return target
 
-    # ---- status：含版本向量状态 ----
+    # ---- status：含版本向量 / 墓碑 / 冲突 ----
     def status(self) -> dict:
-        never = set(self.sync.never_refs())
-        manifest = self._build_manifest()
-        local_refs = {it["ref"] for it in manifest["items"]}
-        remote_manifest = self._remote_manifest()
-        remote_refs = {
-            it["ref"] for it in (remote_manifest or {}).get("items", [])
-        }
-        remote_vv = (remote_manifest or {}).get("vv", {})
-        remote_device = (remote_manifest or {}).get("device_id")
+        plan_result = self._plan()
+        local_items = {it["ref"]: it for it in self.vault.query()}
+        remote_manifest = self._remote_manifest() or {}
+        remote_items, _ = NetworkSync._state_from(remote_manifest)
+        remote_vv = remote_manifest.get("vv", {})
+        remote_device = remote_manifest.get("device_id")
+        live_conflicts = len(self.vault.list_conflicts())
         return {
-            # 计数含 never 档（本机确实有这么多条目），但 ahead/behind 不含
-            "local_count": len(local_refs) + len(never),
-            "remote_count": len(remote_refs),
-            "ahead": sorted(local_refs - remote_refs),
-            "behind": sorted(remote_refs - local_refs),
-            "synced": sorted(local_refs & remote_refs),
-            "egress_blocked": sorted(never),
-            "remote_has_never": sorted(never & remote_refs),
+            "local_count": len(local_items),
+            "remote_count": len(remote_items),
+            "ahead": plan_result["upload"],
+            "behind": plan_result["kept"],
+            "synced": [r for r in plan_result["items"]
+                       if r in local_items and r in remote_items],
+            "egress_blocked": plan_result["egress_blocked"],
+            "remote_has_never": plan_result["egress_retracted"],
+            "tombstones": len(plan_result["tombstones"]),
+            "conflicts": live_conflicts,
             "vv_status": vv_status(self._vv, remote_vv),
             "local_vv": dict(self._vv),
             "remote_vv": dict(remote_vv),
