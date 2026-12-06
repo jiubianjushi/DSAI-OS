@@ -34,8 +34,9 @@ from dsai.trading.lease import LeaseManager, PURPOSES
 from dsai.trading.anonymize import Anonymizer
 from dsai.trading.pricing import PricingAssistant
 from dsai.trading.compliance import ComplianceReviewer
-from dsai.trading.market import Listing, Order, MarketPlatform
+from dsai.trading.market import Order, MarketPlatform
 from dsai.trading.federated import LinearModel, FedClient, FedServer
+from dsai.trading.broker import TradeBroker
 from dsai.ai.llm import LocalLLM
 from dsai.ai.embedding import LocalEmbedder
 from dsai.ai.model_store import ModelStore
@@ -1388,6 +1389,8 @@ heal 用法（自愈期 — 规则化自主执行，中低风险自动、高风�
             self._trade_leases()
         elif sub == "market":
             self._trade_market(cmd[2:])
+        elif sub == "broker":
+            self._trade_broker_demo(cmd[2:])
         elif sub == "fed":
             self._trade_fed(cmd[2:])
         else:
@@ -1404,8 +1407,10 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
   trade anonymize <引用>                  生成脱敏副本（附可逆性证明报告）
   trade revoke <凭证ID>                   撤销使用权凭证
   trade leases                            查看活跃 lease
-  trade market demo                       数据市场撮合演示（零知识托管）
-  trade fed demo                          联邦学习演示（FedAvg，数据不出本地）
+  trade market demo                       数据市场撮合演示（零知识托管，走 TradeBroker 闭环）
+  trade broker demo [--type lease|copy]   交易编排器演示（合规→挂牌→撮合→清算→交付全闭环）
+     [--purpose 用途] [--ttl 小时] [--limit 次数]
+  trade fed demo                          联邦学习演示（FedAvg + 联合建模授权校验）
 用途（--purpose）：analysis（分析）/ modeling（建模）/ training（训练）
     """)
 
@@ -1560,69 +1565,125 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
             if rec.get("consideration"):
                 print(f"      对价={rec['consideration']['amount']} 钻")
 
-    def _trade_market(self, args):
-        """数据市场撮合演示（中心化撮合，零知识托管）。"""
+    def _broker(self):
+        """构造 TradeBroker（lease 凭证持久化到 .meta，与 trade lease/revoke/leases 共享）。"""
+        lm = LeaseManager(
+            self.identity,
+            revocation_path=self.identity.data_dir / ".meta" / "revocations.json",
+            usage_path=self.identity.data_dir / ".meta" / "usage.json",
+            ledger_path=self.identity.data_dir / ".meta" / "leases.json",
+        )
+        return TradeBroker(self.vault, self.identity, lease_manager=lm)
+
+    def _trade_flow(self, trade_type, purpose=None, ttl=None, limit=None):
+        """TradeBroker 全闭环演示：合规审查 → 挂牌 → 撮合 → 清算 → 交付。
+
+        返回 True 表示完成一笔成交；False 表示中途拦截/失败。
+        """
         items = list(self.vault.query())
         if not items:
-            print("❌ 保险箱为空，请先 put 数据再挂牌")
-            return
+            print("❌ 保险箱为空，请先 put 数据再交易")
+            return False
+        ref = items[0]["ref"]
+
+        broker = self._broker()
+        prep = broker.prepare_listing(ref, trade_type, purpose=purpose)
+        if not prep["passed"]:
+            print("❌ 合规审查拦截，无法挂牌：")
+            for b in prep["review"]["blocks"]:
+                print(f"   {b}")
+            for w in prep["review"]["warnings"]:
+                print(f"   ⚠️  {w}")
+            return False
+
+        listing = prep["listing"]
         platform = MarketPlatform()
-        it = items[0]
-        meta = self.vault.get_meta(it["ref"])
-        price = PricingAssistant(self.vault, llm=self.ai).suggest_price(
-            PricingAssistant(self.vault).assess_value(meta)
-        )["suggested"]
-
-        # copy 挂牌须附可逆性证明（决策 #5）：对真实内容做脱敏，取其证明摘要
-        raw = self.vault.get(it["ref"]) or b""
-        try:
-            text = raw.decode("utf-8")
-        except (UnicodeDecodeError, AttributeError):
-            text = ""
-        if text.strip():
-            proof_summary = Anonymizer().sanitize_text(
-                text, source_ref=it["ref"]
-            ).proof
-        else:
-            print("❌ 该条目无可用文本内容，无法生成 copy 脱敏副本证明，跳过挂牌")
-            return
-
-        listing = Listing(
-            seller_did=self.identity.did,
-            data_ref=it["ref"],
-            schema=it["schema"],
-            classification=it["classification"],
-            tags=it.get("tags", []),
-            size=it["size"],
-            suggested_price=price,
-            trade_type="copy",
-            proof_summary=proof_summary,
-            description="（去标识化描述）",
-        )
         lid = platform.list(listing)
-        print("\n🏪 数据市场撮合演示（零知识托管）")
-        print(f"   卖方挂牌: {lid[:16]}…  schema={it['schema']} 挂牌价={price} 钻")
-        print(f"   （平台只见 ref+元数据+建议价+可逆性证明摘要，不见明文正文）")
+        print("\n🔗 交易编排器闭环（TradeBroker：合规 → 挂牌 → 撮合 → 清算 → 交付）")
+        print(f"   ① 合规通过 + 挂牌 {lid[:16]}…")
+        print(f"      schema={listing.schema} 分类={listing.classification} "
+              f"挂牌价={listing.suggested_price} 钻  类型={trade_type}")
 
-        buyer_did = "did:dsai:buyer-demo"
-        offer = price + max(1, price // 10)
-        order = Order(buyer_did=buyer_did, listing_id=lid,
-                      offer_price=offer, trade_type="copy")
-        oid = platform.bid(order)
-        print(f"   买方出价: {oid[:16]}…  出价={offer} 钻")
+        buyer = "did:dsai:buyer-demo"
+        offer = listing.suggested_price + max(1, listing.suggested_price // 10)
+        oid = platform.bid(Order(buyer_did=buyer, listing_id=lid,
+                                 offer_price=offer, trade_type=trade_type,
+                                 purpose=purpose))
+        print(f"   ② 买方出价 {oid[:16]}…  出价={offer} 钻")
 
         matches = platform.match()
         if not matches:
             print("   ❌ 未撮合（出价低于挂牌价）")
+            return False
+        m = matches[0]
+
+        if trade_type == "lease":
+            cred, trade = broker.settle_lease(platform, m, ttl_hours=ttl, limit=limit)
+            print(f"   ③ 撮合成交 + 签发授权凭证  成交价={trade.price} 钻")
+            print(f"   ④ 授权凭证 {cred.id()}")
+            print(f"      买方 {buyer[:24]}…  用途={m.purpose}  "
+                  f"有效期={ttl or '不限'}h  次数={limit or '不限'}")
+        else:
+            copy, trade = broker.settle_copy(platform, m)
+            print(f"   ③ 撮合成交 + 交付脱敏副本  成交价={trade.price} 钻")
+            print(f"   ④ 脱敏副本已交付  打码 {copy.proof['pii_masked']} 处  "
+                  f"风险={copy.risk_level}")
+        print(f"   ⑤ 成交审计 {trade.trade_id[:16]}…（无明文，只留凭证/对价/时间戳）")
+        print(f"   （明文全程未离开主权内核，平台仅见 ref+元数据+证明摘要）")
+        return True
+
+    def _trade_market(self, args):
+        """数据市场撮合演示（中心化撮合，零知识托管）——走 TradeBroker 的 copy 闭环。"""
+        self._trade_flow("copy")
+
+    def _trade_broker_demo(self, args):
+        """交易编排器演示：合规审查 → 挂牌 → 撮合 → 清算 → 交付（全闭环）。"""
+        trade_type = "copy"
+        purpose = None
+        ttl = limit = None
+        if "--type" in args:
+            trade_type = args[args.index("--type") + 1]
+        if trade_type not in ("lease", "copy"):
+            print("❌ --type 须为 lease 或 copy")
             return
-        trade = platform.clear(matches[0])
-        print(f"   撮合成交: 价格={trade.price} 钻  类型={trade.trade_type}")
-        print(f"   成交审计: {trade.trade_id[:16]}…（无明文，只留凭证/对价/时间戳）")
-        print(f"   （平台状态导出无明文正文，示例: {platform.dumps()[:100]}…）")
+        if "--purpose" in args:
+            purpose = args[args.index("--purpose") + 1]
+        if "--ttl" in args:
+            ttl = int(args[args.index("--ttl") + 1])
+        if "--limit" in args:
+            limit = int(args[args.index("--limit") + 1])
+        if trade_type == "lease" and not purpose:
+            print("❌ lease 交易须指定 --purpose（analysis/modeling/training）")
+            return
+        self._trade_flow(trade_type, purpose=purpose, ttl=ttl, limit=limit)
 
     def _trade_fed(self, args):
-        """联邦学习演示（横向 FedAvg，数据不出本地）。"""
+        """联邦学习演示（横向 FedAvg，数据不出本地 + 联合建模授权校验）。"""
         import numpy as np
+        broker = self._broker()
+
+        print("\n🧠 联邦学习演示（横向 FedAvg + 联合建模授权校验）")
+        # 授权校验：联合建模须持 modeling/training 用途 lease（federated ↔ lease 整合）
+        items = list(self.vault.query())
+        if items:
+            ref = items[0]["ref"]
+            modeling_cred = broker.lease_manager.issue(
+                "did:dsai:modeler", ref, purpose="modeling",
+                consideration={"amount": 30, "currency": "credits"})
+            analysis_cred = broker.lease_manager.issue(
+                "did:dsai:analyst", ref, purpose="analysis",
+                consideration={"amount": 30, "currency": "credits"})
+            r_m = broker.authorize_federation(modeling_cred)
+            r_a = broker.authorize_federation(analysis_cred)
+            print(f"   [授权] modeling 用途 → {'✅ 通过' if r_m['authorized'] else '❌ 拒绝'}")
+            print(f"   [授权] analysis 用途 → {'✅ 通过' if r_a['authorized'] else '❌ 拒绝'}（{r_a['reason']}）")
+            broker.lease_manager.revoke(modeling_cred.id())
+            r_r = broker.authorize_federation(modeling_cred)
+            print(f"   [授权] 撤销后 modeling → {'❌ 拒绝' if not r_r['authorized'] else '✅'}（{r_r['reason']}）")
+        else:
+            print("   ⚠️  保险箱为空，跳过授权签发演示（不影响 FedAvg 训练演示）")
+
+        # FedAvg 训练（数据不出本地）
         rng = np.random.default_rng(42)
         true_w = np.array([2.0, -1.0, 0.5])
         X_a = rng.normal(size=(40, 3))
@@ -1634,7 +1695,6 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
         client_b = FedClient(X_b, y_b)
         server = FedServer()
 
-        print("\n🧠 联邦学习演示（横向 FedAvg，数据不出本地）")
         init = LinearModel(3)
         before = (init.loss(X_a, y_a) + init.loss(X_b, y_b)) / 2
         last_loss = None

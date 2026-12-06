@@ -1,6 +1,6 @@
 # DSAI-OS 交易期功能边界规划
 
-> 版本：V1.6　|　状态：规划定稿 + 落地完成（M1 数据价值层 + M2 多方协作层 + M2 回顾加固 + 跨模块整合加固）　|　日期：2026-12-06
+> 版本：V1.7　|　状态：规划定稿 + 落地完成（M1 数据价值层 + M2 多方协作层 + M2 回顾加固 + 跨模块整合加固 + CLI 演示整合）　|　日期：2026-12-06
 
 ---
 
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 变更内容 | 章节定位 |
 |---|---|---|---|
+| V1.7 | 2026-12-06 | CLI 演示整合：`trade market demo` 走 TradeBroker 闭环、新增 `trade broker demo`（lease/copy 全闭环）、`trade fed demo` 接入联合建模授权校验 | §7 |
 | V1.6 | 2026-12-06 | 跨模块整合加固：新增 `TradeBroker` 编排器（合规→挂牌→清算→交付闭环）、常量统一（`constants.py` 单一事实来源）、市场平台补 critical 级 lease 拦截、联邦学习接入 lease 用途校验 | §7 |
 | V1.5 | 2026-12-06 | M2 回顾加固：清算防双花/越权（权威重派生+状态守卫）、lease/copy 交付物与凭证绑定、copy 挂牌强制可逆性证明、挂牌字段校验、撤销入口；联邦学习边界校验（空数据/dim/steps/权重形状） | §7 |
 | V1.4 | 2026-12-06 | 落地 M2（多方协作层）：数据市场协议（中心化撮合零知识托管）+ 隐私计算（横向联邦学习 FedAvg）；DoD 勾选 7/7 | §7 |
@@ -156,7 +157,7 @@
 - [x] 隐私计算：至少一条路线（联邦学习）落地，数据不出本地可联合计算（`dsai/trading/federated.py`）
 - [x] AI 定价辅助：价值评估 + 建议价可解释，用户拍板成交（`dsai/trading/pricing.py`）
 - [x] 合规审查：不合规交易被拦截，且「已脱敏」须有可逆性证明支撑（`dsai/trading/compliance.py`）
-- [x] 测试覆盖：83 项（lease/anonymize/pricing/compliance/market/federated/broker），全量 390 项通过
+- [x] 测试覆盖：89 项（lease/anonymize/pricing/compliance/market/federated/broker/cli），全量 396 项通过
 
 > 说明（M1 更新）：本轮落地交易期「数据价值层」——授权凭证（lease）、脱敏副本+
 > 可逆性证明、AI 定价辅助、合规审查四块，聚焦不依赖多方网络的纯本地能力。
@@ -195,6 +196,13 @@
 > 从 `constants.py` 单一导出，消除 market/compliance/pricing 三处重复漂移）；市场平台
 > 自身补 critical 级 lease 拦截（卖方绕过本地合规直接挂牌也被兜底拦截）。
 > 测试 72→83 项，全量 379→390 项通过。
+>
+> 说明（CLI 演示整合）：把交易期 CLI 从「各模块孤立演示」升级为「TradeBroker 全闭环」：
+> ① `trade market demo` 改为走 TradeBroker 的 copy 闭环（合规审查 → 挂牌 → 撮合 →
+> 交付脱敏副本），不再手动构造 Listing/clear；② 新增 `trade broker demo [--type
+> lease|copy]`，一条命令展示「合规 → 挂牌 → 撮合 → 清算 → 交付」全闭环（lease 路径
+> 真正签发凭证、copy 路径真正交付副本）；③ `trade fed demo` 接入联合建模授权校验
+> （modeling 用途通过、analysis 用途拒绝、撤销后拒绝）。CLI 测试 +6 项，全量 390→396 通过。
 
 ---
 

@@ -396,8 +396,9 @@ dsai> sync pull --remote /mnt/network-drive/dsai
   trade anonymize <引用>   生成脱敏副本（附可逆性证明报告）
   trade revoke <凭证ID>    撤销使用权凭证
   trade leases             查看活跃 lease
-  trade market demo        数据市场撮合演示（中心化撮合，零知识托管）
-  trade fed demo           联邦学习演示（横向 FedAvg，数据不出本地）
+  trade market demo        数据市场撮合演示（中心化撮合，零知识托管，走 TradeBroker 闭环）
+  trade broker demo [--type lease|copy] [--purpose X] [--ttl H] [--limit N]  交易编排器演示（合规→挂牌→撮合→清算→交付全闭环）
+  trade fed demo           联邦学习演示（横向 FedAvg，数据不出本地 + 联合建模授权校验）
 
 系统
   export <引用> [路径]    导出数据
