@@ -4,6 +4,7 @@ DSAI-OS 成长期 — 命令行入口
 """
 
 import io
+import os
 import sys
 import getpass
 from contextlib import redirect_stdout
@@ -79,6 +80,21 @@ from dsai.core.egress import (
     TARGET_STORAGE,
     normalize_policy,
 )
+
+
+def _created_within(created: str, days: int) -> bool:
+    """``created`` 是否在最近 ``days`` 天内。
+
+    时间戳是 SQLite 的 ``YYYY-MM-DD HH:MM:SS``（UTC），解析失败时按
+    「不在窗口内」处理——宁可少显示，也不把无法判定的条目混进时间窗。
+    """
+    if not created:
+        return False
+    try:
+        ts = datetime.strptime(created[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return False
+    return ts >= datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days)
 
 
 def _lease_guard(broker):
@@ -466,6 +482,14 @@ class DSAIOS:
             return self._cmd_dedup()
         elif action == "summarize":
             return self._cmd_summarize(cmd)
+        elif action == "inspect":
+            return self._cmd_inspect(cmd)
+        elif action == "preview":
+            return self._cmd_preview(cmd)
+        elif action == "timeline":
+            return self._cmd_timeline(cmd)
+        elif action == "ui":
+            return self._cmd_ui(cmd)
         elif action == "mask":
             return self._cmd_mask(cmd)
         elif action == "acl":
@@ -521,9 +545,14 @@ class DSAIOS:
   mv <引用|目录> <目标>     移动/改名（目标是已存在目录则搬入，否则末段视为新名）
   paths                    列出全部虚拟目录
   rm <引用>               删除数据
-  search <关键词>          搜索（按标签/分类）
+  search <关键词> [--limit N]  搜索（按标签/分类；--limit 截断条数）
   classify <文本>          AI分类测试
   summarize <引用>         查看某条数据的摘要
+  inspect <引用>           单条完整元数据（含可预览性与审计足迹）
+  preview <引用> [--bytes N]  查看文本内容（本机预览，仅文本类，有长度上限）
+  timeline [--limit N] [--days N]  按入库日期分组的时间线
+  ui [--port 0] [--token auto] [--idle 30] [--no-browser]
+                          本地只读 Web UI（仅 127.0.0.1，一次性 token，空闲自动退出）
   mask <引用> [输出路径]    脱敏导出（身份证/手机号/银行卡等打码）
   audit [条数]             查看访问审计日志
   monitor                  数据监控报告（规模/访问/敏感/重复）
@@ -1236,6 +1265,161 @@ class DSAIOS:
         print(f"摘要: {summary or '(无摘要)'}")
         return {"meta": meta, "summary": summary}
 
+
+    # ---- v0.7.0 门面：本地 Web UI 依赖的三条只读命令 ----
+    #
+    # 这三条不是为 UI 特设的后门，而是「UI 只能通过命令层取数」这条约束的
+    # 落地方式：先有命令，UI 再调。因此它们在 shell 里同样可用、同样结构化，
+    # 也可以被脚本直接消费。
+
+    #: 可预览的内容类型（其余一律提示「二进制不预览」）
+    _TEXT_MIMES = (
+        "text/", "application/json", "application/xml", "application/yaml",
+        "application/x-yaml", "application/javascript", "application/sql",
+        "application/x-sh", "application/x-httpd-php",
+    )
+    _TEXT_EXTS = {
+        ".txt", ".md", ".markdown", ".rst", ".log", ".json", ".jsonl", ".yaml",
+        ".yml", ".toml", ".ini", ".cfg", ".conf", ".csv", ".tsv", ".py", ".js",
+        ".mjs", ".ts", ".tsx", ".jsx", ".html", ".htm", ".css", ".scss", ".xml",
+        ".sql", ".sh", ".bash", ".ps1", ".bat", ".c", ".h", ".cpp", ".java",
+        ".go", ".rs", ".rb", ".php", ".lua", ".r", ".swift", ".kt",
+    }
+    PREVIEW_LIMIT = 64 * 1024        # 默认只读前 64KB
+    PREVIEW_MAX = 256 * 1024         # 单次预览上限
+    PREVIEW_MAX_FILE = 8 * 1024 * 1024   # 超过 8MB 直接不预览（解整文件才能解密）
+
+    @classmethod
+    def _preview_kind(cls, meta: dict) -> bool:
+        mime = (meta.get("mime") or "").lower()
+        if any(mime.startswith(p) for p in cls._TEXT_MIMES):
+            return True
+        ext = os.path.splitext(meta.get("name") or "")[1].lower()
+        return ext in cls._TEXT_EXTS
+
+    def _cmd_inspect(self, cmd):
+        """单条条目的完整元数据视图（含可预览性与近期审计足迹）。"""
+        if len(cmd) < 2:
+            raise usage_error("用法: inspect <引用>")
+
+        ref = self._resolve_ref(cmd[1])
+        if ref is None:
+            raise not_found(f"数据不存在: {cmd[1]}")
+
+        meta = self.vault.get_meta(ref)
+        if meta is None:
+            raise not_found(f"数据不存在: {cmd[1]}")
+
+        previewable = self._preview_kind(meta)
+        if meta["size"] > self.PREVIEW_MAX_FILE:
+            note = (f"文件 {self._format_size(meta['size'])} 超过预览上限"
+                    f"（{self._format_size(self.PREVIEW_MAX_FILE)}），不提供在线预览")
+        elif not previewable:
+            note = f"二进制内容（{meta.get('mime') or '未知类型'}）不提供预览"
+        else:
+            note = ""
+        meta["previewable"] = previewable and not note
+        meta["preview_note"] = note
+        meta["audit"] = self.vault.audit_log(limit=8, ref=ref)
+
+        print(f"\n🔎 {meta.get('name') or '<' + ref[:8] + '>'}")
+        print(f"   引用: {ref}")
+        print(f"   类型/分类: {meta['schema']} / {meta['classification']}")
+        print(f"   大小: {self._format_size(meta['size'])}   目录: {meta.get('path') or '/'}")
+        print(f"   策略: {meta.get('egress_policy') or 'gated'}"
+              f"   传输类型: {meta.get('mime') or '—'}")
+        if meta.get("tags"):
+            print(f"   标签: {', '.join(meta['tags'])}")
+        if meta.get("pii"):
+            print(f"   PII:  {', '.join(meta['pii'])}")
+        if meta.get("summary"):
+            print(f"   摘要: {meta['summary'][:120]}")
+        if meta["preview_note"]:
+            print(f"   预览: {meta['preview_note']}")
+        return meta
+
+    def _cmd_preview(self, cmd):
+        """读取文本内容用于本机预览（内部端口，不经过出站闸门）。
+
+        与 ``get`` 同类：人看自己屏幕上的东西，不是出站动作。区别是这里
+        有长度上限，并且只对文本类型返回正文——把 200MB 的二进制塞进
+        JSON 既无意义也容易把浏览器噎住。
+        """
+        if len(cmd) < 2:
+            raise usage_error("用法: preview <引用> [--bytes N]")
+
+        ref = self._resolve_ref(cmd[1])
+        if ref is None:
+            raise not_found(f"数据不存在: {cmd[1]}")
+
+        meta = self.vault.get_meta(ref)
+        if meta is None:
+            raise not_found(f"数据不存在: {cmd[1]}")
+
+        limit = self._flag_value(cmd, "--bytes")
+        try:
+            limit = min(self.PREVIEW_MAX, int(limit)) if limit else self.PREVIEW_LIMIT
+        except ValueError:
+            raise usage_error(f"--bytes 需要整数: {limit}")
+        limit = max(1, limit)
+
+        if not self._preview_kind(meta):
+            return {"ref": ref, "binary": True, "text": "", "truncated": False,
+                    "limit": limit, "mime": meta.get("mime"),
+                    "message": "二进制内容不提供预览"}
+        if meta["size"] > self.PREVIEW_MAX_FILE:
+            return {"ref": ref, "binary": False, "text": "", "truncated": True,
+                    "limit": limit, "mime": meta.get("mime"),
+                    "message": f"文件过大（{self._format_size(meta['size'])}），不预览"}
+
+        data = self.udi.read(ref)
+        if data is None:
+            raise not_found(f"数据不存在: {cmd[1]}")
+
+        truncated = len(data) > limit
+        chunk = data[:limit]
+        text = chunk.decode("utf-8", errors="replace")
+        self.vault._log_access(ref, "PREVIEW", f"limit={limit}")
+        return {"ref": ref, "binary": False, "text": text,
+                "truncated": truncated, "limit": limit,
+                "mime": meta.get("mime"), "size": meta["size"]}
+
+    def _cmd_timeline(self, cmd):
+        """按入库日期分组的流式视图（最近在前）。"""
+        limit = self._flag_value(cmd, "--limit", "200")
+        days = self._flag_value(cmd, "--days")
+        try:
+            limit = max(1, min(2000, int(limit)))
+        except ValueError:
+            raise usage_error(f"--limit 需要整数: {limit}")
+
+        rows = list(self.udi.find())
+        if days:
+            try:
+                cutoff = int(days)
+            except ValueError:
+                raise usage_error(f"--days 需要整数: {days}")
+            rows = [r for r in rows if _created_within(r.get("created"), cutoff)]
+
+        rows.sort(key=lambda r: r.get("created") or "", reverse=True)
+        rows = rows[:limit]
+
+        groups, order = {}, []
+        for r in rows:
+            day = (r.get("created") or "")[:10] or "未知日期"
+            if day not in groups:
+                groups[day] = []
+                order.append(day)
+            groups[day].append(r)
+
+        print(f"\n🕒 时间线（{len(rows)} 条，{len(order)} 天）")
+        for day in order:
+            print(f"   {day}  {len(groups[day])} 条")
+        return {
+            "count": len(rows),
+            "groups": [{"date": d, "count": len(groups[d]), "items": groups[d]}
+                       for d in order],
+        }
 
     def _cmd_mask(self, cmd):
         """脱敏导出：读取数据，将 PII 打码后输出到文件或控制台"""
@@ -2085,14 +2269,38 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
 
 
     def _cmd_search(self, cmd):
-        """搜索"""
-        if len(cmd) < 2:
-            raise usage_error("用法: search <关键词>")
+        """搜索。
 
-        query = " ".join(cmd[1:])
+        ``--limit N`` 只截断返回条数，不改变匹配规则；不传就返回全部命中。
+        v0.7 的本地 Web UI 需要上限，但 shell 里的旧用法（``search 关键词``）
+        必须原样可用——所以关键词仍按原样拼接，只额外剥掉这一个可选参数。
+        """
+        limit = self._flag_value(cmd, "--limit")
+        words = []
+        skip = False
+        for arg in cmd[1:]:
+            if skip:
+                skip = False
+                continue
+            if arg == "--limit":
+                skip = True
+                continue
+            if arg.startswith("--limit="):
+                continue
+            words.append(arg)
+        if not words:
+            raise usage_error("用法: search <关键词> [--limit N]")
+
+        query = " ".join(words)
         results = list(self.udi.search(query))
+        total = len(results)
+        if limit is not None:
+            try:
+                results = results[:max(0, int(limit))]
+            except ValueError:
+                raise usage_error(f"--limit 需要整数: {limit}")
 
-        print(f"\n找到 {len(results)} 条结果:")
+        print(f"\n找到 {total} 条结果" + (f"（显示前 {len(results)} 条）" if len(results) < total else ":"))
         for item in results:
             pii = item.get('pii') or []
             pii_tag = f" [PII:{','.join(pii)}]" if pii else ""
@@ -2100,7 +2308,8 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             print(f"   {item['ref'][:16]}... [{item['schema']}] "
                   f"({item['classification']}){pii_tag}{score}")
 
-        return {"query": query, "results": results, "count": len(results)}
+        return {"query": query, "results": results, "count": len(results),
+                "total": total}
 
 
     def _cmd_model(self, cmd):
@@ -2657,6 +2866,76 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
                   f"{r['decision']:<6} {r['reason_code']:<19} {r['bytes']:>9}  "
                   f"{r['ref_digest'][:10]}")
         return {"entries": rows, "count": len(rows)}
+
+    def _cmd_ui(self, cmd):
+        """本地只读 Web UI（v0.7.0 门面）。
+
+        只绑 127.0.0.1、一次性 token、空闲自动退出、没有任何写端点。它是一个
+        长驻进程，所以不支持 ``--json``——脚本拿不到「正在运行」的结构化结果，
+        给一个 JSON 只会诱导人写成 ``$(dsai --json ui)`` 然后挂住。
+        """
+        if self.opts.json:
+            raise usage_error(
+                "ui 是长驻命令，不支持 --json",
+                hint="直接运行 dsai ui；需要自动化请用 ls/export/sync 等命令",
+            )
+
+        raw_port = self._flag_value(cmd, "--port", "0") or "0"
+        try:
+            port = int(raw_port)
+        except ValueError:
+            raise usage_error(f"--port 需要整数: {raw_port}")
+        if not 0 <= port <= 65535:
+            raise usage_error(f"端口超范围: {port}")
+
+        raw_token = self._flag_value(cmd, "--token", "auto")
+        if raw_token == "auto":
+            token = None
+        elif len(raw_token) < 16:
+            raise usage_error("--token 至少 16 个字符",
+                              hint="弱 token 等于没有 token；不指定则自动生成")
+        else:
+            token = raw_token
+
+        raw_idle = self._flag_value(cmd, "--idle", "30")
+        try:
+            idle_min = float(raw_idle)
+        except ValueError:
+            raise usage_error(f"--idle 需要数字（分钟）: {raw_idle}")
+        if idle_min <= 0:
+            raise usage_error("--idle 必须大于 0（分钟）")
+
+        # 延迟导入：不开 UI 的人不该为 http.server 付启动成本
+        from dsai.ui_server import UiServer
+
+        try:
+            server = UiServer(self, port=port, token=token,
+                              idle_timeout=idle_min * 60.0)
+            url = server.start()
+        except OSError as exc:
+            raise CliError(f"无法监听 127.0.0.1:{port}: {exc}",
+                           hint="换一个端口：dsai ui --port 8080")
+        except ValueError as exc:
+            raise usage_error(str(exc))
+
+        print("\n🌐 本地只读视图已启动")
+        print(f"   {url}")
+        print(f"   仅本机可访问（127.0.0.1）；空闲 {idle_min:g} 分钟自动退出")
+        print("   ⚠️  浏览器里渲染的是解密后的明文——请在可信环境打开，"
+              "勿共享屏幕或录屏")
+        print("   按 Ctrl+C 退出\n")
+        sys.stdout.flush()
+
+        if "--no-browser" not in cmd:
+            try:
+                import webbrowser
+                webbrowser.open(url)
+            except Exception:
+                pass          # 无 GUI 环境打不开浏览器不是错误，URL 已经打印了
+
+        server.serve_forever()
+        print("👋 视图已关闭（token 同时失效）")
+        return {"port": server.port, "closed": True}
 
     def _cmd_heal(self, cmd):
         """自愈期：存储一致性自检 + 规则化自主执行 + 审计留痕"""

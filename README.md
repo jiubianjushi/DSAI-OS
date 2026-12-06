@@ -581,6 +581,55 @@ dsai> model status bge-small-zh
 
 ---
 
+### 12. 本地只读视图（Web UI）
+
+`dsai ui` 在 `127.0.0.1` 上起一个只读看板：目录树、条目详情、搜索、时间线、状态。
+**没有写操作**——v1 不支持 put / import / rm，写入仍然只能在命令行里做。
+
+```bash
+dsai ui                      # 随机端口，自动打开浏览器
+dsai ui --port 8080          # 指定端口
+dsai ui --idle 15            # 空闲 15 分钟自动退出（默认 30）
+dsai ui --no-browser         # 只打印 URL，不开浏览器
+```
+
+```
+🌐 本地只读视图已启动
+   http://127.0.0.1:51823/?t=Rlr_DPqQGS8kgrKObKhw4DopV81lZ5Lb
+   仅本机可访问（127.0.0.1）；空闲 30 分钟自动退出
+```
+
+| 视图 | 内容 |
+|---|---|
+| 目录 | 左侧虚拟目录树，右侧条目表（名称 / 类型 / 分类 / 大小 / 时间 / 策略标记） |
+| 详情 | 引用、目录、传输类型、标签、PII、摘要、近期审计足迹；文本类点「加载明文预览」才读正文 |
+| 搜索 | 名称 / 摘要 / 标签关键词，`--limit` 控制条数 |
+| 时间线 | 按入库日期分组，最近的在前 |
+| 状态 | 规模、分类分布、能力阶梯、模型就绪、同步状态、出站策略分布 |
+
+**安全边界（逐条落在代码里，不只是文档承诺）**
+
+| 项 | 实现 |
+|---|---|
+| 绑定 | 只绑 `127.0.0.1` / `localhost`；没有绑定外网地址的开关（传 `0.0.0.0` 直接抛错） |
+| 令牌 | 每次启动生成一次性 token，进程退出即失效；`--token` 自定义时强制 ≥ 16 字符 |
+| 令牌不留在地址栏 | 带 token 打开后被换成 `HttpOnly` + `SameSite=Strict` cookie，并 302 到不带 token 的地址 |
+| DNS rebinding | `Host` 头必须是 loopback，否则 403 |
+| 只读 | 只注册 `GET` / `HEAD`；`POST` / `PUT` / `DELETE` 一律 405 |
+| 取数路径 | 每个视图都调命令层（`ls` / `inspect` / `preview` / `search` / `timeline`），UI 不直接读库 |
+| 生命周期 | 空闲超时自动关闭进程，没有常驻后台的守护服务 |
+| 页面资源 | 全部内嵌，CSP 为 `default-src 'self'`，不加载任何外部 CDN |
+
+> **风险明示**：浏览器里渲染的就是**解密后的明文**。它没有离开本机，但离开了进程边界
+> ——截图、录屏、共享窗口都会把它带出去。请在可信环境使用，**不要在共享屏幕或录屏时打开**。
+> 这台机器上的其他程序本来就能读 `~/.dsai`，token 挡的是「别的网页/别的站点」，不是本机进程。
+
+> 同理，`preview` 命令（UI 的文本预览走它）属**内部端口**：人看自己屏幕上的内容，不经过
+> `EgressGate`，但你可以在 `egress log` 里看到 `PREVIEW` 的访问足迹（`egress_log` 记录的是
+> 出站，`access_log` 记录的是本机读）。
+
+---
+
 ## 命令参考
 
 ```
@@ -590,6 +639,11 @@ dsai> model status bge-small-zh
   get <引用> [--out 路径]  读取解密数据（--out 落盘并恢复原名与扩展名）
   ls [目录|类型] [--sensitive]  列出数据（/ 开头为目录视图；裸词按类型过滤）
   rm <引用>               安全删除（3次覆写）
+  inspect <引用>          单条完整元数据（含可预览性与审计足迹）
+  preview <引用> [--bytes N]  查看文本内容（本机预览，二进制不预览）
+  timeline [--limit N] [--days N]  按入库日期分组的时间线
+  ui [--port 0] [--idle 30] [--token auto] [--no-browser]
+                          本地只读 Web UI（仅 127.0.0.1，一次性令牌）
 
 导入与目录
   import <路径> [--into 目录] [--flat] [--include-hidden] [--yes]
@@ -599,7 +653,7 @@ dsai> model status bge-small-zh
   paths                   列出全部虚拟目录
   
 搜索与AI
-  search <关键词>         搜索（启用本地 embedding 后为语义检索，附 score）
+  search <关键词> [--limit N]  搜索（启用本地 embedding 后为语义检索，附 score）
   classify <文本>         测试 AI 分类能力
   summarize <引用>        查看某条数据的摘要
   mask <引用> [输出路径]   脱敏导出（身份证/手机号/银行卡等打码）

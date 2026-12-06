@@ -1,6 +1,6 @@
 # DSAI-OS 下一步规划：目录 · 文件操作 · 图形化 · 数据交互 · 同步 · 模型
 
-> 版本：V2.7　|　状态：**v0.6.0 已发布**（M1–M5 完成，F1–F7 全部落地）　|　日期：2026-12-07
+> 版本：V2.8　|　状态：v0.6.0 已发布（M1–M5，F1–F7）；**v0.7.0 门面已交付**（本地只读 Web UI），版本号待发布收尾 bump　|　日期：2026-12-07
 
 ---
 
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 变更内容 | 章节定位 |
 |---|---|---|---|
+| V2.8 | 2026-12-07 | **v0.7.0 门面落地**：`dsai ui` 本地只读 Web UI——仅 `127.0.0.1`（传 `0.0.0.0` 直接抛错）、一次性 token 换 `HttpOnly` + `SameSite=Strict` cookie 并 302 去 token、Host 头必须 loopback（防 DNS rebinding）、只注册 `GET`/`HEAD`、空闲超时自动关进程、CSP `default-src 'self'`。视图：目录 / 详情 / 搜索 / 时间线 / 状态。**取数只走命令层**——为此新增三条只读命令 `inspect` / `preview` / `timeline`（shell 同样可用），UI 不直接读库。明文预览限文本类、默认 64KB、上限 256KB、>8MB 不预览，并在 `access_log` 留 `PREVIEW` 足迹 | 3.3 / 5.1 / 6.1 / 11 |
 | V2.7 | 2026-12-07 | **M5 发布收尾**：版本号 bump 到 `0.6.0`（`__init__.py` / `setup.py` / README / SECURITY）；三平台二进制由 tag 触发 CI 构建；Release 附 `dsai-models-zh-lite.zip`（bge-small-zh）与 `dsai-models-qwen05.zip`（qwen2.5-0.5b）两个官方离线包 + `SHA256SUMS`；发布说明写明三处契约变更（`--offline model update` 退出 1→6、`rm` 写墓碑、`export` 恢复原名）与两处诚实边界（M3 无凭证层、模型 sha256 未逐文件固定） | 5.10 / 11 |
 | V2.6 | 2026-12-07 | **M4/F6–F7 落地**。F6：`model export` / `model import`（zip 或目录，`MANIFEST.json` + `MANIFEST.sha256`，先校验后落盘、拒绝 `../` 穿越、`sha256sum -c` 可独立复核，全程不出站）；注册表支持 `sha256` 字段（声明即强制，尚未逐文件填写）。F7：`items` 补 `rev`/`updated_at`/`origin_device`，新增 `sync_tombstones` / `sync_conflicts`；新增 `dsai/core/sync_merge.py`（纯函数合并规则，push/pull 共用）；`rm` 销毁时写同步墓碑，删除随清单跨设备传播；**修掉 M2 遗留缺陷**——`_insert_item` 未写 `name`/`mime`/`path`，pull 后文件名与目录丢失。三处与规划不同的实现已据实记录（§3.5/§3.6 注记） | 3.5 / 3.6 / 5.1 / 5.9 / 10 / 11 |
 | V2.5 | 2026-12-06 | **M3/F5 落地**：`items` 补 `egress_policy`（open/gated/never，按分类回填，`never` 不由迁移自动给）；新增 `dsai/core/egress.py`（策略判定 + `egress_log`，日志只存 `HMAC(master_key, ref)` 摘要、不含明文 ref）；三动作收编——`export` 单条/批量（批量跳过 never 并报出，全跳过才整体拒绝）、`sync push`（never 档不上传、不进清单、撤回历史密文）、`model update`（域名白名单在发请求前回调校验，拒绝不触发镜像回退）；退出码新增 **6 = 策略拒绝**。**诚实边界**：M3 无凭证层，`gated` 放行但日志 `enforced=0` / `E_OK_UNENFORCED`，不宣称「无凭证不放行」已成立 | 3.4 / 5.1 / 5.3 / 5.8 / 10 |
@@ -159,6 +160,22 @@ PII 命中：身份证 3、手机号 47、银行卡 2（已标记，未脱敏）
 **不做**：v1 无任何写操作（不 put / 不 import / 不 rm）。写操作随 v2 评估，且必须沿用逐次授权语义。
 
 **风险明示**：浏览器内渲染即为明文，仅限本机可信环境；文档需明写「勿在共享屏幕、录屏时打开」。
+
+**v0.7.0 落地实况（V2.8 据实标注）**
+
+| 规格 | 落地 | 偏差 |
+|---|---|---|
+| 入口 `dsai ui [--port 0] [--token auto]` | ✅ 另有 `--idle`（分钟）与 `--no-browser` | — |
+| 仅 `127.0.0.1` | ✅ `UiServer.__init__` 直接校验 host，传 `0.0.0.0` 抛 `ValueError` | 比「不提供开关」更硬：连内部构造也不允许 |
+| 一次性 token 随 URL 下发 | ✅ 生成 `token_urlsafe(24)`；`--token` 自定义强制 ≥ 16 字符 | 增加「token 换 cookie + 302 去 token」：URL 里的 token 会进历史记录/截图，落地时补了这一步 |
+| 空闲 30 分钟退出 | ✅ 默认 1800s，`--idle` 可调 | — |
+| 原生 JS + 内嵌资源、复用命令层 | ✅ `ui_web.py`（HTML/CSS/JS 常量）+ `ui_server.py`；取数全部走 `_dispatch` | 为「不直接读 vault」新增三条只读命令 `inspect` / `preview` / `timeline`，先有命令再给 UI |
+| 视图：目录 / 详情 / 搜索 / 时间线 / 状态 | ✅ 五个都在 | 搜索暂不做「标签过滤 + 语义开关」：`search` 命令暂只接关键词与 `--limit`，语义搜索由后端 embedding 是否就绪自动决定 |
+| 状态里的「自检结果」 | ⚠️ 未做 | `heal check` 会扫全库、耗时不可控，放进状态页会让首屏变慢；留到 v0.7.x 做「手动触发」按钮 |
+| 无写操作 | ✅ 只注册 `GET`/`HEAD`，其余 405 `E_READ_ONLY` | — |
+
+新增的两道防线（原规格没写、落地时补的）：`Host` 头必须是 loopback（防 DNS rebinding），
+以及 CSP `default-src 'self'`（外部 CDN 一律加载不了，页面不可能被第三方脚本注入）。
 
 ### 3.4 数据交互
 
@@ -385,7 +402,7 @@ A push -> blocked=True   reason=stale        <- 拦住了
 |---|---|---|
 | **v0.5.2** | 止血 ✅ **已发布** | 同步拒绝跨设备覆盖：默认不删远端、并集写清单、版本向量不倒退、状态报设备与条数；消亡期改精确销毁 |
 | **v0.6.0** | 地基 ✅ **已发布** | **M1 ✅** 非交互入口（F1）／**M2 ✅** 元数据三列 + 批量导入 + 虚拟目录（F2–F4）／**M3 ✅** 出站策略字段与最小收编（F5）／**M4 ✅** 同步合并语义 + 模型离线包（F6–F7）／**M5 ✅** 收尾（bump 三平台二进制、官方离线包、发布说明） |
-| **v0.7.0** | 门面 | 本地 Web UI v1（只读：目录树 / 搜索 / 时间线 / 详情） |
+| **v0.7.0** | 门面 ✅ **已完成** | 本地 Web UI v1（只读：目录树 / 搜索 / 时间线 / 详情 / 状态） |
 | **v0.8.0** | 提炼 | 知识库问答（RAG）+ 实体与关系 + 周期回顾 |
 | **v0.9.0** | 闸门与协议 | `EgressGate` 完整实现 + 双身份闭环 + bundle 规范 |
 | **v1.0** | 分发 | PyPI / winget / brew / 文档站 / 英文 README / 安全边界事实表 |
@@ -565,6 +582,30 @@ dsai --version / --help
 ## 6. v0.7.0 门面
 
 见 §3.3。补充约束：后端复用 v0.6 的命令层与 `EgressGate` 只读接口，**不允许 UI 直接访问 vault**，否则等于开第二条明文通道。
+
+### 6.1 实现说明（v0.7.0 已交付）
+
+| 项 | 实际做法 | 为什么这么做 |
+|---|---|---|
+| 模块划分 | `dsai/ui_server.py`（HTTP 服务与路由）+ `dsai/ui_web.py`（HTML/CSS/JS 字符串常量）+ `dsai/cli.py::_cmd_ui`（启动参数） | 界面资源写进模块而非独立文件：PyInstaller 单文件打包时，漏登记一个 `datas` 就是「源码能跑、发布版白屏」 |
+| 取数路径 | 所有视图调 `app._dispatch(cmd, capture=True)`，并串行化（命令层不是线程安全的） | 命令层已有结构化返回（M1）；另开一套读库逻辑等于让权限/审计两处实现漂移 |
+| 为此新增的命令 | `inspect <ref>`（元数据 + 可预览性 + 审计足迹）、`preview <ref> [--bytes]`（限文本/限长度）、`timeline [--limit] [--days]` | 「先有命令，UI 再调」。三条在 shell 与 `--json` 下同样可用，不是 UI 专用后门 |
+| token 传递 | URL `?t=` → 校验通过 → `Set-Cookie: HttpOnly; SameSite=Strict` → 302 到 `/` | URL 里的 token 会留在浏览器历史、截图、录屏里；换 cookie 后地址栏干净，JS 也读不到它 |
+| token 校验 | `X-DSAI-Token` 头 **或** cookie，`hmac.compare_digest` 比较 | 脚本用头、浏览器用 cookie，两条路都不泄漏给第三方页面（读不到 HttpOnly，也加不上自定义头） |
+| DNS rebinding | `Host` 必须是 `127.0.0.1:<port>` / `localhost:<port>` | 光绑 loopback 不够：恶意域名可以把 A 记录指到 127.0.0.1 |
+| 只读 | 只实现 `do_GET` / `do_HEAD`，其余方法统一 405 `E_READ_ONLY` | 「忘了加鉴权的写接口」这类事故在这里不可能发生——没有写接口 |
+| 明文预览 | 文本 mime/扩展名白名单；默认 64KB、上限 256KB；条目 > 8MB 直接不预览（AES-GCM 必须整文件解密） | 把 200MB 二进制塞进 JSON 既无意义也会噎住浏览器 |
+| 审计 | `preview` 记 `access_log`（`PREVIEW`），不记 `egress_log` | 这是本机读，不是出站；两层日志的含义不能混 |
+| 生命周期 | watchdog 线程按 `idle_timeout/4` 巡检，超时 `shutdown()` | 没有守护进程、没有开机自启：进程没了，token 和明文入口一起消失 |
+
+**已知未做**
+
+| 项 | 原因 | 归属 |
+|---|---|---|
+| 状态页的自检结果 | `heal check` 全库扫描耗时不可控，放首屏会拖慢加载 | v0.7.x 改为手动触发 |
+| 标签过滤 / 语义搜索开关 | `search` 命令暂只接关键词与 `--limit`；语义与否由 embedding 是否就绪自动决定 | v0.7.x |
+| 写操作（put / import / rm） | v1 明确只读；写操作要沿用逐次授权语义，不是加个按钮的事 | v2 评估 |
+| 多用户 / 远程访问 | 与「数据主权在本机」直接冲突 | 不做 |
 
 ---
 

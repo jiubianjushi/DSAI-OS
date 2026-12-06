@@ -910,24 +910,29 @@ class DataVault:
             for r in rows
         ]
 
-    def audit_log(self, limit: int = 50, action: str = None) -> list:
-        """访问审计：返回访问日志（最近 N 条，可按 action 过滤）。
+    def audit_log(self, limit: int = 50, action: str = None,
+                  ref: str = None) -> list:
+        """访问审计：返回访问日志（最近 N 条，可按 action / ref 过滤）。
 
         action 可选：CREATE / READ / DELETE / CREDENTIAL_READ。
+        ``ref`` 用于单条条目的「审计足迹」——v0.7 的详情视图要能看到
+        「这条什么时候被谁读过」，而不是只能翻全库日志。
         """
         conn = sqlite3.connect(str(self.db_path))
+        clauses, params = [], []
         if action:
-            cursor = conn.execute(
-                "SELECT id, ref, action, timestamp, details FROM access_log "
-                "WHERE action = ? ORDER BY id DESC LIMIT ?",
-                (action, limit),
-            )
-        else:
-            cursor = conn.execute(
-                "SELECT id, ref, action, timestamp, details FROM access_log "
-                "ORDER BY id DESC LIMIT ?",
-                (limit,),
-            )
+            clauses.append("action = ?")
+            params.append(action)
+        if ref:
+            clauses.append("ref = ?")
+            params.append(ref)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(limit)
+        cursor = conn.execute(
+            f"SELECT id, ref, action, timestamp, details FROM access_log"
+            f"{where} ORDER BY id DESC LIMIT ?",
+            tuple(params),
+        )
         rows = [
             {
                 "id": r[0],

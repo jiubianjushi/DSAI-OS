@@ -339,6 +339,65 @@ def main():
                             f"{type(e).__name__}: {e}"))
             print(f"[FAIL] 合并层       墓碑跨设备传播             {type(e).__name__}: {e}")
 
+        # ---- 门面层：本地只读 Web UI（v0.7.0）----
+        try:
+            import json as _json
+            import urllib.error as _urlerr
+            import urllib.request as _urlreq
+            from urllib.parse import urlsplit as _urlsplit, parse_qs as _parse_qs
+            from dsai.ui_server import UiServer as _Ui
+
+            ui = _Ui(app, port=0, idle_timeout=120)
+            ui_url = ui.start(background=True)
+            parts = _urlsplit(ui_url)
+            ui_base = f"http://{parts.netloc}"
+            ui_token = _parse_qs(parts.query)["t"][0]
+
+            def _uget(path, token=None):
+                req = _urlreq.Request(ui_base + path)
+                if token:
+                    req.add_header("X-DSAI-Token", token)
+                try:
+                    with _urlreq.urlopen(req, timeout=10) as resp:
+                        return resp.status, resp.read()
+                except _urlerr.HTTPError as exc:
+                    return exc.code, exc.read()
+
+            try:
+                no_tok = _uget("/api/stats")[0]
+                ok_tok, body = _uget("/api/stats", ui_token)
+                items_ok = ok_tok == 200 and _json.loads(body)["data"]["total_items"] > 0
+                bad_host_req = _urlreq.Request(ui_base + "/api/stats")
+                bad_host_req.add_header("X-DSAI-Token", ui_token)
+                bad_host_req.add_header("Host", "evil.example")
+                try:
+                    _urlreq.urlopen(bad_host_req, timeout=10)
+                    host_code = 200
+                except _urlerr.HTTPError as exc:
+                    host_code = exc.code
+                write_req = _urlreq.Request(ui_base + "/api/stats", data=b"{}",
+                                            method="POST")
+                write_req.add_header("X-DSAI-Token", ui_token)
+                try:
+                    _urlreq.urlopen(write_req, timeout=10)
+                    post_code = 200
+                except _urlerr.HTTPError as exc:
+                    post_code = exc.code
+
+                ok = (no_tok == 401 and items_ok
+                      and host_code == 403 and post_code == 405)
+                results.append(("PASS" if ok else "FAIL", "门面层", "只读视图安全边界",
+                                "" if ok else f"no_token={no_tok} items={items_ok} "
+                                              f"host={host_code} post={post_code}"))
+                print(f"[{'PASS' if ok else 'FAIL'}] {'门面层':12} "
+                      f"{'只读视图安全边界':32}")
+            finally:
+                ui.stop()
+        except Exception as e:
+            results.append(("FAIL", "门面层", "只读视图安全边界",
+                            f"{type(e).__name__}: {e}"))
+            print(f"[FAIL] 门面层       只读视图安全边界           {type(e).__name__}: {e}")
+
         # ---- 汇总 ----
         print("\n" + "=" * 90)
         total = len(results)
