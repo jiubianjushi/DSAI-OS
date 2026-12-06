@@ -92,7 +92,8 @@ class DSAIOS:
     def start(self):
         """启动系统"""
         print("=" * 50)
-        print("  DSAI-OS 成长期 v0.2.0")
+        from dsai import __version__
+        print(f"  DSAI-OS 成熟期 v{__version__}")
         print("  数据主权 · AI原生 · 渐进生长")
         print("=" * 50)
 

@@ -29,6 +29,7 @@ tests/fixtures/
 .pytest_basetemp/
 .pytest_smoke/
 .pytest_verify_final/
+.pytest_release_check/
 .coverage
 htmlcov/
 
