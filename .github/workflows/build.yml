@@ -36,7 +36,9 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          # requirements-lock.txt 固定 numpy==2.5.5，要求 Python >= 3.12
+          # 与本地验证环境保持一致，避免可复现构建失败
+          python-version: '3.13'
 
       - name: Install dependencies
         shell: bash
