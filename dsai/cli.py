@@ -275,7 +275,7 @@ class DSAIOS:
   acl grant/revoke/list/check  权限分级管理（谁可读/可写）
   cap issue/verify/revoke      授权凭证（签发/校验/撤销，共享不失去主权）
   key split/recover            主密钥分片（2/3 门限，口令保护，文件+二维码）
-  sync push/pull/status        网络双活（密文托管，自愈同步：退避重试/分块续传/冲突检测/回滚）
+  sync push/pull/status        网络双活（密文托管，自愈同步：退避重试/分块续传/冲突检测/回滚，默认不删远端）
   heal check/run/log/rollback  自愈（一致性自检/规则化自主执行/留痕/回滚）
   trade price/review/lease/anonymize/revoke/leases  交易（授权凭证/脱敏副本/定价/合规审查）
   oblivion scan/mark/destroy/tombstones  消亡（冷数据识别/不可逆销毁/删除审计，遗忘权）
@@ -1089,10 +1089,15 @@ key 用法（主密钥分片 — 2/3 门限，防单点丢失）：
     def _sync_help(self):
         print("""
 sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地）：
-  sync push [--remote 路径]   增量上传密文 + 加密清单（自愈：指数退避重试 + 分块续传 + 冲突检测 + 回滚快照）
+  sync push [--remote 路径] [--prune]
+                              增量上传密文 + 加密清单（自愈：指数退避重试 + 分块续传 + 冲突检测 + 回滚快照）
+                              --prune：允许删除远端独有条目（默认保留，无墓碑时不做推断）
   sync pull [--remote 路径]   从远端下载密文并重建保险箱（新设备迁移，分块续传）
-  sync status [--remote 路径] 对比本地与远端（ahead/behind + 版本向量状态）
+  sync status [--remote 路径] 对比本地与远端（ahead/behind + 版本向量 + 写入设备）
 默认远端：~/.dsai-remote（本地目录模拟，可换对象存储/WebDAV 实现）
+
+同一身份多设备：两台机器写同一保险箱时，后写者若落后会被告知先 pull 追平，
+不会静默覆盖。各设备身份见 status 的「写入设备」一行。
     """)
 
     def _remote_store(self, args):
@@ -1109,6 +1114,8 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         return FilesystemRemoteStore(remote)
 
     def _sync_push(self, args):
+        prune = "--prune" in args
+        args = [a for a in args if a != "--prune"]
         remote = self._remote_store(args)
         if remote is None:
             return
@@ -1116,20 +1123,26 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
             self.vault, remote, self.identity.get_master_key()
         ))
         try:
-            r = sync.push_resilient()
+            r = sync.push_resilient(allow_prune=prune)
         except Exception as e:
             print(f"❌ 同步失败: {e}")
             return
         if r.get("blocked"):
             print("\n⚠️  同步被阻止（版本向量冲突）")
             print(f"   原因: {r['reason']}（本地已落后 / 与远端并发）")
-            print(f"   处理: 先 `sync pull` 拉取远端，或确认后授权合并")
+            print(f"   本地待上传: {len(r.get('ahead', []))} 条   "
+                  f"远端待拉取: {len(r.get('behind', []))} 条")
+            print("   处理: 先 `sync pull` 追平远端，再 `sync push` 重传本地新增")
             print(f"   本地版本向量: {r['local_vv']}")
             print(f"   远端版本向量: {r['remote_vv']}")
             return
         print("\n☁️  已同步到远端（仅密文 + 加密清单）")
         print(f"   上传: {len(r['uploaded'])} 条   删除: {len(r['deleted'])} 条")
         print(f"   未变: {len(r['unchanged'])} 条   总计: {r['total']} 条")
+        if r.get("pending_prune"):
+            print(f"   ⚠️  保留 {len(r['pending_prune'])} 条远端独有条目（未删除）")
+            print("      无墓碑时无法区分「本地已删」与「本地从未有过」，"
+                  "确认要清理请 `sync push --prune`")
 
     def _sync_status(self, args):
         remote = self._remote_store(args)
@@ -1150,6 +1163,13 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         vv = {"ok": "✅ 一致", "stale": "⚠️ 本地落后（建议 sync pull）",
               "conflict": "🔴 并发冲突（须授权合并）"}[s['vv_status']]
         print(f"   版本向量: {vv}")
+        local_dev = s["device_id"][:12]
+        remote_dev = (s["remote_device_id"] or "(无)")[:12]
+        mark = "✅ 同一台" if s["same_device"] else "⚠️ 另一台设备写过"
+        print(f"   写入设备: 本地 {local_dev}… / 远端 {remote_dev}… → {mark}")
+        if s["behind"]:
+            print(f"   远端独有: {len(s['behind'])} 条（pull 可拉平，"
+                  f"push --prune 才会删除）")
 
     def _sync_pull(self, args):
         remote = self._remote_store(args)

@@ -43,6 +43,7 @@ CHUNK_SIZE = 256 * 1024        # 分块断点续传块大小
 # selfheal_log 复用规则 ID
 RULE_SYNC_CONFLICT = "sync-conflict"
 RULE_SYNC_ROLLBACK = "sync-rollback"
+RULE_SYNC_PRUNE = "sync-prune"
 
 
 # ----------------------------------------------------------------------
@@ -316,19 +317,29 @@ class ResilientSync:
         return (m or {}).get("vv", {})
 
     # ---- push：自恢复增量同步 ----
-    def push_resilient(self) -> dict:
+    def push_resilient(self, allow_prune: bool = False,
+                       prune_refs=None) -> dict:
         """带自恢复的增量同步。
 
-        流程：版本向量冲突检测 → 回滚快照 → 分块上传 → 版本向量推进。
+        流程：版本向量冲突检测 → 合并远端版本向量 → 回滚快照 → 分块上传
+        → 删除（仅 ``allow_prune``）→ 版本向量推进。
+
         远端存在本地未见的更新（``stale``）或并发冲突（``conflict``）时
         **不自动覆盖**，返回 ``{blocked: True, ...}``（高风险，须用户授权）。
+
+        删除门禁（v0.5.2）：``allow_prune=False`` 时**永不删除远端密文**，
+        远端独有的条目只计入 ``pending_prune`` 报告。原因是没有墓碑就无法
+        区分「本地删了」与「本地从未有过」，任何推断都可能替用户删掉另一台
+        设备唯一的备份。墓碑要到 v0.6.0（F7）才有。
         """
         remote_vv = self._remote_vv()
         status = vv_status(self._vv, remote_vv)
         if status in ("stale", "conflict"):
+            behind = self._behind_refs()
             self._record(
                 RULE_SYNC_CONFLICT, "同步版本冲突", RISK_HIGH,
                 f"push 被阻止（{status}）：本地已落后或与远端并发，须先 sync pull 或授权合并",
+                affected=behind,
                 before_state={"local_vv": self._vv, "remote_vv": remote_vv},
             )
             return {
@@ -336,14 +347,19 @@ class ResilientSync:
                 "reason": status,
                 "local_vv": dict(self._vv),
                 "remote_vv": dict(remote_vv),
+                "behind": behind,
+                "ahead": self._ahead_refs(),
             }
 
-        # 写 manifest 之前推进本设备版本，使本次推送的 vv 落入清单
+        # 先把远端版本向量并入本地（逐设备取 max），再推进本设备计数。
+        # 否则写回清单时会把其他设备的 counter 抹成旧值，让对端误判为 ok。
+        self._vv = _vv_merge(self._vv, remote_vv)
         self._vv[self.device_id] = self._vv.get(self.device_id, 0) + 1
 
         snapshot = self._read_manifest_raw()
         try:
-            result = self._push_impl()
+            result = self._push_impl(allow_prune=allow_prune,
+                                     prune_refs=prune_refs)
         except Exception as exc:
             # 回滚本设备版本计数 + 远端清单
             self._vv[self.device_id] = self._vv.get(self.device_id, 0) - 1
@@ -357,16 +373,39 @@ class ResilientSync:
             )
             raise
 
+        if result.get("pending_prune"):
+            self._record(
+                RULE_SYNC_PRUNE, "远端独有条目保留", RISK_LOW,
+                f"未删除远端独有条目 {len(result['pending_prune'])} 条"
+                f"（无法判定是否已删除，需 --prune 显式清理）",
+                affected=result["pending_prune"],
+            )
+
         self._save_vv()
         return result
 
-    def _push_impl(self) -> dict:
+    def _refs(self) -> tuple:
+        """(本地 refs, 远端 refs)。"""
+        local_refs = {it["ref"] for it in self.sync._build_manifest()["items"]}
+        remote_refs = {
+            it["ref"] for it in (self._remote_manifest() or {}).get("items", [])
+        }
+        return local_refs, remote_refs
+
+    def _behind_refs(self) -> List[str]:
+        local_refs, remote_refs = self._refs()
+        return sorted(remote_refs - local_refs)
+
+    def _ahead_refs(self) -> List[str]:
+        local_refs, remote_refs = self._refs()
+        return sorted(local_refs - remote_refs)
+
+    def _push_impl(self, allow_prune: bool = False,
+                   prune_refs=None) -> dict:
         manifest = self._build_manifest()
         local_refs = {it["ref"] for it in manifest["items"]}
-        remote_manifest = self._remote_manifest()
-        remote_refs = {
-            it["ref"] for it in (remote_manifest or {}).get("items", [])
-        }
+        remote_manifest = self._remote_manifest() or {}
+        remote_refs = {it["ref"] for it in remote_manifest.get("items", [])}
 
         to_upload = sorted(local_refs - remote_refs)
         for ref in to_upload:
@@ -375,16 +414,40 @@ class ResilientSync:
                 raise RuntimeError(f"local ciphertext missing: {ref}")
             self.store.upload(self.sync._data_key(ref), local_path.read_bytes())
 
-        to_delete = sorted(remote_refs - local_refs)
+        remote_only = sorted(remote_refs - local_refs)
+        prune_set = set(prune_refs or ())
+        if allow_prune:
+            to_delete = remote_only
+        else:
+            to_delete = [r for r in remote_only if r in prune_set]
         for ref in to_delete:
             self.store.delete(self.sync._data_key(ref))
+
+        deleted_set = set(to_delete)
+        kept = [r for r in remote_only if r not in deleted_set]
+        if kept:
+            # 只留密文不留索引等于没留：pull 按清单遍历，清单里没有就恢复不回来。
+            # 因此把远端独有条目原样并入清单，让远端保持「本地 ∪ 远端」的完整备份。
+            keep = set(kept)
+            remote_items = {it["ref"]: it for it in remote_manifest.get("items", [])}
+            manifest["items"] = list(manifest["items"]) + [
+                remote_items[r] for r in kept if r in remote_items
+            ]
+            remote_emb = {e["ref"]: e for e in remote_manifest.get("embeddings", [])}
+            manifest["embeddings"] = list(manifest.get("embeddings", [])) + [
+                remote_emb[r] for r in kept if r in remote_emb
+            ]
+        else:
+            keep = set()
 
         self.store.upload(MANIFEST_KEY, self.sync._encrypt_manifest(manifest))
 
         return {
             "uploaded": to_upload,
             "deleted": to_delete,
-            "unchanged": sorted(local_refs & remote_refs),
+            "pending_prune": kept,
+            "kept": sorted(keep),
+            "unchanged": sorted((local_refs & remote_refs) | keep),
             "total": len(local_refs),
         }
 
@@ -448,6 +511,7 @@ class ResilientSync:
             it["ref"] for it in (remote_manifest or {}).get("items", [])
         }
         remote_vv = (remote_manifest or {}).get("vv", {})
+        remote_device = (remote_manifest or {}).get("device_id")
         return {
             "local_count": len(local_refs),
             "remote_count": len(remote_refs),
@@ -457,4 +521,8 @@ class ResilientSync:
             "vv_status": vv_status(self._vv, remote_vv),
             "local_vv": dict(self._vv),
             "remote_vv": dict(remote_vv),
+            # v0.5.2：设备可辨性——同一 DID 下这是第几台机器在写
+            "device_id": self.device_id,
+            "remote_device_id": remote_device,
+            "same_device": remote_device in (None, self.device_id),
         }

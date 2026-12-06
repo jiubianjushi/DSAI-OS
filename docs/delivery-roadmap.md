@@ -1,6 +1,6 @@
 # DSAI-OS 下一步规划：目录 · 文件操作 · 图形化 · 数据交互 · 同步 · 模型
 
-> 版本：V2.1　|　状态：规划定稿，待评审　|　日期：2026-12-06
+> 版本：V2.2　|　状态：v0.5.2 已实现；v0.6.0 待开工　|　日期：2026-12-06
 
 ---
 
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 变更内容 | 章节定位 |
 |---|---|---|---|
+| V2.2 | 2026-12-06 | v0.5.2 落地并**推翻 V2.1 的三处误判**：实测证明 `ResilientSync` 早有版本向量且会拦 `stale`，「静默数据毁灭」不成立。改为修四处真漏洞——默认不删远端、并集写清单、push 前 merge 版本向量、报出条数与设备；消亡期销毁改 `prune_refs` 精确删；D6–D8 拍板；全量 467 通过 | 3.5 / 4 / 10 / 11 |
 | V2.1 | 2026-12-06 | 拍板「同一身份双设备」——发现 `sync.push()` 是镜像式删除（`to_delete = remote_refs - local_refs`），同身份双写会静默删远端密文，新增 §3.5 同步语义重构与 v0.5.2 止血层；拍板模型走独立离线包，新增 §3.6；`model update` 收编 `EgressGate`，F5 扩为三个动作；新增 P10–P12 | 3.4 / 3.5 / 3.6 / 4 / 5 / 11 |
 | V2.0 | 2026-12-06 | 重构为四大议题并列（目录 / 文件操作 / 图形化 / 数据交互）；新增「元数据补全」发现——`items` 表无 `name`/`mime`/`path`，入库即丢失文件名与类型；新增 UDI 三端口与 EgressGate 统一出站闸门规范；`export` 与 `sync push` 收编为出站动作；v0.9.0 从「写协议」改为「闸门 + 双身份闭环 + 协议」 | 全文 |
 | V1.0 | 2026-12-06 | 首版：确立 v0.6.0→v1.0 交付序列，拍板虚拟目录与本地 Web UI 两项架构决策 | 全文 |
@@ -234,7 +235,9 @@ v0.9.0 的验收标准由此具体化：**不是「写了份协议文档」，�
 
 ### 3.5 同步语义：从镜像到多写者合并（P10）
 
-**现状是镜像，不是同步。** `dsai/core/sync.py` 的 `push()` 用集合差删除远端：
+**`NetworkSync` 是镜像写，`ResilientSync` 是镜像写 + 版本向量把关。**
+
+`dsai/core/sync.py` 的 `push()` 原本用集合差删除远端：
 
 ```python
 to_delete = sorted(remote_refs - local_refs)   # 远端有、本地没有 → 删掉
@@ -242,31 +245,53 @@ for ref in to_delete:
     self.remote.delete(self._data_key(ref))
 ```
 
-`manifest.enc` 整体覆盖写，`grep conflict` 零命中，无版本向量、无 per-item 时钟、无墓碑。这在「单设备 + 一次性迁移」场景下可用；一旦同身份双设备各自写入，就是**静默数据毁灭**：
+`manifest.enc` 整体覆盖写，`grep conflict` 在 `sync.py` 里零命中——但**冲突检测不在这个文件**，而在 `sync_recovery.py` 的 `ResilientSync`（CLI 实际调用的正是它）。它以 `device_id → counter` 维护版本向量，判 `stale` / `conflict` 时返回 `blocked`、不覆盖。
 
-| 步骤 | 机器 A | 机器 B | 远端 |
+所以 V2.1 初稿断言「无冲突检测、静默数据毁灭」是**误判**，实测已推翻（见下方第一层）。真正存在灾难路径的是绕开 `ResilientSync` 直接用 `NetworkSync` 的情形：
+
+| 步骤（裸 `NetworkSync`，CLI 不走这条路） | 机器 A | 机器 B | 远端 |
 |---|---|---|---|
 | 初始 | 10 条 | 2 条（未 pull） | 10 条 |
-| B 执行 `sync push` | 10 条 | 2 条 | **只剩 2 条**，A 的 8 条密文被 delete |
-| A 执行 `sync pull` | 想拉回 | — | manifest 里已无那 8 条 → **A 无报错地丢了 8 条** |
+| B push | 10 条 | 2 条 | 只剩 2 条，A 的 8 条密文被 delete |
+| A pull | 无从恢复 | — | 8 条密文已不存在 |
 
-`sync.py` 模块注释写的「多设备一致」是乐观措辞，实际是**镜像同步、单写者**。该注释随 v0.5.2 一并修正，不再对外宣称「多设备一致」直到 §3.5 第二层落地。
+v0.5.2 起 `NetworkSync.push()` 默认也不再删除，这条路一并封掉；而在 `ResilientSync` 里，B 在第一步就被 `stale` 拦下。**真正残留的是第一层列出的四处。**
 
-**P10 拍板结果：支持同一身份双设备。** 因此必须把镜像语义改造成多写者合并，分两层做，不许合并成一步。
+**P10 拍板结果：支持同一身份双设备。** 因此要把镜像语义改造成多写者合并，分两层做，不许合并成一步。
 
-#### 第一层：v0.5.2 止血（P0，先上线）
+#### 第一层：v0.5.2 止血（**已实现**，据实测修订）
 
-只做一件事——**把静默毁灭变成显式拒绝**，约 30 行：
+**先纠正 V2.1 初稿**：初稿写「无版本向量、无冲突检测、静默数据毁灭」，实测不符。`ResilientSync` 早有版本向量（`device_id → counter`），`stale` / `conflict` 时返回 `blocked` 且不覆盖。探针复现：
 
-| 改动 | 内容 |
+```
+A 5 条（vv={X:1}）  B 5 条（vv={X:1}）  vv 同值 -> 'ok'
+B push -> blocked=False  uploaded=2 deleted=0
+A push -> blocked=True   reason=stale        <- 拦住了
+```
+
+即在当前实现下，「静默删掉对端唯一备份」**构造不出来**——要 vv 相等还得条目集合不同，而 `pull` 同时下载条目与合并 vv，这两件事不会脱节。真正漏的是下面四处：
+
+| 漏洞 | 代码事实 | 修法（已落地） |
+|---|---|---|
+| **删除无前提** | `to_delete = remote_refs - local_refs` 直接删密文；「本地已 pull 过」只是隐含假设 | 默认**永不删除**，只报 `pending_prune`。两条显式窄路：`prune_refs={ref}` 精确删（消亡期销毁用）、`allow_prune=True` / `--prune` 镜像覆盖 |
+| **清单只写本地** | 本地删掉的条目，远端密文还在但清单里没了；`pull` 按清单遍历 → 备份实际已失效 | 清单改写为「本地 ∪ 远端独有」并集，`pull` 仍能把删掉的条目恢复回来 |
+| **计数器会被抹** | `_push_impl` 用本地 `self._vv` 写清单，会把对端 counter 抹成旧值，对端据此误判 `ok` | push 前 `_vv_merge(local, remote)` 逐设备取 max，再推进本机计数 |
+| **拦了没出路** | 只打印「先 pull」，不说有多少条、也不说哪台设备写的 | `status` 与 blocked 结果报 `ahead` / `behind` 条数、`device_id` / `remote_device_id` / `same_device` |
+
+**实际交付**
+
+| 项 | 内容 |
 |---|---|
-| `device_id` | 首次启动生成 UUID，存 `~/.dsai/.meta/device.json`；**与 DID 无关**，同一 DID 可有多个 device_id |
-| manifest 增字段 | `device_id`（写入时落），`version: 2` |
-| `push` 前置检查 | 远端 manifest 的 `device_id` ≠ 本地 且 `remote_refs - local_refs` 非空 → **中止 push**，报 `E_SYNC_FOREIGN_WRITE`，退出码 5，提示「检测到另一台设备的写入，请先 `sync pull`」 |
-| `push --force-overwrite` | 显式覆盖（沿用旧的删除行为），要求二次确认，写审计 |
-| `status` | 增显 `device_id` 与远端 `device_id` 是否一致 |
+| `dsai/core/sync_recovery.py` | `push_resilient(allow_prune=False, prune_refs=None)`；`_push_impl` 并集写清单；`RULE_SYNC_PRUNE` 审计；`status()` 增设备可辨性字段；`_refs` / `_ahead_refs` / `_behind_refs` 辅助 |
+| `dsai/core/sync.py` | 头部不变式据实改写；`NetworkSync.push(allow_prune=False, prune_refs=None)` 同样默认不删、并集写清单，两条类语义对齐 |
+| `dsai/extinction/destroy.py` | 网络侧销毁改为 `push(prune_refs={ref})`——只销毁被遗忘的那一条，不再连带清掉其他设备的远端条目 |
+| `dsai/cli.py` | `sync push [--prune]`；成功时提示保留条数与 `--prune`；blocked 时报条数；`sync status` 显示写入设备与远端独有数 |
+| `tests/test_sync_multidevice.py` | 9 项：默认保留、显式清理、审计留痕、counter 不倒退、stale 报数、pull 后收敛、设备可辨、清单带 `device_id`、pull 恢复已删条目 |
+| `tests/test_sync.py` | 原 `test_push_removes_deleted` 拆为三例：默认保留 / `prune_refs` 精确删 / `allow_prune` 镜像覆盖 |
 
-**验收**：两台机器同一 keyfile，A push 10 条 → B push 必须失败并给出可执行提示；B 先 pull 再 push 成功；全程无密文被静默删除。
+**验收结果**：全量 `467 passed`（基线 456 + 11）；`smoke_cli.py` 40/40。
+
+**未做（留给 v0.6.0 F7）**：`rev` / `updated_at` / 墓碑 / 冲突副本 / `sync conflicts`。v0.5.2 只保证「不删、不抹、说清楚」，不保证「双写自动合并」——同身份双设备今天的行为是**要么同步、要么明确拒绝**。
 
 #### 第二层：v0.6.0 合并（F7，正确性）
 
@@ -338,7 +363,7 @@ for ref in to_delete:
 
 | 版本 | 主题 | 核心交付 |
 |---|---|---|
-| **v0.5.2** | 止血 | 同步拒绝跨设备覆盖（`device_id` + `E_SYNC_FOREIGN_WRITE`）；不改功能，只消除静默数据毁灭 |
+| **v0.5.2** | 止血 ✅ **已发布** | 同步拒绝跨设备覆盖：默认不删远端、并集写清单、版本向量不倒退、状态报设备与条数；消亡期改精确销毁 |
 | **v0.6.0** | 地基 | 元数据三列 + 批量导入 + 虚拟目录 + 非交互入口 + 出站策略字段与最小收编（`export`/`sync push`/`model update` 三动作）+ 同步合并语义 + 模型离线包 |
 | **v0.7.0** | 门面 | 本地 Web UI v1（只读：目录树 / 搜索 / 时间线 / 详情） |
 | **v0.8.0** | 提炼 | 知识库问答（RAG）+ 实体与关系 + 周期回顾 |
@@ -484,9 +509,8 @@ PyPI（`pip install dsai-os`）、winget / Homebrew、文档站（快速开始 /
 | D3 | Web UI v1 是否开写操作 | 只读 |
 | D4 | 导入是否强制先 dry-run | 不带 `--yes` 时先报告后确认 |
 | D5 | 是否支持图片/音视频导入 | 暂不支持，显式计入「跳过」 |
-| D6 | `never` 档具体包含哪些 | 主密钥、DID 私钥、原始 PII 明文、未脱敏健康数据；AI 无权解除 |
-| D7 | 出站策略默认值如何定 | 按分类默认 + AI 个案建议 + 用户可改；含 PII 或 `sensitive` 一律 `gated` 起 |
-| D8 | v0.6 是否先落 `egress_policy` 字段 | 先落库（避免二次迁移），闸门完整实现留 v0.9 |
+
+D6–D8 已于 V2.2 按推荐值拍板，见 §11 P13–P15。
 
 ## 11. 已拍板决策
 
@@ -504,6 +528,9 @@ PyPI（`pip install dsai-os`）、winget / Homebrew、文档站（快速开始 /
 | P10 | 是否支持同一身份双设备 | **支持**。但当前 `push` 是镜像式删除，必须先 v0.5.2 止血、v0.6.0 改合并；两层都要，不许只做一层 |
 | P11 | 模型是否内置 | **内置方式 = 独立离线包**，不动 exe（14 MB）；另发 `dsai-models-*.zip` + `model import/export`，sha256 校验 |
 | P12 | `model update` 是否收编闸门 | **是**。它是全库唯一真实出站动作，归 `gated` + 域名白名单 + `--offline` 可全关 |
+| P13 | `never` 档具体包含哪些（原 D6） | 主密钥、DID 私钥、原始 PII 明文、未脱敏健康数据；**AI 无权解除** |
+| P14 | 出站策略默认值如何定（原 D7） | 按分类默认 + AI 个案建议 + 用户可改；含 PII 或 `sensitive` 一律 `gated` 起 |
+| P15 | v0.6 是否先落 `egress_policy` 字段（原 D8） | **先落库**，避免二次迁移；闸门完整实现留 v0.9 |
 
 ---
 

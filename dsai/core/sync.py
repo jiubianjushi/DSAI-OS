@@ -9,11 +9,14 @@ DSAI-OS 成熟期 — 网络双活（加密托管 + 增量同步 + 可迁移）
   与用主密钥加密的清单 ``manifest.enc``，明文与主密钥永不离开本地。
 - **网络存储方永不接触主密钥或分片**：清单含元数据（schema/分类/tags/PII/
   embedding），一律主密钥加密后才上传；密钥恢复走离线 Shamir 分片。
-- **增量同步**：``push`` 只上传远端缺失的密文，删除远端多出的条目。
+- **增量同步**：``push`` 只上传远端缺失的密文；**默认不删除**远端多出的条目
+  ——没有墓碑时无法区分「本地删了」与「本地从未有过」，删除须显式 ``--prune``。
+- **并发写由版本向量把关**：多设备写同一身份时，``ResilientSync`` 判定
+  ``stale`` / ``conflict`` 即拒绝覆盖并只报告，不替用户做静默取舍。
 - **可迁移**：``pull`` 在新设备上重建保险箱（下载密文 + 解密清单 + 重建索引）。
 
 审计日志（access_log）属设备本地数据，不参与同步——同步保证「数据」跨设备
-一致，审计痕迹保留在各自设备。
+一致（前提是各设备先 ``pull`` 追平），审计痕迹保留在各自设备。
 """
 
 import json
@@ -173,17 +176,27 @@ class NetworkSync:
         return f"{DATA_PREFIX}{ref[:2]}/{ref[2:]}"
 
     # ---- push：增量上传密文 ----
-    def push(self) -> dict:
-        """增量同步：只上传远端缺失的密文，删除远端多出的条目，最后写清单。
+    def push(self, allow_prune: bool = False,
+             prune_refs=None) -> dict:
+        """增量同步：上传远端缺失的密文，最后写清单。
 
-        返回 ``{uploaded, deleted, unchanged, total}``。
+        ``allow_prune=False``（默认）时**不删除**远端独有条目——没有墓碑就
+        无法区分「本地删了」与「本地从未有过」，误删等于替用户销毁另一台
+        设备唯一的备份。远端独有条目会并回清单（否则只留密文不留索引，
+        ``pull`` 恢复不回来），并在返回值 ``pending_prune`` 中报告。
+
+        删除有两条窄路，都必须显式：
+        - ``prune_refs={ref, ...}``：只删这几条（消亡期销毁用，精确）
+        - ``allow_prune=True``：按旧行为删掉远端所有本地没有的条目（镜像覆盖）
+
+        返回 ``{uploaded, deleted, pending_prune, kept, unchanged, total}``。
         """
         manifest = self._build_manifest()
         local_refs = {it["ref"] for it in manifest["items"]}
 
-        remote_manifest = self._remote_manifest()
+        remote_manifest = self._remote_manifest() or {}
         remote_refs = {
-            it["ref"] for it in (remote_manifest or {}).get("items", [])
+            it["ref"] for it in remote_manifest.get("items", [])
         }
 
         to_upload = sorted(local_refs - remote_refs)
@@ -193,16 +206,39 @@ class NetworkSync:
                 raise RuntimeError(f"local ciphertext missing: {ref}")
             self.remote.put(self._data_key(ref), local_path.read_bytes())
 
-        to_delete = sorted(remote_refs - local_refs)
+        remote_only = sorted(remote_refs - local_refs)
+        prune_set = set(prune_refs or ())
+        if allow_prune:
+            to_delete = remote_only
+        else:
+            to_delete = [r for r in remote_only if r in prune_set]
         for ref in to_delete:
             self.remote.delete(self._data_key(ref))
+
+        deleted_set = set(to_delete)
+        kept = [r for r in remote_only if r not in deleted_set]
+        if kept:
+            # 只留密文不留索引等于没留：pull 按清单遍历，清单里没有就恢复不回来
+            keep = set(kept)
+            remote_items = {it["ref"]: it for it in remote_manifest.get("items", [])}
+            manifest["items"] = list(manifest["items"]) + [
+                remote_items[r] for r in kept if r in remote_items
+            ]
+            remote_emb = {e["ref"]: e for e in remote_manifest.get("embeddings", [])}
+            manifest["embeddings"] = list(manifest.get("embeddings", [])) + [
+                remote_emb[r] for r in kept if r in remote_emb
+            ]
+        else:
+            keep = set()
 
         self.remote.put(MANIFEST_KEY, self._encrypt_manifest(manifest))
 
         return {
             "uploaded": to_upload,
             "deleted": to_delete,
-            "unchanged": sorted(local_refs & remote_refs),
+            "pending_prune": kept,
+            "kept": sorted(keep),
+            "unchanged": sorted((local_refs & remote_refs) | keep),
             "total": len(local_refs),
         }
 

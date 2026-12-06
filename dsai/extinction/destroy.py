@@ -119,10 +119,10 @@ class Shredder:
             self._remove_tombstone(ref)
             raise RuntimeError(f"删除失败（密文不存在）: {ref}")
 
-        # 3. 网络侧同步销毁（远端多出的密文被 push 清除）
+        # 3. 网络侧同步销毁（只销毁这一条，不连带清掉其他设备的远端条目）
         sync_info = None
         if self._sync is not None:
-            sync_info = self._sync.push()
+            sync_info = self._sync.push(prune_refs={ref})
 
         return {"ref": ref, "tombstone": snap, "synced": sync_info}
 

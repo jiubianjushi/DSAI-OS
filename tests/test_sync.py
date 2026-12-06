@@ -68,14 +68,40 @@ class TestPush:
         assert r["uploaded"] == [new_ref]
         assert len(r["unchanged"]) == 2
 
-    def test_push_removes_deleted(self, vault, remote, mk):
+    def test_push_keeps_deleted_by_default(self, vault, remote, mk):
+        """v0.5.2：默认不删远端，只报告待清理（防止误删对端唯一备份）。"""
         refs = _fill(vault, 2)
         sync = NetworkSync(vault, remote, mk)
         sync.push()
 
         vault.delete(refs[0])
         r = sync.push()
+        assert r["deleted"] == []
+        assert r["pending_prune"] == [refs[0]]
+        assert r["kept"] == [refs[0]]
+        assert sync.status()["remote_count"] == 2, "远端备份必须仍在"
+
+    def test_push_removes_deleted_with_prune_refs(self, vault, remote, mk):
+        """消亡期销毁：只删指定 ref，不连带清掉其他远端条目。"""
+        refs = _fill(vault, 2)
+        sync = NetworkSync(vault, remote, mk)
+        sync.push()
+
+        vault.delete(refs[0])
+        r = sync.push(prune_refs={refs[0]})
         assert r["deleted"] == [refs[0]]
+        assert r["pending_prune"] == []
+
+    def test_push_allow_prune_mirrors(self, vault, remote, mk):
+        """显式镜像覆盖：删掉远端所有本地没有的条目。"""
+        refs = _fill(vault, 2)
+        sync = NetworkSync(vault, remote, mk)
+        sync.push()
+
+        vault.delete(refs[0])
+        r = sync.push(allow_prune=True)
+        assert r["deleted"] == [refs[0]]
+        assert sync.status()["remote_count"] == 1
 
 
 class TestStatus:
