@@ -27,7 +27,7 @@ Download the asset for your platform and `SHA256SUMS` from the [v1.0.0 release](
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
-The binaries are built by GitHub Actions from release tags. They are not represented as platform-signed, notarized or bit-for-bit reproducible artifacts.
+The binaries were built by GitHub Actions from the same source as the release tag (the all-green build was a `workflow_dispatch` run after macOS arm64 tag-run queue timeouts). They are not represented as platform-signed, notarized or bit-for-bit reproducible artifacts.
 
 ### Python package
 

@@ -18,10 +18,22 @@
 
 完整安装、升级、备份与维护者发布步骤见 [`docs/distribution.md`](distribution.md)。
 
+Release 资产来自三平台全绿构建 `47888453240`（源码提交 `c6d5c1e`）。最终 tag 是 `18bb422`，两者**代码与构建配置完全相同**，唯一差异是发布说明中补记了 runner 切换过程；tag 构建再次遇到 macOS arm64 容量排队，故没有用失败的 tag 运行覆盖已验证的产物。
+
 校验：
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS
+```
+
+`SHA256SUMS` 五行取自 GitHub 服务端 asset digest，并与本地产物哈希逐一核对一致：
+
+```text
+182b3cc84485885aa7cb4808daff15af2f4928eb39bdb449dcbf6551531dc80d  dsai-linux-x64
+769922fcf14506c28442ea562320b8a17d913e2da8579023b0ade8fadf0dcec2  dsai-macos-arm64
+8a78a77484a6e7dee3ff926c3d3e024f49d16e7033fb17f08d03cdfd13b59934  dsai-windows-x64.exe
+2832cbe483d8ecdcfb9ff4ddd3940db35b1066991ba811a4bdd720d2a3b9ad71  dsai_os-1.0.0-py3-none-any.whl
+2dcfee1cc11364ed97e4e1b008a70b613e3a52e7ce58875ea353a98ca12ca7df  dsai_os-1.0.0.tar.gz
 ```
 
 `SHA256SUMS` 只证明所下载字节与 Release 上的摘要一致；它不是代码签名、公证或发布者身份证明。二进制未宣称 bit-for-bit 可复现，macOS/Windows 的未知发布者提示应按平台流程处置，不要绕过校验下载第三方分流包。

@@ -1,6 +1,6 @@
 # DSAI-OS 下一步规划：目录 · 文件操作 · 图形化 · 数据交互 · 同步 · 模型
 
-> 版本：V3.4　|　状态：**v1.0 分发已交付**（M1–M9；v0.6.0 地基 M1–M5、v0.7.0 门面 M6、v0.8.0 提炼 M7、v0.9.0 闸门 M8、v1.0 分发 M9），版本号已 bump 到 1.0.0，发布收尾进行中　|　日期：2026-12-08
+> 版本：V3.4　|　状态：**v1.0.0 分发已发布**（M1–M9；v0.6.0 地基 M1–M5、v0.7.0 门面 M6、v0.8.0 提炼 M7、v0.9.0 闸门 M8、v1.0 分发 M9）　|　日期：2026-12-08
 
 ---
 
@@ -8,7 +8,7 @@
 
 | 版本 | 日期 | 变更内容 | 章节定位 |
 |---|---|---|---|
-| V3.4 | 2026-12-08 | **M9 分发落地（v1.0）**：新增 `dsai doctor`（登录前诊断、JSON、退出码 0/5/1、19 项单测与 1 条冒烟）；`setup.py` 元数据从唯一版本源读取、补 `MANIFEST.in`，`python -m build` + `twine check` + 干净 venv 装 wheel 实测；新增 `packaging/winget/` 三清单与 `packaging/homebrew/dsai-os.rb`；新增 `docs/distribution.md`、`docs/security-boundary-facts.md`、`README.en.md` 与纯静态 `docs/site/`；`SECURITY.md` 把规划性措辞改为当前事实。**明确边界**：未实际上传 PyPI、包管理器清单未经官方收录，哈希与审计没有被写成发布者身份或第三方背书 | 9.1 / 11 / 12 |
+| V3.4 | 2026-12-08 | **M9 分发落地并发布（v1.0.0）**：新增 `dsai doctor`（登录前诊断、JSON、退出码 0/5/1）；`setup.py` 元数据从唯一版本源读取、补 `MANIFEST.in`，`python -m build` + `twine check` + 干净 venv 装 wheel 实测；新增 `packaging/winget/` 三清单与 `packaging/homebrew/dsai-os.rb`（发布后用服务端 digest 回填）；新增 `docs/distribution.md`、`docs/security-boundary-facts.md`、`README.en.md` 与纯静态 `docs/site/`；`SECURITY.md` 把规划性措辞改为当前事实。tag `v1.0.0`，Release 5 资产 + `SHA256SUMS`；`macos-latest` 排队超时、`macos-14` 配置不支持，固定 `macos-15` 后三平台构建通过。**明确边界**：未实际上传 PyPI、包管理器清单未经官方收录，哈希与审计没有被写成发布者身份或第三方背书 | 9.1 / 11 / 12 |
 | V3.3 | 2026-12-07 | **M8 发布收尾（v0.9.0）**：版本号 bump 到 `0.9.0`（`__init__.py` / `setup.py` / README 三处 / `SECURITY.md`，6 行）；tag `v0.9.0` 触发三平台构建；模型离线包第四次沿用 v0.6.0；`SHA256SUMS` 只覆盖本版 3 个二进制。**发布验证阶段抓出并修掉一个漏洞**：闸门只查凭证的 `inherit.no_reshare`、没查条目的 `no-reshare` 标签，于是入站数据可被「自己给自己签一张允许再分发的 lease」转出去 → `judge()` 第 6 步插入数据侧标签判定（外部目标、凭证之前，无条件拒），补 6 个测试 + 1 条冒烟。另修：`--help` 退出码说明只到 5（补 6）、`egress cap list` 次数显示上限而非剩余 | 8.2 / 11 |
 | V3.2 | 2026-12-07 | **M8 闸门与协议落地（v0.9.0）**：`EgressGate` 凭证层（验签→撤销→生效/过期→次数→aud/res/cap→再分发，七类拒绝码全部映射退出码 6）；设备凭证（同身份同步，**只能用户签发**，闸门不代劳）；`dsai sync push` 加整体闸门 + 放行审计；`dsai/core/ports.py` 三端口（内部/出站/入站）——出站端口没有 `read()`，入站端口隔离落 `/ingress/<did8>` 且强制 `shared`+`gated`；`dsai/trading/bundle.py` 脱敏副本 bundle（Ed25519→X25519 换算 + HKDF + AES-256-GCM + AAD 绑 bundle_id/ref8）；`trade export-bundle` / `inspect-bundle` / `import-bundle` + `egress cap issue|list|revoke` + `trade lease --save`；`docs/egress-gate-spec.md` 与 `docs/trade-protocol.md`（含字节级测试向量）。**修既有缺陷**：撤销表跨实例不可见（同进程刚 revoke 仍放行）、`E_NO_CAP` 等新码漏映射退出码（落到 1 而非 6） | 8.1 / 11 / 12 |
 | V3.1 | 2026-12-07 | **M7 发布收尾（v0.8.0）**：版本号 bump 到 `0.8.0`（`__init__.py` / `setup.py` / README / SECURITY，5 处）；tag `v0.8.0` 触发三平台构建；模型离线包沿用 v0.6.0（权重未变）；`SHA256SUMS` 只覆盖本版 3 个二进制且值取自 Release asset `digest`；修正 §7.1 「5 表」笔误（实为 6 表） | 7.2 / 11 |

@@ -165,5 +165,5 @@ Homebrew tap 或 `homebrew-core`（以各自当期政策为准）。本仓库不
 - 干净 venv 安装 wheel：`dsai --version` 为 **v1.0.0**；真实 `put` 成功并识别 PII/实体；
   `dsai doctor` 为 **16 正常 / 0 注意 / 0 需处理 / 3 跳过，退出码 0**。
 - PyPI：**尚未上传**；`pip install dsai-os` 是发布流程目标，不应被读成当前可安装事实。
-- Release：三平台二进制由 `v1.0.0` tag 的 CI 构建；wheel/sdist 在本地构建后上传，五个资产均进入同目录 `SHA256SUMS`。
+- Release：三平台二进制来自与 tag 代码相同的全绿构建 `47888453240`（`macos-latest` 超时、`macos-14` 配置不支持，改用 `macos-15` arm64）；wheel/sdist 在本地从最终代码构建后上传，五个资产均进入同目录 `SHA256SUMS`。
 - winget / Homebrew：**仓库内清单已提供；官方仓库收录与本机包管理器安装尚待外部流程**。

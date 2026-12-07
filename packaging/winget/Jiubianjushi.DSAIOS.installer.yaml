@@ -6,6 +6,6 @@ Commands:
 Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/jiubianjushi/DSAI-OS/releases/download/v1.0.0/dsai-windows-x64.exe
-  InstallerSha256: TO_BE_FILLED_FROM_V1_0_0_RELEASE_ASSET_DIGEST
+  InstallerSha256: 8a78a77484a6e7dee3ff926c3d3e024f49d16e7033fb17f08d03cdfd13b59934
 ManifestType: installer
 ManifestVersion: 1.6.0
