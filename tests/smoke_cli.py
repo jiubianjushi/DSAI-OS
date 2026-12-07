@@ -417,7 +417,7 @@ def main():
             any_ref = list(app.vault.query())[0]["ref"]
             kb.correct(any_ref, add=["冒烟测试员:人"], note="smoke")
             ok = bool(app.vault.list_corrections(limit=3))
-            results.append(("PASS" if ok else "FAIL", "提炼层", "纠正留痕"))
+            results.append(("PASS" if ok else "FAIL", "提炼层", "纠正留痕", ""))
             print(f"[{'PASS' if ok else 'FAIL'}] {'提炼层':12} {'纠正留痕':32}")
 
             # 无模型时必须降级为检索，且不生成任何文字
@@ -460,7 +460,7 @@ def main():
             cap = app.gate.issue_device_cap(app.identity, ttl_hours=1) \
                 if hasattr(app.gate, "issue_device_cap") else None
             ok = cap is not None and app.gate.load_device_cap() is not None
-            results.append(("PASS" if ok else "FAIL", "闸门层", "设备凭证签发"))
+            results.append(("PASS" if ok else "FAIL", "闸门层", "设备凭证签发", ""))
             print(f"[{'PASS' if ok else 'FAIL'}] {'闸门层':12} {'设备凭证签发':32}")
 
             app._cmd_sync(["sync", "push", "--remote", str(remote_g)])
@@ -495,7 +495,7 @@ def main():
                  license_terms={"purpose": "analysis", "no_reshare": True})
             from dsai.trading.bundle import inspect_bundle as _insp
             ok = _insp(bout)["sums_ok"]
-            results.append(("PASS" if ok else "FAIL", "闸门层", "bundle 摘要校验"))
+            results.append(("PASS" if ok else "FAIL", "闸门层", "bundle 摘要校验", ""))
             print(f"[{'PASS' if ok else 'FAIL'}] {'闸门层':12} {'bundle 摘要校验':32}")
 
             res = _imp(bout, peer.get_master_key(), peer.did)
@@ -543,6 +543,65 @@ def main():
                             f"{type(e).__name__}: {e}"))
             print(f"[FAIL] 闸门层       闸门协议整体               {type(e).__name__}: {e}")
 
+        # ---- 分发层：v1.0 装上之后第一件事就是能自证状态 ----
+        try:
+            from dsai.core.doctor import Doctor as _Doc
+            from dsai.cli_contract import parse_global as _pg
+            from dsai.cli import DSAIOS as _App
+
+            # 上一段把设备凭证撤销了；这里重签一张，回到「正常用户」状态再自检，
+            # 否则测的是「撤销后该报警」而不是「健康时不该报警」
+            app._egress_cap(["issue"])
+            rep = _Doc(app.identity, app.vault, app.gate).run()
+            ok = rep["status"] == "ok" and rep["summary"]["fail"] == 0
+            warn_ids = [c["id"] for c in rep["checks"] if c["level"] == "warn"]
+            results.append(("PASS" if ok else "FAIL", "分发层", "自检全绿",
+                            "" if ok else f"{rep['summary']} {warn_ids}"))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'分发层':12} {'自检全绿':32} "
+                  f"{rep['status']}")
+
+            # 每一项都必须有结论与建议，不能只有标题
+            bad = [c["title"] for c in rep["checks"]
+                   if c["level"] in ("warn", "fail") and not c["hint"]]
+            ok = not bad
+            results.append(("PASS" if ok else "FAIL", "分发层", "建议不缺失",
+                            "" if ok else ", ".join(bad)))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'分发层':12} {'建议不缺失':32} "
+                  f"{'ok' if ok else bad[0]}")
+
+            # 错密码：doctor 必须报结论并退出 1，而不是卡在登录上
+            probe = _App(_pg(["doctor"]))
+            import os as _os
+            _os.environ["DSAI_PASSWORD"] = "definitely-not-it-1"
+            code = probe._run_doctor_early(
+                __import__("dsai.core.identity", fromlist=["SovereignIdentity"])
+                .SovereignIdentity(str(app.identity.data_dir)))
+            ok = code == 1
+            results.append(("PASS" if ok else "FAIL", "分发层", "错密码可诊断",
+                            "" if ok else f"exit={code}"))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'分发层':12} "
+                  f"{'错密码可诊断':32} exit={code}")
+
+            # 密文缺失必须报 fail，而不是「看起来正常」
+            ref0 = list(app.vault.query())[0]["ref"]
+            cipher = app.vault.raw_dir / ref0[:2] / ref0[2:]
+            keep = cipher.read_bytes()
+            cipher.unlink()
+            rep2 = _Doc(app.identity, app.vault, app.gate).run()
+            cipher.write_bytes(keep)          # 立刻复原，别把后面的检查带坏
+            ok = rep2["status"] == "fail" and any(
+                c["id"] == "ciphertext.missing" and c["level"] == "fail"
+                for c in rep2["checks"])
+            results.append(("PASS" if ok else "FAIL", "分发层", "损坏可发现",
+                            "" if ok else str(rep2["summary"])))
+            print(f"[{'PASS' if ok else 'FAIL'}] {'分发层':12} "
+                  f"{'损坏可发现':32} {rep2['status']}")
+        except Exception as e:
+            results.append(("FAIL", "分发层", "自检整体",
+                            f"{type(e).__name__}: {e}"))
+            print(f"[FAIL] 分发层       自检整体                 "
+                  f"{type(e).__name__}: {e}")
+
         # ---- 汇总 ----
         print("\n" + "=" * 90)
         total = len(results)
@@ -551,7 +610,9 @@ def main():
         print(f"冒烟结果：{passed}/{total} PASS，{failed} FAIL")
         if failed:
             print("\n失败项：")
-            for status, phase, label, detail in results:
+            for row in results:
+                status, phase, label = row[0], row[1], row[2]
+                detail = row[3] if len(row) > 3 else ""
                 if status == "FAIL":
                     print(f"  - [{phase}] {label}: {detail}")
         print("=" * 90)

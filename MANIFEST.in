@@ -1,0 +1,21 @@
+# sdist 里该带什么：文档与构建所需，不带开发环境产物。
+include README.md
+include README.en.md
+include LICENSE
+include SECURITY.md
+include CONTRIBUTING.md
+include CODE_OF_CONDUCT.md
+include requirements-lock.txt
+include dsai.spec
+recursive-include docs *.md
+recursive-include docs/site *.html *.css
+recursive-include packaging *.rb *.md *.yaml *.yml
+recursive-include examples *
+
+# 明确不打包的东西（免得 venv/ 与 dist/ 被误收进 sdist）
+# 注意：tests/ **保留**在 sdist 里——它是可复现验证的一部分，
+# 只装 wheel 的人拿不到它（find_packages 已排除），只有拿 sdist 的人能跑。
+prune venv
+prune build
+prune dist
+global-exclude *.py[cod] __pycache__/* *.so *.dll *.exe

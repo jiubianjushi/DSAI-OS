@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="DSAI-OS v1.0 文档站：安装、导入、协议规范、安全边界、命令参考与 FAQ。">
+  <title>DSAI-OS v1.0 · 数据主权 AI 操作系统</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container">
+      <a class="brand" href="#top"><span class="brand-mark">DS</span><span>DSAI-OS <small>v1.0.0</small></span></a>
+      <nav class="nav" aria-label="主导航">
+        <a href="#start">快速开始</a>
+        <a href="#import">导入指南</a>
+        <a href="#protocols">协议规范</a>
+        <a href="#security">安全边界</a>
+        <a href="#commands">命令参考</a>
+        <a class="nav-cta" href="../../README.en.md">English</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <p class="eyebrow">Local-first · Encrypted · Auditable</p>
+          <h1>你的数据，<br><span>你的 AI，你的主权。</span></h1>
+          <p class="lead">DSAI-OS 是一套本地优先的个人数据底座：加密存储、可审计出站闸门、可选本地模型，以及可被第二个实现复现的交换协议。它明确区分本机处理、密文同步与显式交付，不用一句“数据不出设备”掩盖真实通路。</p>
+          <div class="actions">
+            <a class="button primary" href="#start">5 分钟快速开始</a>
+            <a class="button" href="#security">先读安全边界</a>
+            <a class="button" href="../distribution.md">安装与升级</a>
+          </div>
+          <p class="hero-note">纯静态页面，无外部字体、脚本或网络依赖；直接打开本文件即可阅读。</p>
+        </div>
+        <aside class="hero-card" aria-label="快速命令">
+          <h2>从一条命令开始</h2>
+          <div class="mini-label">安装后检查环境</div>
+          <pre><code>dsai --version
+dsai doctor</code></pre>
+          <div class="mini-label">存入一条资料</div>
+          <pre><code>dsai put ./note.txt note
+dsai ls
+dsai search "关键词"</code></pre>
+          <div class="boundary-chip"><span aria-hidden="true">ⓘ</span><span><strong>doctor 在登录前运行。</strong>密码错误、密钥丢失或密文缺失时，仍能给出诊断而不是先卡在认证。</span></div>
+        </aside>
+      </div>
+    </section>
+
+    <div class="trust-strip">
+      <div class="container">
+        <div class="trust-item"><strong>AES-256-GCM</strong><span>条目与清单静态加密</span></div>
+        <div class="trust-item"><strong>本地 DID 与 Ed25519</strong><span>凭证签发与验证</span></div>
+        <div class="trust-item"><strong>退出码 6</strong><span>策略拒绝独立于执行错误</span></div>
+        <div class="trust-item"><strong>字节级测试向量</strong><span>协议可独立实现</span></div>
+      </div>
+    </div>
+
+    <section class="section" id="start">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Quick start</p>
+            <h2>快速开始</h2>
+            <a class="source" href="../distribution.md">完整安装与升级说明 →</a>
+          </div>
+          <p>推荐从官方 Release 的单文件二进制开始。下载资产和同目录的 <code>SHA256SUMS</code>，校验后再运行。包管理器清单在仓库中提供，但仓库清单不等于官方商店已经收录。</p>
+        </div>
+        <div class="grid-3">
+          <article class="card"><span class="step">01</span><h3>下载并校验</h3><p>Windows x64、macOS arm64、Linux x64 各有单文件资产。校验命令：<code>sha256sum -c --ignore-missing SHA256SUMS</code>。</p></article>
+          <article class="card"><span class="step">02</span><h3>创建身份</h3><p>首次运行会在 <code>~/.dsai</code> 建 DID 与加密身份文件。请设置强且唯一的主密码，开发方无法替你重置。</p></article>
+          <article class="card"><span class="step">03</span><h3>自检并备份</h3><p>运行 <code>dsai doctor</code>。完整备份 <code>.keys/</code>、<code>.meta/</code>、<code>raw/</code> 与数据库；只备份密文无法恢复。</p></article>
+        </div>
+        <div class="split-code" style="margin-top:26px">
+          <div>
+            <h3>二进制 / Python 包</h3>
+            <p>Python 包渠道的当前状态请以分发说明为准。未发布时不要用文档中的命令推断 PyPI 已经可安装。</p>
+          </div>
+          <pre><code># Release 二进制
+./dsai-linux-x64 --version
+./dsai-linux-x64 doctor
+
+# Python 3.10+，发布后
+python -m pip install dsai-os
+dsai --version
+dsai doctor
+
+# 源码
+python -m pip install -r requirements-lock.txt
+python dsai.py --version</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="import">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Import & recovery</p>
+            <h2>导入、导出与恢复</h2>
+            <a class="source" href="../../README.md#非交互使用脚本--自动化">中文 README 命令示例 →</a>
+          </div>
+          <p>批量导入默认先报告后确认。内容指纹是去重权威，路径只是投影；同名或同内容的重复项不会因为放在不同目录就变成两份数据。</p>
+        </div>
+        <div class="grid-2">
+          <article class="card">
+            <h3>推荐流程</h3>
+            <p>先 <code>import --into</code> 查看 dry-run，核对跳过项和重复项，再显式加 <code>--yes</code> 写入。非交互环境没有 <code>--yes</code> 会直接失败，不会挂起等待输入。</p>
+          </article>
+          <pre><code>dsai import ~/Documents --into /docs
+dsai import ~/Documents --into /docs --yes
+dsai --json import ~/Documents \
+  --into /docs --yes | jq '.data.imported'
+
+dsai ls /docs
+dsai get a3f2b8c9d0e1f2a3 --out ~/restore/</code></pre>
+        </div>
+        <div class="callout">
+          <strong>格式边界</strong>
+          <p>v1.0 的文本类导入是主路径；图片、音视频等显式计入跳过报告，不会被静默当作文本处理。导出时 <code>--out</code> 会恢复原文件名与扩展名。恢复前先确认身份文件与数据目录同源。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="protocols">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Protocols</p>
+            <h2>协议规范</h2>
+            <a class="source" href="../delivery-roadmap.md">路线图与实现说明 →</a>
+          </div>
+          <p>验收线不是“仓库内双身份自测通过”，而是不看本仓库代码的人能只读规范写出可互通的第二个实现。规范中的测试向量用于逐位对齐。</p>
+        </div>
+        <div class="protocol-list">
+          <a class="protocol" href="../egress-gate-spec.md"><span><strong>出站闸门规范</strong><small>三档策略、动作/目标三分法、九步判定、凭证校验、拒绝码与退出码、审计字段、互通清单。</small></span><span class="arrow">→</span></a>
+          <a class="protocol" href="../trade-protocol.md"><span><strong>交易 bundle 协议</strong><small>目录结构、MANIFEST 字段、Ed25519→X25519、HKDF、AES-256-GCM、字节级测试向量与入站复核。</small></span><span class="arrow">→</span></a>
+          <a class="protocol" href="../capability-spec.md"><span><strong>授权凭证规范</strong><small>签发、验签、委托链、范围、次数与撤销的基础原语。</small></span><span class="arrow">→</span></a>
+          <a class="protocol" href="../data-lifecycle-model.md"><span><strong>数据生命周期</strong><small>六阶段模型、虚拟目录、交易、归档、销毁与出站策略的关系。</small></span><span class="arrow">→</span></a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="security">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Threat model</p>
+            <h2>安全边界事实表</h2>
+            <a class="source" href="../security-boundary-facts.md">打开完整事实表 →</a>
+          </div>
+          <p>下表只列最容易被引申过度的几条。每条事实都标注状态：代码强制、有条件成立或不成立。审计、形式化验证和 TEE 在仓库中属于规划，不是 v1.0 已取得的能力。</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>常见主张</th><th>状态</th><th>准确边界</th></tr></thead>
+            <tbody>
+              <tr><td>数据绝不出设备</td><td><span class="status no">不成立</span></td><td>同步写出密文，导出可写明文，bundle 面向接收方，模型更新联网；默认本地处理不等于没有任何出站动作。</td></tr>
+              <tr><td>远端只拿到密文</td><td><span class="status yes">代码强制</span></td><td>限于内置同步格式：条目和清单都加密。仍可能观察到对象数量、大小、时间与访问模式。</td></tr>
+              <tr><td>有凭证就能导出任何东西</td><td><span class="status no">不成立</span></td><td><code>never</code> 无条件拒绝；入站 <code>no-reshare</code> 标签也拒绝向外部目标转发，即使另签 lease。</td></tr>
+              <tr><td>bundle 加密等于脱敏</td><td><span class="status no">不成立</span></td><td>接收方可解密；清单元数据是明文；二进制条目不能字段级脱敏；许可用途依赖对方履约。</td></tr>
+              <tr><td>撤销能追回已交付副本</td><td><span class="status no">不成立</span></td><td>撤销只改变本机后续判定，不删除对方的副本，也不跨设备自动同步撤销表。</td></tr>
+              <tr><td>哈希校验证明发布者身份</td><td><span class="status no">不成立</span></td><td>只证明字节与摘要一致；不是签名、公证或独立来源证明。</td></tr>
+              <tr><td>删除不可恢复</td><td><span class="status condition">有条件成立</span></td><td>应用层覆写并写墓碑；SSD 磨损均衡、快照、导出副本和离线设备不在保证范围。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout"><strong>发现不符？</strong><p>按 <a href="../../SECURITY.md">SECURITY.md</a> 私下报告，附版本、平台、最小复现和诊断输出；不要附主密码、私钥、真实明文或完整身份文件。</p></div>
+      </div>
+    </section>
+
+    <section class="section" id="commands">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">CLI reference</p>
+            <h2>命令参考摘要</h2>
+            <a class="source" href="https://github.com/jiubianjushi/DSAI-OS/blob/master/dsai/cli_contract.py">退出码唯一定义源 →</a>
+          </div>
+          <p>下面是导航索引，不替代 <code>dsai help</code> 与 <code>dsai &lt;命令&gt; --help</code>。脚本应使用 <code>--json</code>、<code>--no-prompt</code>、<code>--password-stdin</code>，并显式判断退出码。</p>
+        </div>
+        <div class="command-grid">
+          <div class="command"><code>put / ls / get</code><span>存入、浏览、取回与恢复原文件名</span></div>
+          <div class="command"><code>search / ask / review</code><span>检索、本地问答与周期回顾</span></div>
+          <div class="command"><code>import / export / paths</code><span>批量导入、导出与虚拟目录</span></div>
+          <div class="command"><code>stats / mask / sec</code><span>统计、敏感信息检测与安全评估</span></div>
+          <div class="command"><code>sync pull / push / status</code><span>密文同步；push 需要设备凭证</span></div>
+          <div class="command"><code>egress policy / cap / log</code><span>策略、设备凭证与出站审计</span></div>
+          <div class="command"><code>trade lease / export-bundle</code><span>签发 lease、生成接收方可解的交付包</span></div>
+          <div class="command"><code>trade import-bundle / inspect-bundle</code><span>入站复核、隔离落库与清单检查</span></div>
+          <div class="command"><code>model list / import / update</code><span>本地模型状态与离线包；update 是出站动作</span></div>
+          <div class="command"><code>key split / recover</code><span>Shamir 2/3 离线恢复分片</span></div>
+          <div class="command"><code>rm / tombstones</code><span>不可逆销毁与删除审计；操作需显式确认</span></div>
+          <div class="command"><code>doctor / ui</code><span>诊断；只读本地 Web 界面</span></div>
+        </div>
+        <div class="table-wrap" style="margin-top:26px">
+          <table>
+            <thead><tr><th>退出码</th><th>含义</th></tr></thead>
+            <tbody>
+              <tr><td>0</td><td>成功</td></tr>
+              <tr><td>1</td><td>通用错误</td></tr>
+              <tr><td>2</td><td>参数错误（含非交互下缺少 <code>--yes</code>）</td></tr>
+              <tr><td>3</td><td>数据不存在或引用无法解析</td></tr>
+              <tr><td>4</td><td>认证失败</td></tr>
+              <tr><td>5</td><td>部分成功或诊断有警告</td></tr>
+              <tr><td>6</td><td>策略拒绝：<code>never</code>、<code>--offline</code>、缺凭证或凭证失效</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="faq">
+      <div class="container">
+        <div class="section-head">
+          <div><p class="eyebrow">FAQ</p><h2>常见问题</h2></div>
+          <p>答案与仓库规范保持一致；遇到冲突时以对应规范原文和当前版本代码为准。</p>
+        </div>
+        <div>
+          <details open><summary>忘记主密码还能恢复吗？</summary><p>如果保存了 Shamir 2/3 分片及其各自口令，可以恢复主密钥；否则加密数据不可恢复。开发方没有密码重置接口，也不能读取你的明文。恢复前先备份当前数据目录。</p></details>
+          <details><summary>为什么 <code>sync push</code> 报 E_NO_CAP？</summary><p>自 v0.9 起，<code>gated</code> 档的外部存储目标必须有凭证。设备凭证只能由本机用户签发：<code>dsai egress cap issue</code>。拒绝是策略行为，退出码为 6，不是网络故障。</p></details>
+          <details><summary>收到 bundle 后能不能直接再转给第三方？</summary><p>若条款带 <code>no_reshare</code>，本实现入站会打标签，此后向外部目标导出会被硬拒，另签 lease 也不能绕过。其他实现可以忽略这个本地标签，所以法律与合同约束仍然必要。</p></details>
+          <details><summary>没有模型，AI 功能是不是假的？</summary><p>没有模型时 <code>ask</code> 走检索模式，给出来源而不编造生成内容；这是明确降级。可离线导入模型包，包内清单校验传输完整性，但不证明模型来源可信。</p></details>
+          <details><summary>我可以把远端目录放网盘吗？</summary><p>内置远端是目录抽象；放到网盘或挂载目录时，网盘会看到密文对象及其大小、时间和对象键。是否允许由你的网盘策略决定。DSAI-OS 不提供匿名网络或流量混淆。</p></details>
+          <details><summary>升级会重写我的数据吗？</summary><p>升级只替换程序，不应删除数据目录；但请先关闭程序并完整备份。降级和跨版本迁移不在自动兼容承诺内。升级后用 <code>dsai doctor</code> 复查。</p></details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container">
+      <span>DSAI-OS v1.0.0 · MIT · 文档站可离线使用</span>
+      <span>
+        <a href="../../README.md">中文 README</a>
+        <a href="../../README.en.md">English README</a>
+        <a href="../distribution.md">分发状态</a>
+        <a href="https://github.com/jiubianjushi/DSAI-OS">GitHub</a>
+      </span>
+    </div>
+  </footer>
+</body>
+</html>

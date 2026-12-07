@@ -11,7 +11,9 @@ __pycache__/
 *.pyo
 *.egg-info/
 dist/
+dist-pypi/
 build/
+build-pypi/
 venv/
 .env
 

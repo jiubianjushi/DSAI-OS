@@ -1,0 +1,21 @@
+PackageIdentifier: Jiubianjushi.DSAIOS
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Jiubianjushi
+PublisherUrl: https://github.com/jiubianjushi
+PackageName: DSAI-OS
+PackageUrl: https://github.com/jiubianjushi/DSAI-OS
+License: MIT
+LicenseUrl: https://github.com/jiubianjushi/DSAI-OS/blob/master/LICENSE
+ShortDescription: Local-first encrypted personal data vault with auditable egress controls.
+Description: DSAI-OS is a local-first personal data operating system. It provides AES-256-GCM encrypted storage, a local DID, search and optional local models, encrypted synchronization, and explicit capability-based controls for data egress and exchange.
+Moniker: dsai-os
+Tags:
+- privacy
+- encryption
+- local-first
+- personal-data
+- cli
+ReleaseNotesUrl: https://github.com/jiubianjushi/DSAI-OS/releases/tag/v1.0.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

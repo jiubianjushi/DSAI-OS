@@ -84,9 +84,12 @@ def test_version_exits_zero(home):
 
 
 def test_version_json_parseable(home):
+    from dsai import __version__
+
     code, doc, _ = run_json(["--version"], home)
     assert code == 0 and doc["ok"] is True
-    assert doc["data"]["version"].startswith("0.")
+    # 不要写死「0.」：v1.0 起这种断言会无条件失败，且掩盖真正的版本漂移。
+    assert doc["data"]["version"] == __version__
 
 
 def test_global_help_exits_zero(home):

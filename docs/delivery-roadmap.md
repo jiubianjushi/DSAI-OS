@@ -1,6 +1,6 @@
 # DSAI-OS 下一步规划：目录 · 文件操作 · 图形化 · 数据交互 · 同步 · 模型
 
-> 版本：V3.3　|　状态：**v0.9.0 闸门与协议已发布**（M1–M8；v0.6.0 地基 M1–M5、v0.7.0 门面 M6、v0.8.0 提炼 M7、v0.9.0 闸门 M8）　|　日期：2026-12-07
+> 版本：V3.4　|　状态：**v1.0 分发已交付**（M1–M9；v0.6.0 地基 M1–M5、v0.7.0 门面 M6、v0.8.0 提炼 M7、v0.9.0 闸门 M8、v1.0 分发 M9），版本号已 bump 到 1.0.0，发布收尾进行中　|　日期：2026-12-08
 
 ---
 
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 变更内容 | 章节定位 |
 |---|---|---|---|
+| V3.4 | 2026-12-08 | **M9 分发落地（v1.0）**：新增 `dsai doctor`（登录前诊断、JSON、退出码 0/5/1、19 项单测与 1 条冒烟）；`setup.py` 元数据从唯一版本源读取、补 `MANIFEST.in`，`python -m build` + `twine check` + 干净 venv 装 wheel 实测；新增 `packaging/winget/` 三清单与 `packaging/homebrew/dsai-os.rb`；新增 `docs/distribution.md`、`docs/security-boundary-facts.md`、`README.en.md` 与纯静态 `docs/site/`；`SECURITY.md` 把规划性措辞改为当前事实。**明确边界**：未实际上传 PyPI、包管理器清单未经官方收录，哈希与审计没有被写成发布者身份或第三方背书 | 9.1 / 11 / 12 |
 | V3.3 | 2026-12-07 | **M8 发布收尾（v0.9.0）**：版本号 bump 到 `0.9.0`（`__init__.py` / `setup.py` / README 三处 / `SECURITY.md`，6 行）；tag `v0.9.0` 触发三平台构建；模型离线包第四次沿用 v0.6.0；`SHA256SUMS` 只覆盖本版 3 个二进制。**发布验证阶段抓出并修掉一个漏洞**：闸门只查凭证的 `inherit.no_reshare`、没查条目的 `no-reshare` 标签，于是入站数据可被「自己给自己签一张允许再分发的 lease」转出去 → `judge()` 第 6 步插入数据侧标签判定（外部目标、凭证之前，无条件拒），补 6 个测试 + 1 条冒烟。另修：`--help` 退出码说明只到 5（补 6）、`egress cap list` 次数显示上限而非剩余 | 8.2 / 11 |
 | V3.2 | 2026-12-07 | **M8 闸门与协议落地（v0.9.0）**：`EgressGate` 凭证层（验签→撤销→生效/过期→次数→aud/res/cap→再分发，七类拒绝码全部映射退出码 6）；设备凭证（同身份同步，**只能用户签发**，闸门不代劳）；`dsai sync push` 加整体闸门 + 放行审计；`dsai/core/ports.py` 三端口（内部/出站/入站）——出站端口没有 `read()`，入站端口隔离落 `/ingress/<did8>` 且强制 `shared`+`gated`；`dsai/trading/bundle.py` 脱敏副本 bundle（Ed25519→X25519 换算 + HKDF + AES-256-GCM + AAD 绑 bundle_id/ref8）；`trade export-bundle` / `inspect-bundle` / `import-bundle` + `egress cap issue|list|revoke` + `trade lease --save`；`docs/egress-gate-spec.md` 与 `docs/trade-protocol.md`（含字节级测试向量）。**修既有缺陷**：撤销表跨实例不可见（同进程刚 revoke 仍放行）、`E_NO_CAP` 等新码漏映射退出码（落到 1 而非 6） | 8.1 / 11 / 12 |
 | V3.1 | 2026-12-07 | **M7 发布收尾（v0.8.0）**：版本号 bump 到 `0.8.0`（`__init__.py` / `setup.py` / README / SECURITY，5 处）；tag `v0.8.0` 触发三平台构建；模型离线包沿用 v0.6.0（权重未变）；`SHA256SUMS` 只覆盖本版 3 个二进制且值取自 Release asset `digest`；修正 §7.1 「5 表」笔误（实为 6 表） | 7.2 / 11 |
@@ -410,7 +411,7 @@ A push -> blocked=True   reason=stale        <- 拦住了
 | **v0.7.0** | 门面 ✅ **已发布** | **M6 ✅** 本地 Web UI v1（只读：目录树 / 搜索 / 时间线 / 详情 / 状态）+ 三条只读命令（`inspect` / `preview` / `timeline`）+ 收尾（bump 三平台二进制、发布说明） |
 | **v0.8.0** | 提炼 ✅ **已发布** | **M7 ✅** 实体抽取与关系图谱（F8–F9）+ 知识库问答（F10，禁止编造）+ 周期回顾（F11）+ 问答视图 |
 | **v0.9.0** | 闸门与协议 ✅ **已发布** | **M8 ✅** `EgressGate` 凭证层 + 三端口拆分 + bundle 规范与参考实现 + 双身份闭环 |
-| **v1.0** | 分发 | PyPI / winget / brew / 文档站 / 英文 README / 安全边界事实表 |
+| **v1.0** | 分发 ✅ **已交付** | **M9 ✅** `dsai doctor` + PyPI 打包链路实测 + winget/Homebrew 清单 + 文档站 + 英文 README + 安全边界事实表 |
 
 **版本口径**：v0.5.x = 六阶段工程完成；v1.0 = 可被外部验证的产品形态。README 路线图同步修正。
 
@@ -758,6 +759,33 @@ dsai --version / --help
 ## 9. v1.0 分发
 
 PyPI（`pip install dsai-os`）、winget / Homebrew、文档站（快速开始 / 导入指南 / 协议规范 / 威胁模型）、英文 README、**安全边界事实表**（把「数据不出设备」与「加密托管 / 交易」并列讲清，避免被指夸大）。
+
+### 9.1 实现说明（v1.0 已交付）
+
+**决定与理由**
+
+| 决定 | 做法 | 理由 |
+|---|---|---|
+| 先做 `doctor` 再做安装包 | `dsai/core/doctor.py`，9 组检查（运行时/数据目录/身份/保险箱/密文/出站/远端/模型/备份）；在登录前路由 | 安装后最常遇到的是「装上但打不开」；正常登录流程会先卡在密码错误，真正的诊断永远看不到 |
+| 缺密码不算失败 | 退出码 5 + `skip`，错密码才是 1 | 「这次没查全」与「查到坏数据」是两种处置 |
+| 版本唯一源不动 | `setup.py` 构建时读 `dsai/__init__.py::__version__` | 避免 PyPI 包版本与 CLI 报告版本漂移 |
+| 必装依赖只留三项 | `cryptography` / `qrcode` / `numpy`；LLM 运行时与开发工具进 extras | 把 1GB 权重塞进必装依赖会直接劝退首次使用者 |
+| sdist 保留测试 | `MANIFEST.in` 排除 `venv/`、`build/`、`dist*/`，但保留 `tests/` | sdist 是可复现验证单元；wheel 里不含测试 |
+| 不冒充已上架 | 清单指向 v1.0.0 资产，哈希以 Release digest 回填；文档标注外部收录状态 | 仓库里放了清单、发布流程做过验证，都不等于 PyPI/winget/Homebrew 已可达 |
+| 文档站不另起说法 | `docs/site/` 纯 HTML+CSS、无构建步骤；正文只做导航与摘要，权威细节链接回 `docs/*.md` | 双份规范必然漂移；验收线仍是规范原文 |
+| 事实表取代口号 | 每条主张标「代码强制 / 有条件成立 / 不成立」并给验证方式；同步修正 `SECURITY.md` 的规划性措辞 | 「数据不出设备」「第三方审计」「不可恢复删除」等夸大说法会把设计边界说没 |
+
+**关键边界（已写入事实表与 README）**
+
+- 内置远端是 `FilesystemRemoteStore`（目录/挂载目录），不是内置对象存储或 WebDAV 客户端。
+- 模型离线包校验传输完整性，不等于上游可信或行为安全；在线下载多数文件只声明大小。
+- SHA256SUMS 证明字节一致，不是签名/公证；三平台二进制未宣称 bit-for-bit 可复现。
+- `no-reshare` 只对遵循本规范的实现生效；撤销不同步到已交付副本或其他设备。
+- `doctor` 只报告与给出建议，不自动修数据；退出码 5 表示警告或未查全，不代表健康。
+
+**端到端验证口径**：全量 pytest + 独立 CLI 冒烟 + `twine check` + 干净 venv 安装 wheel
+（真实 `put` 与 `doctor`）+ Release 资产 digest 校验 + 编译检查。具体数字见
+`docs/release-notes-v1.0.0.md` 与 §11。
 
 ---
 

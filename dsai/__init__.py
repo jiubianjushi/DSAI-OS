@@ -3,7 +3,7 @@ DSAI-OS 成熟期
 数据主权 AI 操作系统
 """
 
-__version__ = "0.9.0"
+__version__ = "1.0.0"
 __author__ = "DSAI-OS Team"
 
 

@@ -309,6 +309,14 @@ class DSAIOS:
         self._print_banner()
         id_sys = SovereignIdentity()
 
+        # doctor 是**唯一**允许在解锁之前跑的命令：装在陌生机器上、密码忘了、
+        # 密钥文件坏了——恰恰是最需要诊断的时候。走正常流程会先卡在登录上，
+        # 于是「解不开」这件事永远不会有第二个人看见。
+        cmd0 = (opts.command or [""])[0].lower() \
+            if opts.command else ""
+        if cmd0 == "doctor":
+            return self._run_doctor_early(id_sys)
+
         try:
             if not (id_sys.keys_dir / "identity.json").exists():
                 self._register(id_sys, non_interactive=True)
@@ -332,6 +340,65 @@ class DSAIOS:
         if self.json_mode:
             emit_json(json_envelope_ok(data))
         return 0
+
+    def _run_doctor_early(self, id_sys):
+        """未解锁也能跑的 doctor：拿到密码就顺便检查内容层，拿不到就只查环境。
+
+        **不提示、不重试、不注册**。doctor 不该改变用户的机器状态，也不该
+        因为密码错就打乱脚本——错密码本身就是要报出来的诊断结论。
+        """
+        from dsai.core.doctor import Doctor
+
+        has_id = (id_sys.keys_dir / "identity.json").exists()
+        vault = gate = None
+        unlock_level, unlock_detail, unlock_hint = ("skip", "尚未初始化，未尝试解锁", "")
+        if has_id:
+            password = None
+            try:
+                if self.opts.password_from_env:
+                    password = self.opts.password_from_env
+                elif self.opts.password_stdin:
+                    password = (sys.stdin.readline() or "").rstrip("\r\n") or None
+            except Exception:
+                password = None
+            if password:
+                if id_sys.unlock(password):
+                    self.identity = id_sys
+                    self.vault = DataVault(id_sys.data_dir, id_sys.get_master_key())
+                    self.acl = LocalACL(id_sys.data_dir / ".meta" / "acl.json",
+                                        id_sys.did)
+                    vault = self.vault
+                    gate = self._egress_gate_or_none()
+                    unlock_level, unlock_detail = "ok", "主密码正确，内容层已展开"
+                else:
+                    unlock_level = "fail"
+                    unlock_detail = "主密码无法解开 identity.json"
+                    unlock_hint = ("密码错，或 .keys/identity.json 与数据不同源。"
+                                   "先用备份的 identity.json 覆盖，再确认密码")
+            else:
+                unlock_level = "warn"
+                unlock_detail = "未提供主密码（只做了环境层检查）"
+                unlock_hint = ("设 DSAI_PASSWORD 或用 `--password-stdin` 可一并检查"
+                               "索引与密文；交互模式直接 `dsai` 登录后跑 doctor")
+
+        report = Doctor(id_sys, vault, gate).run()
+        report["checks"].insert(0, {
+            "id": "unlock", "level": unlock_level, "title": "解锁",
+            "detail": unlock_detail, "hint": unlock_hint,
+        })
+        for k in (unlock_level,):
+            report["summary"][k] = report["summary"].get(k, 0) + 1
+        if report["status"] != "fail" and unlock_level == "fail":
+            report["status"] = "fail"
+        elif report["status"] == "ok" and unlock_level == "warn":
+            report["status"] = "warn"
+
+        _render_doctor(report, as_json=self.json_mode)
+        if self.json_mode:
+            emit_json(json_envelope_ok(report))
+        if report["status"] == "fail":
+            return 1
+        return 5 if report["status"] == "warn" else 0
 
     def _emit_error(self, err: CliError):
         if self.json_mode:
@@ -559,6 +626,8 @@ class DSAIOS:
             return self._cmd_oblivion(cmd)
         elif action == "debug":
             return self._cmd_debug(cmd)
+        elif action == "doctor":
+            return self._cmd_doctor(cmd)
         elif action in ("quit", "exit"):
             return {"action": "quit"}
 
@@ -626,6 +695,8 @@ class DSAIOS:
   egress policy [引用] [open|gated|never]  查看/调整出站策略（never 档不上传不导出）
   egress log [条数]        出站审计（ref 只存摘要，不含明文）
   debug --system-info     系统信息
+  doctor [--json]          自检（运行环境/数据目录/身份/索引/密文/凭证/远端/模型/备份）
+                           只读；未解锁也能跑（密码错时正好用它看结论）
   help                     显示帮助
   quit                     退出
 
@@ -4380,6 +4451,32 @@ oblivion 用法（消亡期 — 冷数据识别/遗忘建议/冷归档/不可逆
             print(f"      指纹={t['fingerprint'][:24]}…  "
                   f"理由={t['reason'] or '（未填）'}")
 
+    def _cmd_doctor(self, cmd):
+        """环境 / 数据 / 凭证自检。只读，不改任何东西。
+
+        这一条**不要求能解锁**：装在别人的机器上、密码忘了、密钥坏了，
+        恰恰是最需要诊断的时候。所以 ``run()`` 里对它做了前置拦截。
+        """
+        from dsai.core.doctor import Doctor, FAIL, WARN
+
+        report = Doctor(self.identity, self.vault, self._egress_gate_or_none()).run()
+        _render_doctor(report, as_json=self.json_mode)
+        # 退出码不新增：有硬故障按通用错误（1），只有警告按部分成功（5）。
+        if report["summary"][FAIL]:
+            raise CliError("自检发现需要处理的问题",
+                           hint="见上方 ❌ 项的建议")
+        if report["summary"][WARN]:
+            raise partial_error("自检完成，但有需要注意的项",
+                                hint="见上方 ⚠️ 项；不影响继续使用")
+        return report
+
+    def _egress_gate_or_none(self):
+        """闸门实例：解锁状态才拿得到，未解锁时返回 ``None``。"""
+        try:
+            return self.gate
+        except Exception:
+            return None
+
     def _cmd_debug(self, cmd):
         """调试信息"""
         if "--system-info" in cmd:
@@ -4411,6 +4508,39 @@ oblivion 用法（消亡期 — 冷数据识别/遗忘建议/冷归档/不可逆
         return f"{size:.1f}TB"
 
 
+_DOCTOR_ICON = {"ok": "✅", "warn": "⚠️ ", "fail": "❌", "skip": "⏭️ "}
+
+
+def _render_doctor(report, as_json=False):
+    """把诊断报告打成给人看的文本。``--json`` 下不打印（由外层输出结构体）。"""
+    if as_json:
+        return
+    print("\n🩺 DSAI-OS 自检")
+    print("-" * 74)
+    for c in report["checks"]:
+        icon = _DOCTOR_ICON.get(c["level"], "  ")
+        title = c["title"]
+        pad = " " * max(2, 22 - _text_width(title))
+        print(f"{icon} {title}{pad}{c.get('detail') or ''}")
+        if c.get("hint"):
+            print(f"   └─ {c['hint']}")
+    s = report["summary"]
+    print("-" * 74)
+    verdict = {"ok": "全部正常", "warn": "能继续用，但有需要注意的项",
+               "fail": "有需要处理的问题"}[report["status"]]
+    print(f"结果：{verdict}　（正常 {s['ok']} · 注意 {s['warn']} · "
+          f"需处理 {s['fail']} · 跳过 {s['skip']}）")
+    if report["status"] != "ok":
+        print("提示：doctor 只诊断不改数据。按上面 └─ 的建议逐条处理即可。")
+
+
+def _text_width(s):
+    """终端显示宽度：CJK 与全角符号按 2 计。"""
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+               for ch in str(s))
+
+
 _GLOBAL_HELP = """
 DSAI-OS — 数据主权 AI 操作系统
 
@@ -4438,6 +4568,7 @@ DSAI-OS — 数据主权 AI 操作系统
   ls [分类]          列出条目          stats           统计
   search <关键词>    搜索              get <引用>      读取
   put <文件>         存入              export <引用>   导出
+  doctor             自检（环境/数据/凭证，只读）
   llm status         AI 能力阶梯       model list      模型状态
   sync status        同步状态          audit           访问审计
   help               命令明细
