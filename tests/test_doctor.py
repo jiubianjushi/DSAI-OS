@@ -12,6 +12,7 @@ doctor 的价值全在「报得对不对」：报错了，用户会照着错误�
 """
 
 import json
+import os
 import sqlite3
 
 import pytest
@@ -87,6 +88,16 @@ class TestHealthy:
         before = counters()
         Doctor(owner, vault).run()
         assert counters() == before
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX 权限位测试")
+    def test_0755_data_dir_is_not_a_false_warning(self, owner, vault):
+        """CI/常见 umask 会给 0755；只有同机他人可写才算问题。"""
+        os.chmod(owner.data_dir, 0o755)
+        try:
+            ids = _by_id(Doctor(owner, vault).run())
+            assert ids["data_dir.mode"]["level"] == OK
+        finally:
+            os.chmod(owner.data_dir, 0o700)
 
 
 class TestUninitialised:

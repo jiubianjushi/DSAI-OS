@@ -104,9 +104,9 @@ URL 指向 v1.0.0 Release 资产；`InstallerSha256` / `sha256` 用 GitHub 服�
 
 ## 6. 验证
 
-- 全量 pytest **742 passed**（v0.9.0 基线 726，新诊断模块与回归共 +16）
+- 全量 pytest **743 passed**（v0.9.0 基线 726；POSIX 权限位用例在 Windows 本地跳过、在 Linux CI 执行）
 - 独立 CLI 冒烟 **83/83**（新增「分发层」：`doctor` 健康、缺密码退 5、损坏可发现、JSON 包络与登录前执行）
-- 复查时又抓到一个 doctor 自身的副作用：解密探针原先用 `vault.get()`，会顺手写 `access_log` 并增加访问计数，污染现场。改为只读解密；新增断言确认 `access_count` 与 `READ` 审计条数前后不变
+- 复查时又抓到两个 doctor 自身的问题：① 解密探针原先用 `vault.get()`，会顺手写 `access_log` 并增加访问计数，污染现场，已改为只读解密并加回归断言；② 数据目录权限把常见 `0755`（CI 默认 umask）误报成警告，会让每次自检都黄，改为只在「组/其他可写」时报警。CI 3.10 矩阵因此在首次发布构建中失败，修复后才重新打 tag
 - `python -m build` 产出 sdist 与 wheel；`twine check dist-pypi/*` 两个产物均 **PASSED**
 - 干净 venv 安装 wheel：`--version` `v1.0.0`、真实 `put` 成功、`doctor` 退出码 0
 - Release 资产以 GitHub 服务端 digest 生成 `SHA256SUMS`；本机不依赖下载 Release 二进制

@@ -122,12 +122,16 @@ class Doctor:
             "" if probe_ok else "数据目录不可写：检查磁盘满/只读挂载/权限"))
         if os.name == "posix":
             mode = d.stat().st_mode & 0o777
-            tight = (mode & 0o077) == 0
+            # 只看「组/其他可写」：CI 与常见 umask 会给 0755，目录可读但
+            # 敏感子目录/文件另有权限；把 0755 报成警告会让每次自检都黄，
+            # 用户很快学会忽略它。真正危险的是别人能往数据目录里写。
+            writable_by_others = (mode & 0o022) != 0
             out.append(_check(
-                "data_dir.mode", OK if tight else WARN, "数据目录权限",
+                "data_dir.mode",
+                WARN if writable_by_others else OK, "数据目录权限",
                 oct(mode),
-                "" if tight else
-                f"同机其他用户可读。建议 `chmod {_TIGHT_MODE:#o} {d}`"))
+                "" if not writable_by_others else
+                f"同机其他用户可写。建议 `chmod {_TIGHT_MODE:#o} {d}`"))
         # 明文索引：分类/标签/摘要/文件名都在里面。这是设计取舍，得说清楚。
         idx = d / ".meta" / "index.db"
         if idx.exists():
