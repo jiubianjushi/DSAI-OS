@@ -22,7 +22,9 @@ jobs:
           - os: ubuntu-latest
             artifact: dsai-linux-x64
             binary: dsai
-          - os: macos-latest
+          # macos-latest 在当前账号上连续三次排队 15 分钟后被取消（从未进入步骤）；
+          # 固定到 arm64 的 macos-14，避免 latest 标签迁移/容量问题。
+          - os: macos-14
             artifact: dsai-macos-arm64
             binary: dsai
           # Windows 资产必须保留 .exe：无后缀的 PE 文件无法被资源管理器
