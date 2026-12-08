@@ -45,7 +45,7 @@
 
 > 二进制由 GitHub Actions 在 tag `v*` 或手动触发时自动构建（见 `.github/workflows/build.yml`）。
 
-**模型离线包（可选）**：同一 Release 还附带两个免下载权重的离线包，适合内网/离网机器。
+**模型离线包（可选）**：两个免下载权重的离线包发布在 [v0.6.0 Release](https://github.com/jiubianjushi/DSAI-OS/releases/tag/v0.6.0)（模型权重未变，后续版本不重发——为同字节资产每次再传 1 GB 只让用户多下一次）。适合内网/离网机器。
 
 | 资产文件名 | 内容 | 大小 |
 |------|------|------|
@@ -625,8 +625,9 @@ dsai trade import-bundle ./bundle        # → 隔离落 /ingress/<A的did8>，�
 AI 能力靠权重，而权重需要下载。想在内网、离网机器上用的做法是**独立离线包**：
 在一台有网的机器上导出，拷过去导入，全程不需要外网。
 
-官方 Release 已附带 `dsai-models-zh-lite.zip`（bge-small-zh）与
-`dsai-models-qwen05.zip`（qwen2.5-0.5b），可直接下载使用；下面是自己打包的流程。
+官方离线包在 [v0.6.0 Release](https://github.com/jiubianjushi/DSAI-OS/releases/tag/v0.6.0)：
+`dsai-models-zh-lite.zip`（bge-small-zh）与 `dsai-models-qwen05.zip`（qwen2.5-0.5b）。
+模型权重未变，v0.7.0 起的版本**不重发**这两个资产；下面是自己打包的流程。
 
 ```bash
 # ① 有网机器：把已就绪的模型打成离线包（zip 或目录）
