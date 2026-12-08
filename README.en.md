@@ -15,7 +15,7 @@ Read the [security boundary facts](docs/security-boundary-facts.md) before relyi
 
 ### Standalone binaries
 
-Download the asset for your platform and `SHA256SUMS` from the [v1.0.0 release](https://github.com/jiubianjushi/DSAI-OS/releases/tag/v1.0.0) — the current *published* release is still v1.0.0; v1.1.0 has not been published yet.
+Download the asset for your platform and `SHA256SUMS` from the [v1.1.0 release](https://github.com/jiubianjushi/DSAI-OS/releases/tag/v1.1.0).
 
 | Platform | Asset | Run |
 |---|---|---|
@@ -39,7 +39,7 @@ dsai --version
 dsai doctor
 ```
 
-The wheel and sdist are attached to the v1.0.0 GitHub Release, so a locally verified wheel can also be installed without PyPI:
+The wheel and sdist are attached to the v1.1.0 GitHub Release, so a locally verified wheel can also be installed without PyPI:
 
 ```bash
 python -m pip install dsai_os-1.1.0-py3-none-any.whl
@@ -176,6 +176,7 @@ See the full [security boundary facts](docs/security-boundary-facts.md), [SECURI
 - [Capability specification](docs/capability-spec.md)
 - [Data lifecycle model](docs/data-lifecycle-model.md)
 - [Delivery roadmap](docs/delivery-roadmap.md)
+- [v1.1.0 release notes](docs/release-notes-v1.1.0.md) (current)
 - [v1.0.0 release notes](docs/release-notes-v1.0.0.md)
 
 ## Development and verification

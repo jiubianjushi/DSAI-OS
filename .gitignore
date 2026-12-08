@@ -17,6 +17,10 @@ build-pypi/
 venv/
 .env
 
+# 发布时从 asset digest 现算的校验单：权威副本在 Release 附件，
+# 仓库里留一份只会过期（改了资产忘了改它，比没有更糟）
+SHA256SUMS
+
 # IDE
 .vscode/
 .idea/

@@ -1,6 +1,6 @@
 # 安装、升级与分发
 
-> 适用于 **v1.0.0（当前已发布版本）**。v1.1.0 尚未发版——代码里版本号已是 1.1.0，但还没有 tag 与 Release 资产，安装请仍按 v1.0.0 走；发版后需同步更新本页的资产名与哈希。本文同时是用户安装指南与维护者发布手册。
+> 适用于 **v1.1.0**。本文同时是用户安装指南与维护者发布手册。
 > 「仓库里已有清单」不等于「已提交到 winget / Homebrew 官方仓库」；
 > 「本地 wheel 安装验证通过」也不等于「已上传 PyPI」。实际状态见文末。
 
@@ -8,7 +8,7 @@
 
 ### 1.1 单文件二进制（推荐）
 
-从 [GitHub Releases](https://github.com/jiubianjushi/DSAI-OS/releases/tag/v1.0.0)
+从 [GitHub Releases](https://github.com/jiubianjushi/DSAI-OS/releases/tag/v1.1.0)
 下载对应资产和同目录的 `SHA256SUMS`。Release 另附 wheel 与 sdist，可在没有 PyPI
 可达性的环境里做本地安装：
 
@@ -38,13 +38,13 @@ dsai --version
 dsai doctor
 ```
 
-离线或内网环境可复制 v1.0.0 Release 中的 wheel 后安装：
+离线或内网环境可复制 v1.1.0 Release 中的 wheel 后安装：
 
 ```bash
-python -m pip install dsai_os-1.0.0-py3-none-any.whl
+python -m pip install dsai_os-1.1.0-py3-none-any.whl
 # 或直接从官方 Release URL 安装（校验字节后再执行）
 python -m pip install \
-  https://github.com/jiubianjushi/DSAI-OS/releases/download/v1.0.0/dsai_os-1.0.0-py3-none-any.whl
+  https://github.com/jiubianjushi/DSAI-OS/releases/download/v1.1.0/dsai_os-1.1.0-py3-none-any.whl
 ```
 
 核心依赖是 `cryptography`、`qrcode`、`numpy`。模型权重不随 wheel 分发；
@@ -142,7 +142,7 @@ python -m http.server 8080 --directory docs/site
 `InstallerSha256` / `sha256`，不能拿旧版本哈希凑数。
 
 ```bash
-gh release view v1.0.0 --json assets \
+gh release view v1.1.0 --json assets \
   --jq '.assets[] | [.name, .digest] | @tsv'
 ```
 
@@ -160,10 +160,20 @@ Homebrew tap 或 `homebrew-core`（以各自当期政策为准）。本仓库不
 
 ## 5. 本次验证记录与外部状态
 
-- `python -m build`：已产出 sdist 与纯 Python wheel。
+当前记录对应 **v1.1.0**（tag `v1.1.0`，源码提交 `be289e9`）。
+
+- `python -m build`：已产出 sdist 与纯 Python wheel（`dsai_os-1.1.0-*`）。
 - `twine check dist-pypi/*`：两个产物均 **PASSED**。
-- 干净 venv 安装 wheel：`dsai --version` 为 **v1.0.0**；真实 `put` 成功并识别 PII/实体；
-  `dsai doctor` 为 **16 正常 / 0 注意 / 0 需处理 / 3 跳过，退出码 0**。
+- 干净 venv 安装 wheel：`dsai --version` 为 **v1.1.0**。
+- 源码验证：全量 **967 passed + 1 skipped**、CLI 冒烟 **83/83**；前端 `node --check` 通过，
+  页面视图与 `VIEWS` 差集为空且无外链。
 - PyPI：**尚未上传**；`pip install dsai-os` 是发布流程目标，不应被读成当前可安装事实。
-- Release：三平台二进制来自与 tag 代码相同的全绿构建 `47888453240`（`macos-latest` 超时、`macos-14` 配置不支持，改用 `macos-15` arm64）；wheel/sdist 在本地从最终代码构建后上传，五个资产均进入同目录 `SHA256SUMS`。
-- winget / Homebrew：**仓库内清单已提供；官方仓库收录与本机包管理器安装尚待外部流程**。
+- Release：三平台二进制来自 tag 触发的同一次全绿构建 `48111328486`
+  （`ubuntu-latest` / `macos-15` arm64 / `windows-latest` 全部 success，未再出现 v1.0.0 的 macOS 容量排队取消）；
+  wheel/sdist 在本地从同一 tag 代码构建后上传，五个资产均进入同目录 `SHA256SUMS`（wheel 与 sdist 的
+  服务端 digest 与本地产物哈希逐一核对一致）。
+- 资产哈希：Linux `7a22a67c…` / macOS `2b63fbcd…` / Windows `381e69ed…` /
+  wheel `4ee162ae…` / sdist `b73c8108…`（完整值见 Release 附件 `SHA256SUMS` 与
+  [`release-notes-v1.1.0.md`](release-notes-v1.1.0.md)）。
+- winget / Homebrew：**仓库内清单已提供并指向 v1.1.0 资产、用服务端 digest 回填；
+  官方仓库收录与本机包管理器安装尚待外部流程**。

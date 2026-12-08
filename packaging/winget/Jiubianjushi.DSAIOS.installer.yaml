@@ -1,11 +1,11 @@
 PackageIdentifier: Jiubianjushi.DSAIOS
-PackageVersion: 1.0.0
+PackageVersion: 1.1.0
 InstallerType: portable
 Commands:
 - dsai
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/jiubianjushi/DSAI-OS/releases/download/v1.0.0/dsai-windows-x64.exe
-  InstallerSha256: 8a78a77484a6e7dee3ff926c3d3e024f49d16e7033fb17f08d03cdfd13b59934
+  InstallerUrl: https://github.com/jiubianjushi/DSAI-OS/releases/download/v1.1.0/dsai-windows-x64.exe
+  InstallerSha256: 381e69ed35f8924223db8c994f1c1eaee0fc381c1103ac8e3c1561fe2967d1fb
 ManifestType: installer
 ManifestVersion: 1.6.0

@@ -26,7 +26,7 @@
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
-`SHA256SUMS` 五行取自 GitHub 服务端 asset digest，并与本地构建产物哈希逐一核对一致（具体值见 Release 附件与本页末尾）。
+`SHA256SUMS` 五行取自 GitHub 服务端 asset digest，并与本地构建产物哈希逐一核对一致（具体值见本页末尾）。
 
 `SHA256SUMS` 只证明所下载字节与 Release 上的摘要一致；它不是代码签名、公证或发布者身份证明。二进制未宣称 bit-for-bit 可复现。
 
@@ -133,6 +133,8 @@ sha256sum -c --ignore-missing SHA256SUMS
 - 界面是本机可信环境下的一扇窗：本机恶意进程、恶意浏览器扩展或已被控账户仍可能访问回环 HTTP；它不是对本地攻击者的沙箱。
 - 归档只取正文文本：不抓图片、不执行 JS；SPA 页面只能拿到骨架。
 - 语音不支持 MP3 / OGG / WebM / AMR，也不处理视频音轨。
+- **批量 `import` 仍跳过音频文件**：语音只走单文件 `put` 与界面上传（那条路才有容器探测与 10 分钟上限）。
+  把整目录录音丢给 `import` 会计入「不支持的类型」——批量路径接上同一条校验之前，别把它当成已支持。
 - 转写（P5b）未实现；全仓无 ASR、无视觉模型。
 - `never` 档条目不参与同步——这是 `never` 的定义，不是缺陷。
 - PyPI 未上传；winget / Homebrew 清单在仓库里，官方仓库未收录。本仓库不伪装成已完成这些外部提交。
@@ -154,11 +156,16 @@ sha256sum -c --ignore-missing SHA256SUMS
 
 ## 附：资产哈希
 
-发布后由服务端 digest 回填，与服务端 `SHA256SUMS` 附件一致。
+`SHA256SUMS` 五行取自 GitHub 服务端 asset digest，其中 wheel 与 sdist 另与本地产物哈希逐一核对一致：
 
 ```text
-（发布后回填五行 sha256）
+7a22a67c8012285041d144acee6f746021f1cede8ba7e14ddd9968d19717d3b1  dsai-linux-x64
+2b63fbcd4db08f17829d1f8db804cba9a6dd2bc29e845a7717c51cc99b0b7c24  dsai-macos-arm64
+381e69ed35f8924223db8c994f1c1eaee0fc381c1103ac8e3c1561fe2967d1fb  dsai-windows-x64.exe
+4ee162ae8467839190f3f7ba3195c3322ee2c2f5c249b50018cd271101919c14  dsai_os-1.1.0-py3-none-any.whl
+b73c8108df96b7b920a887dbca4689f795c7eb74c3b02da57bc357bc21a05230  dsai_os-1.1.0.tar.gz
 ```
 
-- 三平台二进制：tag 触发的 CI 构建（`github.com/jiubianjushi/DSAI-OS/actions`）。
-- wheel / sdist：本地从同一 tag 代码 `python -m build` 构建后上传，`twine check` 双产物 PASSED。
+- 三平台二进制来自 **tag 触发的同一次全绿构建** `48111328486`（源码提交 `be289e9`）。三个矩阵 job 全部 success：`ubuntu-latest` / `macos-15`（arm64）/ `windows-latest`。这次 macOS 没有出现 v1.0.0 那样的容量排队取消，因此不存在「用其它构建产物顶替」的情况。
+- wheel / sdist 在本地从同一 tag 代码 `python -m build` 构建后上传，`twine check` 双产物 PASSED；干净 venv 安装 wheel 后 `dsai --version` 为 **v1.1.0**。
+- 二进制体积：Linux 48.4 MB / macOS 19.9 MB / Windows 27.3 MB。

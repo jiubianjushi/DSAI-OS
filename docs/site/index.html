@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="DSAI-OS v1.0 文档站：安装、导入、协议规范、安全边界、命令参考与 FAQ。">
-  <title>DSAI-OS v1.0 · 数据主权 AI 操作系统</title>
+  <meta name="description" content="DSAI-OS v1.1 文档站：安装、导入、协议规范、安全边界、命令参考与 FAQ。">
+  <title>DSAI-OS v1.1 · 数据主权 AI 操作系统</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -120,7 +120,7 @@ dsai get a3f2b8c9d0e1f2a3 --out ~/restore/</code></pre>
         </div>
         <div class="callout">
           <strong>格式边界</strong>
-          <p>v1.0 的文本类导入是主路径；图片、音视频等显式计入跳过报告，不会被静默当作文本处理。导出时 <code>--out</code> 会恢复原文件名与扩展名。恢复前先确认身份文件与数据目录同源。</p>
+          <p>文本类（笔记 / 表格 / JSON）可整目录批量导入。<strong>批量导入会跳过音频</strong>——语音请用 <code>dsai put rec.wav</code> 或在界面「语音」页录制上传，只有那条路带容器探测与 10 分钟上限；把整目录录音丢给 <code>import</code> 会被算作不支持的类型。图片、视频等同样显式计入跳过报告，不会被静默当作文本处理。导出时 <code>--out</code> 会恢复原文件名与扩展名。恢复前先确认身份文件与数据目录同源。</p>
         </div>
       </div>
     </section>

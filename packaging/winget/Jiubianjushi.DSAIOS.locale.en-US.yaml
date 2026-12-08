@@ -1,5 +1,5 @@
 PackageIdentifier: Jiubianjushi.DSAIOS
-PackageVersion: 1.0.0
+PackageVersion: 1.1.0
 PackageLocale: en-US
 Publisher: Jiubianjushi
 PublisherUrl: https://github.com/jiubianjushi
@@ -16,6 +16,6 @@ Tags:
 - local-first
 - personal-data
 - cli
-ReleaseNotesUrl: https://github.com/jiubianjushi/DSAI-OS/releases/tag/v1.0.0
+ReleaseNotesUrl: https://github.com/jiubianjushi/DSAI-OS/releases/tag/v1.1.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
