@@ -86,7 +86,8 @@ class DataVault:
                 fingerprint TEXT,
                 pii TEXT,
                 access_count INTEGER DEFAULT 0,
-                last_access TEXT
+                last_access TEXT,
+                media_meta TEXT
             )
         """)
 
@@ -140,6 +141,10 @@ class DataVault:
             conn.execute("ALTER TABLE items ADD COLUMN updated_at TEXT")
         if "origin_device" not in cols:
             conn.execute("ALTER TABLE items ADD COLUMN origin_device TEXT")
+        # 媒体元数据（时长/采样率/声道…）单独一列存 JSON：塞进 tags 会污染搜索，
+        # 塞进 summary 会污染摘要，两者都是用户可见的语义字段。
+        if "media_meta" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN media_meta TEXT")
         # 旧条目回填：rev 从 1 起（0 无法与「远端没有版本号」区分），
         # updated_at 退回 created，origin_device 留空（未知写入设备）。
         conn.execute("UPDATE items SET rev = 1 WHERE rev IS NULL OR rev = 0")
@@ -330,7 +335,8 @@ class DataVault:
             name: str = "",
             mime: str = "",
             path: str = "/",
-            egress_policy: str = None) -> str:
+            egress_policy: str = None,
+            media_meta: dict = None) -> str:
         """存入数据：分类 → 加密 → 哈希寻址 → 索引
 
         ``name`` / ``mime`` / ``path`` 是 v0.6.0 起记录的来源信息：文件名、
@@ -367,12 +373,14 @@ class DataVault:
         conn.execute("""
             INSERT OR REPLACE INTO items
             (ref, schema, size, classification, created, tags, summary, fingerprint,
-             pii, name, mime, path, egress_policy, rev, updated_at, origin_device)
-            VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+             pii, name, mime, path, egress_policy, rev, updated_at, origin_device,
+             media_meta)
+            VALUES (?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
         """, (ref, schema, len(raw_data), classification, json.dumps(tags),
               summary, fingerprint, json.dumps(pii),
               name or "", mime or "application/octet-stream", dirpath,
-              egress_policy, now_ts(), self.device_id))
+              egress_policy, now_ts(), self.device_id,
+              json.dumps(media_meta, ensure_ascii=False) if media_meta else None))
         # 目录登记与写入同一事务连接：否则并发下会出现「有父无子」的悬空目录
         for ancestor in vpath.ancestors(dirpath):
             conn.execute(
@@ -421,7 +429,7 @@ class DataVault:
         row = conn.execute(
             "SELECT ref, schema, size, classification, created, tags, summary, pii, "
             "name, mime, path, egress_policy, rev, updated_at, origin_device, "
-            "fingerprint FROM items WHERE ref = ?", (ref,),
+            "fingerprint, media_meta FROM items WHERE ref = ?", (ref,),
         ).fetchone()
         conn.close()
 
@@ -444,11 +452,41 @@ class DataVault:
             "updated_at": row[13] or "",
             "origin_device": row[14] or "",
             "fingerprint": row[15],
+            "media_meta": json.loads(row[16]) if row[16] else {},
         }
+
+    def duplicate(self, ref: str, name: str = "", path: str = "") -> Optional[str]:
+        """库内复制一条数据，返回新条目的 ref（源不存在返回 ``None``）。
+
+        加密是随机的，所以同一份明文再次入库会得到**不同的 ref**——这是真副本，
+        不是硬链接。关键约束：**出站策略、分类、PII 标记、标签一律继承源条目**。
+        否则复制一条 ``never`` 的数据会得到 ``gated`` 的新条目，等于给数据开了
+        一个绕开闸门的后门（复制是逃逸出站策略最省事的路径）。
+        """
+        meta = self.get_meta(ref)
+        if not meta:
+            return None
+        raw = self.get(ref)
+        if raw is None:
+            return None
+        return self.put(
+            meta.get("schema") or "file",
+            raw,
+            classification=meta.get("classification") or "personal",
+            tags=list(meta.get("tags") or []),
+            summary=meta.get("summary") or "",
+            pii=list(meta.get("pii") or []),
+            name=name or meta.get("name") or "",
+            mime=meta.get("mime") or "application/octet-stream",
+            path=path or meta.get("path") or vpath.ROOT,
+            egress_policy=meta.get("egress_policy") or "gated",
+            # 媒体元数据是内容属性（时长/采样率），复制时必须一并带走——
+            # 少了它，副本在界面上会显示成「时长未知」，而字节明明一样。
+            media_meta=meta.get("media_meta") or None,
+        )
 
     def set_egress_policy(self, ref: str, policy: str) -> bool:
         """改某条目的出站策略；条目不存在返回 ``False``。
-
         只改元数据，不重写密文、不改 ``ref``——策略是「怎么对待它」的意见，
         不是「它是什么」的事实。改元数据即 ``rev + 1``：这是合并时判断
         「谁的版本更新」的唯一依据，藏在策略里的改动也得算一次写入。
@@ -1146,7 +1184,7 @@ class DataVault:
         cursor = conn.execute(
             f"SELECT ref, schema, size, classification, created, tags, summary, pii, "
             f"fingerprint, name, mime, path, egress_policy, rev, updated_at, "
-            f"origin_device FROM items WHERE {where} "
+            f"origin_device, media_meta FROM items WHERE {where} "
             f"ORDER BY created DESC",
             params
         )
@@ -1169,6 +1207,7 @@ class DataVault:
                 "rev": int(row[13] or 0),
                 "updated_at": row[14] or "",
                 "origin_device": row[15] or "",
+                "media_meta": json.loads(row[16]) if row[16] else {},
             }
 
         conn.close()
@@ -1216,6 +1255,63 @@ class DataVault:
         conn.close()
         return row is not None
 
+    def items_under(self, path) -> List[dict]:
+        """某目录**整棵子树**下的全部条目（含子目录里的），供删目录前清点。"""
+        target = vpath.normalize(path)
+        conn = sqlite3.connect(str(self.db_path))
+        rows = conn.execute(
+            "SELECT ref, name, path FROM items"
+        ).fetchall()
+        conn.close()
+        return [
+            {"ref": ref, "name": name or "", "path": vpath.normalize(p or vpath.ROOT)}
+            for ref, name, p in rows
+            if vpath.is_under(p or vpath.ROOT, target)
+        ]
+
+    def remove_dir(self, path, recursive: bool = False) -> dict:
+        """删除虚拟目录行（**只清目录树，不碰任何条目密文**）。
+
+        条目销毁必须走 ``Shredder``（``rm`` 的密码学销毁语义不可降级为「删行」），
+        所以非递归模式下目录里还有条目或子目录就报错，由调用方决定怎么处理。
+        递归模式也只删除**已经没有条目挂着**的目录行——调用方要先销毁条目，
+        再调这里收尾，顺序反了会留下指向空目录的条目。
+        """
+        target = vpath.normalize(path)
+        if target == vpath.ROOT:
+            raise ValueError("不能删除根目录")
+
+        conn = sqlite3.connect(str(self.db_path))
+        all_dirs = [r[0] for r in conn.execute("SELECT path FROM dirs")]
+        subtree = sorted({p for p in all_dirs
+                          if p and vpath.is_under(p, target)})
+        item_rows = conn.execute("SELECT ref, path FROM items").fetchall()
+        remaining = [(ref, vpath.normalize(p or vpath.ROOT))
+                     for ref, p in item_rows
+                     if vpath.is_under(p or vpath.ROOT, target)]
+
+        if remaining and not recursive:
+            conn.close()
+            raise ValueError(
+                f"目录 {target} 下还有 {len(remaining)} 个条目，"
+                "需先销毁条目或改用递归删除"
+            )
+
+        # 递归模式下若还有条目挂着，说明调用方没有先销毁，直接拒绝——
+        # 静默删目录会把这些条目变成「不存在的目录里的孤儿」，且不产生墓碑。
+        if remaining:
+            conn.close()
+            raise ValueError(
+                f"目录 {target} 下仍有 {len(remaining)} 个条目未销毁，"
+                "拒绝删除目录行（先销毁条目，再删目录）"
+            )
+
+        for p in subtree:
+            conn.execute("DELETE FROM dirs WHERE path = ?", (p,))
+        conn.commit()
+        conn.close()
+        return {"removed": subtree}
+
     def list_dirs(self) -> List[str]:
         """全部目录（排序后），供 ``paths`` 展示。"""
         conn = sqlite3.connect(str(self.db_path))
@@ -1244,7 +1340,7 @@ class DataVault:
         conn = sqlite3.connect(str(self.db_path))
         rows = conn.execute(
             "SELECT ref, schema, size, classification, created, name, mime, path, "
-            "pii, egress_policy "
+            "pii, egress_policy, media_meta "
             "FROM items WHERE path = ? ORDER BY name, created DESC", (target,)
         ).fetchall()
         conn.close()
@@ -1261,6 +1357,7 @@ class DataVault:
                 "path": r[7] or "/",
                 "pii": json.loads(r[8]) if r[8] else [],
                 "egress_policy": r[9] or "gated",
+                "media_meta": json.loads(r[10]) if r[10] else {},
             }
             for r in rows
         ]
@@ -1665,6 +1762,15 @@ class DataVault:
         """, (ref,))
         conn.commit()
         conn.close()
+
+    def note_access(self, ref: str, action: str, details: str = ""):
+        """写一条审计足迹（供上层模块记录自有动作，如 ``ARCHIVE``）。
+
+        只写 ``access_log``，不动 ``access_count`` / ``last_access``：
+        计数表示「被读过几次」，抓取入库不是读，混在一起会让热点统计失真
+        （``doctor`` 也要求只读，这条边界同样适用）。
+        """
+        self._log_access(ref, action, details)
 
     def _log_access(self, ref: str, action: str, details: str = ""):
         """记录访问日志"""

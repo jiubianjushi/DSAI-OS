@@ -385,12 +385,12 @@ def main():
                     post_code = exc.code
 
                 ok = (no_tok == 401 and items_ok
-                      and host_code == 403 and post_code == 405)
-                results.append(("PASS" if ok else "FAIL", "门面层", "只读视图安全边界",
+                      and host_code == 403 and post_code == 404)
+                results.append(("PASS" if ok else "FAIL", "门面层", "视图安全边界",
                                 "" if ok else f"no_token={no_tok} items={items_ok} "
                                               f"host={host_code} post={post_code}"))
                 print(f"[{'PASS' if ok else 'FAIL'}] {'门面层':12} "
-                      f"{'只读视图安全边界':32}")
+                      f"{'视图安全边界':32}")
             finally:
                 ui.stop()
         except Exception as e:

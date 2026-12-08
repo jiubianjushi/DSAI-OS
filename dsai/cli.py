@@ -65,6 +65,7 @@ from dsai.ai.embedding import LocalEmbedder
 from dsai.ai.model_store import ModelStore
 from dsai.ai.insights import DeepAnalyzer
 from dsai.core import vpath
+from dsai.core import audio
 from dsai.core.importer import BulkImporter, infer_mime
 from dsai.core.egress import (
     EgressGate,
@@ -72,6 +73,7 @@ from dsai.core.egress import (
     POLICY_GATED,
     POLICY_NEVER,
     POLICY_OPEN,
+    POLICY_RANK,
     ACTION_EXPORT,
     ACTION_MODEL_UPDATE,
     ACTION_SYNC_PUSH,
@@ -80,7 +82,10 @@ from dsai.core.egress import (
     TARGET_MODEL,
     TARGET_STORAGE,
     TARGET_TRADE,
+    default_policy,
+    floor_policy,
     normalize_policy,
+    tighten,
 )
 
 
@@ -154,6 +159,8 @@ class DSAIOS:
         self._kb = None
         # 非交互执行时收集的结构化结果（多数命令返回 None，由文本兜底）
         self._banner_stream = sys.stdout if not self.opts.command else sys.stderr
+        # 当前档案 slug（多档案 v3 P1）；默认档案也要显式记下来，避免各处再猜
+        self._profile_slug = None
 
     @property
     def gate(self):
@@ -271,6 +278,32 @@ class DSAIOS:
             return
         self.ai.refresh(self.vault.stats()["total_items"])
 
+    def _open_identity(self):
+        """按档案解析数据目录并构造身份。
+
+        ``--profile`` 显式给出的必须有档案，**不自动注册**——否则一个拼错的
+        档案名会在磁盘上静默新建一个空库，用户会以为自己的数据丢了。
+        不带 ``--profile`` 时沿用登记表里的当前档案，首次使用仍是默认档案。
+        """
+        from dsai.core import profile as profile_mod
+
+        slug = self.opts.profile
+        if slug:
+            path = profile_mod.resolve(slug)
+            if not (path / ".keys" / "identity.json").exists():
+                raise CliError(
+                    f"档案不存在: {slug}",
+                    code="E_NOT_FOUND",
+                    hint="`dsai profile list` 查看现有档案，"
+                         "`dsai profile new <名字>` 新建",
+                )
+        else:
+            profile_mod.ensure_default()
+            slug = profile_mod.current()
+            path = profile_mod.resolve(slug)
+        self._profile_slug = slug
+        return SovereignIdentity(str(path))
+
     def _print_banner(self):
         # 非交互执行时 banner 走 stderr：stdout 必须只留命令结果，否则
         # `dsai --json ls | jq` 直接被装饰字符打断。
@@ -284,9 +317,9 @@ class DSAIOS:
     def start(self):
         """交互模式启动：banner + 注册/登录 + REPL。"""
         self._print_banner()
-        id_sys = SovereignIdentity()
 
         try:
+            id_sys = self._open_identity()
             if not (id_sys.keys_dir / "identity.json").exists():
                 self._register(id_sys)
             else:
@@ -307,13 +340,23 @@ class DSAIOS:
         漂移，这是路线图 §5.2 的硬约束。
         """
         self._print_banner()
-        id_sys = SovereignIdentity()
+
+        cmd0 = (opts.command or [""])[0].lower() \
+            if opts.command else ""
+
+        # profile 是档案体系的元操作：它管理的是「用哪个库」，所以必须在
+        # 「打开某个库」之前就能跑。否则换库要先登录旧库，顺序整个反了。
+        if cmd0 == "profile":
+            return self._run_profile_early(opts.command)
+
+        try:
+            id_sys = self._open_identity()
+        except CliError as e:
+            return self._emit_error(e)
 
         # doctor 是**唯一**允许在解锁之前跑的命令：装在陌生机器上、密码忘了、
         # 密钥文件坏了——恰恰是最需要诊断的时候。走正常流程会先卡在登录上，
         # 于是「解不开」这件事永远不会有第二个人看见。
-        cmd0 = (opts.command or [""])[0].lower() \
-            if opts.command else ""
         if cmd0 == "doctor":
             return self._run_doctor_early(id_sys)
 
@@ -340,6 +383,131 @@ class DSAIOS:
         if self.json_mode:
             emit_json(json_envelope_ok(data))
         return 0
+
+    def _early_out(self, data, lines):
+        """解锁前命令的输出（profile 子命令用）。"""
+        if self.json_mode:
+            emit_json(json_envelope_ok(data))
+        else:
+            for line in lines:
+                print(line)
+        return 0
+
+    def _run_profile_early(self, cmd):
+        """档案管理。不登录任何库，因为在「管理哪个库」这件事上登录是鸡生蛋。
+
+        删除档案的顺序是硬约束：**先逐条销毁条目，再删目录**。反过来会留下
+        「目录没了、密文还在」的孤儿数据——那比不删更糟，因为用户已经认为它没了。
+        """
+        from dsai.core import profile as P
+        from dsai.core.identity import SovereignIdentity as _Identity
+
+        sub = (cmd[1] if len(cmd) > 1 else "list").lower()
+        positional = [a for a in cmd[2:] if not a.startswith("-")]
+
+        try:
+            if sub in ("", "list", "ls"):
+                reg = P.ensure_default()
+                data = {"current": P.current(), "profiles": P.list_all()}
+                lines = [f"档案 {len(data['profiles'])} 个（当前: {data['current']}）", ""]
+                for item in data["profiles"]:
+                    mark = "●" if item["is_current"] else " "
+                    did = f"DID…{item['did8']}" if item["did8"] else "未初始化"
+                    lines.append(f" {mark} {item['slug']:<14} {did:<18} {item['path']}")
+                lines.append("")
+                lines.append("用法: dsai profile new <名字> | switch <名字> | "
+                             "rename <旧> <新> | remove <名字>")
+                return self._early_out(data, lines)
+
+            if sub == "current":
+                cur = P.current()
+                return self._early_out({"current": cur}, [cur])
+
+            if sub == "new":
+                if not positional:
+                    raise P.ProfileError("用法: dsai profile new <名字>")
+                slug = positional[0]
+                path = P.create(slug)
+                ident = _Identity(str(path))
+                password = self._get_password(f"为档案 {slug} 设置主密码: ")
+                result = ident.register(password)
+                P.backfill_did(slug, result["did"])
+                data = {"slug": slug, "path": str(path), "did": result["did"]}
+                return self._early_out(data, [
+                    f"✅ 已创建档案 {slug}",
+                    f"   DID : {result['did']}",
+                    f"   目录: {path}",
+                    f"   切换: dsai profile switch {slug}",
+                    f"   ⚠️  备份 {path}/.keys/identity.json —— 丢了就解不开",
+                ])
+
+            if sub == "switch":
+                if not positional:
+                    raise P.ProfileError("用法: dsai profile switch <名字>")
+                slug = positional[0]
+                P.set_current(slug)
+                return self._early_out({"current": slug}, [
+                    f"✅ 当前档案 → {slug}",
+                    "   下次启动生效；切换档案必须重新解锁（不缓存主密钥）",
+                ])
+
+            if sub == "rename":
+                if len(positional) < 2:
+                    raise P.ProfileError("用法: dsai profile rename <旧名> <新名>")
+                old, new = positional[0], positional[1]
+                path = P.rename(old, new)
+                return self._early_out(
+                    {"old": old, "new": new, "path": str(path)},
+                    [f"✅ {old} → {new}", f"   目录: {path}"],
+                )
+
+            if sub == "remove":
+                if not positional:
+                    raise P.ProfileError("用法: dsai profile remove <名字> --yes")
+                slug = positional[0]
+                if "--yes" not in cmd:
+                    raise P.ProfileError(
+                        "删除档案不可逆，需要 --yes",
+                        hint="先确认里面没有要留的数据：dsai --profile "
+                             f"{slug} ls /",
+                    )
+                path = P.resolve(slug)
+                ident = _Identity(str(path))
+                destroyed, mode = 0, "force"
+                if "--force" not in cmd:
+                    password = self._get_password(
+                        f"输入档案 {slug} 的主密码（销毁其中数据）: "
+                    )
+                    if not ident.unlock(password):
+                        raise P.ProfileError(
+                            "密码不正确，档案未删除",
+                            hint="密码丢失时用 `--force` 直接覆写删除"
+                                 "（数据本来也解不开，但不会留下墓碑）",
+                        )
+                    vault = DataVault(ident.data_dir, ident.get_master_key())
+                    refs = [it["ref"] for it in vault.items_under("/")]
+                    for ref in refs:
+                        try:
+                            vault.delete(ref)
+                        except Exception:
+                            pass
+                    destroyed, mode = len(refs), "destroyed"
+                result = P.destroy(slug)
+                data = {"slug": slug, "items_destroyed": destroyed, "mode": mode,
+                        "files_overwritten": result["files_overwritten"]}
+                return self._early_out(data, [
+                    f"✅ 已删除档案 {slug}（{destroyed} 条数据已密码学销毁）",
+                    f"   覆写文件 {result['files_overwritten']} 个",
+                ])
+
+            raise P.ProfileError(
+                f"未知子命令: {sub}",
+                hint="可用: list | current | new | switch | rename | remove",
+            )
+        except P.ProfileError as exc:
+            return self._emit_error(
+                CliError(exc.message, code="E_USAGE", hint=exc.hint)
+            )
 
     def _run_doctor_early(self, id_sys):
         """未解锁也能跑的 doctor：拿到密码就顺便检查内容层，拿不到就只查环境。
@@ -590,6 +758,14 @@ class DSAIOS:
             return self._cmd_timeline(cmd)
         elif action == "ui":
             return self._cmd_ui(cmd)
+        elif action == "settings":
+            return self._cmd_settings(cmd)
+        elif action == "session":
+            return self._cmd_session(cmd)
+        elif action == "chat":
+            return self._cmd_chat(cmd)
+        elif action == "archive":
+            return self._cmd_archive(cmd)
         elif action == "mask":
             return self._cmd_mask(cmd)
         elif action == "acl":
@@ -694,6 +870,13 @@ class DSAIOS:
   export --flat <目录>      全部平铺导出
   egress policy [引用] [open|gated|never]  查看/调整出站策略（never 档不上传不导出）
   egress log [条数]        出站审计（ref 只存摘要，不含明文）
+  archive <url> [--path <目录>] [--name <文件名>] [--policy open|gated|never]
+                          网页归档（抓正文存为加密条目，非 oblivion 冷归档）
+                           只允许公网 http/https；内网/本机/元数据端点一律拒绝
+                           需先开启互联开关：settings set interconnect.archive_enabled=true
+  settings list|get <键>|set key=value   设置（安全/互联两档需主密码）
+  session list|new [标题]|show <路径>      AI 会话（会话就是加密条目）
+  chat <会话路径> <消息> [--rules]         与本地模型对话（零出站；无模型时规则模式）
   debug --system-info     系统信息
   doctor [--json]          自检（运行环境/数据目录/身份/索引/密文/凭证/远端/模型/备份）
                            只读；未解锁也能跑（密码错时正好用它看结论）
@@ -715,7 +898,8 @@ class DSAIOS:
 
     def _cmd_put(self, cmd):
         """存入数据"""
-        positionals = self._positionals(cmd, valued_flags=("--path", "--name"))
+        positionals = self._positionals(
+            cmd, valued_flags=("--path", "--name", "--policy"))
         if not positionals:
             raise usage_error("用法: put <文件路径> [模式] [--mask] [--path <目录>]")
 
@@ -733,27 +917,85 @@ class DSAIOS:
         with open(file_path, "rb") as f:
             data = f.read()
 
-        text_preview = data[:1024].decode('utf-8', errors='ignore')
-        classification_scores = self.ai.classify(text_preview)
-        detected_class = max(classification_scores, key=classification_scores.get)
-
-        sensitive = self.ai.detect_sensitive(text_preview)
-        pii_types = []
-        if sensitive:
-            pii_types = sorted({f["type"] for f in sensitive})
-            print(f"⚠️  检测到 {len(sensitive)} 处敏感信息")
-            for finding in sensitive[:10]:
-                print(f"   - {finding['type']} @ 位置 {finding['start']}-{finding['end']}")
-            if not want_mask:
-                print("   提示：可用 put <文件> <模式> --mask 同时存一份脱敏副本")
-
-        tags = self.ai.suggest_tags(text_preview)
-        summary = self.ai.summarize(text_preview)
-
         # 文件名与类型是 v0.6.0 起必须记住的：没有它们，列表认不出、
         # 导出还原不了、目录也组织不起来。
         doc_name = self._flag_value(cmd, "--name") or file_path.name
         mime = infer_mime(doc_name)
+
+        # ---- 语音走独立分支：不解码、不喂文本分类器 ----
+        # 二进制喂给分类器只会得到恒定噪声（实测 wav 与随机字节都是
+        # personal=0.5），拿噪声当"分类结果"写进库，比没有分类更糟。
+        container = audio.sniff(data)
+        is_audio = (file_path.suffix.lower() in audio.AUDIO_EXTS
+                    or container in audio.CONTAINERS
+                    or container in audio.UNSUPPORTED)
+
+        media_meta = None
+        sensitive = []
+        if is_audio:
+            if want_mask:
+                raise usage_error(
+                    "语音不能脱敏：声纹不是可以打码的字段。"
+                    "--mask 只适用于文本（把号码换成 *** 叫脱敏，把声音换掉叫变声）")
+            try:
+                media_meta = audio.check_limit(audio.probe(data))
+            except audio.AudioError as exc:
+                raise CliError(exc.message, code=exc.code)
+            if len(positionals) > 1:
+                raise usage_error(
+                    f"语音一律存为 audio 模式，不能再指定 {positionals[1]!r}")
+            schema = "audio"
+            detected_class = "sensitive"      # 语料层面的判断，见 _handle_audio
+            pii_types = []
+            tags = []                          # 由 _handle_audio 统一加 audio/voiceprint
+            mime = audio.CONTAINERS[media_meta["container"]]["mime"]
+            channels = media_meta.get("channels") or 0
+            summary = (
+                f"语音 · {audio.format_duration(media_meta['duration'])} · "
+                f"{media_meta.get('sample_rate') or '?'}Hz "
+                f"{'单声道' if channels == 1 else (f'{channels}声道' if channels else '')}"
+            ).strip()
+        else:
+            text_preview = data[:1024].decode('utf-8', errors='ignore')
+            classification_scores = self.ai.classify(text_preview)
+            detected_class = max(classification_scores, key=classification_scores.get)
+
+            sensitive = self.ai.detect_sensitive(text_preview)
+            pii_types = []
+            if sensitive:
+                pii_types = sorted({f["type"] for f in sensitive})
+                print(f"⚠️  检测到 {len(sensitive)} 处敏感信息")
+                for finding in sensitive[:10]:
+                    print(f"   - {finding['type']} @ 位置 {finding['start']}-{finding['end']}")
+                if not want_mask:
+                    print("   提示：可用 put <文件> <模式> --mask 同时存一份脱敏副本")
+
+            tags = self.ai.suggest_tags(text_preview)
+            summary = self.ai.summarize(text_preview)
+
+        # 出站策略：显式 --policy 优先，否则按分类默认再加用户设的下限。
+        # 入库即定档，不留「先存进来、回头再补策略」的无策略窗口。
+        #
+        # 为什么显式值不被下限抬高：下限说的是「没说的时候怎么算」，--policy
+        # 说的是「这一条我要这样」——后者是人对单选条目做的决定，与
+        # `egress policy <ref> <pol>` 同源，不该被一个全局默认值悄悄改掉。
+        # 但显式值更松时要说出来，免得用户以为自己设的下限没生效。
+        policy_flag = self._flag_value(cmd, "--policy")
+        floor = floor_policy(self.identity)
+        if policy_flag:
+            try:
+                egress_policy = normalize_policy(policy_flag)
+            except ValueError as exc:
+                raise usage_error(str(exc))
+            if POLICY_RANK[egress_policy] < POLICY_RANK[floor]:
+                print(f"⚠️  显式 --policy {egress_policy} 松于设置下限 {floor}；"
+                      f"本次按你的显式选择")
+        else:
+            base = default_policy(detected_class, pii_types)
+            egress_policy = tighten(base, floor)
+            if egress_policy != base:
+                print(f"   定档: 设置下限 {floor} 把分类默认 {base} 抬到了 "
+                      f"{egress_policy}")
 
         packet = UDIPacket(
             schema=schema,
@@ -765,15 +1007,21 @@ class DSAIOS:
             name=doc_name,
             mime=mime,
             path=target_dir,
+            egress_policy=egress_policy,
+            media_meta=media_meta or None,
         )
 
         ref = self.udi.create(packet)
         print(f"✅ 已存储: {ref[:16]}...")
         print(f"   文件: {doc_name}  ({mime})")
         print(f"   目录: {target_dir}")
-        print(f"   分类: {detected_class}")
+        print(f"   分类: {detected_class}   策略: {egress_policy}")
         print(f"   标签: {', '.join(tags)}")
-        if summary and summary != text_preview.strip():
+        if media_meta:
+            print(f"   时长: {audio.format_duration(media_meta['duration'])}"
+                  f"（{media_meta['duration']:.1f}s，上限 "
+                  f"{int(audio.MAX_DURATION // 60)} 分钟）")
+        elif summary and summary != text_preview.strip():
             print(f"   摘要: {summary[:80]}")
         print(f"   大小: {len(data)} bytes")
         if pii_types:
@@ -836,6 +1084,7 @@ class DSAIOS:
             "pii": pii_types,
             "masked_ref": masked_ref,
             "entities": extracted,
+            "policy": egress_policy,
         }
 
 
@@ -1482,6 +1731,31 @@ class DSAIOS:
         if meta["preview_note"]:
             print(f"   预览: {meta['preview_note']}")
         return meta
+
+    def read_media(self, ref: str):
+        """**内部端口**：读取条目原始字节供本机播放，不经过出站闸门。
+
+        语义与 ``preview`` 是同一类——人听/看自己屏幕上的东西，不是把数据送出去。
+        与 ``export`` 的区别不在实现而在语义：``export`` 把文件写到用户指定位置，
+        那是「拿出库」，必须过闸门（``never`` 档直接拒）；这里只是把字节交给
+        同一进程内的页面，离开进程边界的方式与 ``preview`` 完全一样。
+
+        与之配套的两条规矩：
+        - 鉴权不在这里做第二套，由调用方（UI）先过 token 与 Host 校验；
+        - **必须留审计**。播放次数是「这条数据被谁碰过」的证据，
+          不因为「只是听听」就不记。
+        """
+        resolved = self._resolve_ref(ref)
+        if resolved is None:
+            raise not_found(f"数据不存在: {ref}")
+        meta = self.vault.get_meta(resolved)
+        if meta is None:
+            raise not_found(f"数据不存在: {ref}")
+        data = self.udi.read(resolved)
+        if data is None:
+            raise not_found(f"数据不存在: {ref}")
+        self.vault._log_access(resolved, "PLAY", f"mime={meta.get('mime')}")
+        return data, meta
 
     def _cmd_preview(self, cmd):
         """读取文本内容用于本机预览（内部端口，不经过出站闸门）。
@@ -3493,6 +3767,165 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
                   f"{r['ref_digest'][:10]}")
         return {"entries": rows, "count": len(rows)}
 
+    def _cmd_settings(self, cmd):
+        """设置读写（v3 P1）。
+
+        安全档与互联档要密码，新条目出站下限只允许往严改——这两条在
+        ``dsai.core.settings`` 里强制，CLI 只负责把密码递过去。
+        """
+        from dsai.core import settings as settings_mod
+
+        sub = (cmd[1] if len(cmd) > 1 else "list").lower()
+        rest = cmd[2:]
+
+        if sub in ("", "list", "show"):
+            data = settings_mod.describe(self.identity)
+            if not self.non_interactive:
+                for tier, title in (("general", "常规"), ("security", "安全"),
+                                    ("interconnect", "互联")):
+                    print(f"\n【{title}】{'（修改需密码）' if tier != 'general' else ''}")
+                    for item in data["groups"][tier]:
+                        print(f"  {item['key']:<34} = {item['value']!r:<10} "
+                              f"{item['label']}")
+            return data
+
+        if sub == "get":
+            if not rest:
+                raise usage_error("用法: settings get <键>")
+            key = rest[0]
+            values = settings_mod.load(self.identity)
+            if key not in values:
+                raise usage_error(f"未知设置项: {key}",
+                                  hint="settings list 查看全部白名单键")
+            return {"key": key, "value": values[key]}
+
+        if sub == "set":
+            updates = {}
+            for token in rest:
+                if "=" not in token:
+                    raise usage_error(f"格式应为 key=value，收到 {token!r}")
+                key, value = token.split("=", 1)
+                updates[key.strip()] = value
+            if not updates:
+                raise usage_error("用法: settings set key=value [key=value ...]")
+            gated = {settings_mod.SCHEMA[k]["tier"] for k in updates
+                     if k in settings_mod.SCHEMA} & {"security", "interconnect"}
+            password = None
+            if gated:
+                password = self._get_password(
+                    "修改安全或互联设置，请输入主密码: "
+                )
+            try:
+                values = settings_mod.apply(self.identity, updates, password=password)
+            except settings_mod.SettingsError as exc:
+                raise usage_error(exc.message, hint=exc.hint)
+            changed = {k: values[k] for k in updates}
+            if not self.non_interactive:
+                for key, value in changed.items():
+                    print(f"✅ {key} = {value}")
+            return {"updated": changed, "values": values}
+
+        raise usage_error(f"未知子命令: {sub}",
+                          hint="可用: settings list | get <键> | set key=value")
+
+    def _cmd_session(self, cmd):
+        """会话管理（v3 P2）。"""
+        from dsai.core import session as session_mod
+
+        sub = (cmd[1] if len(cmd) > 1 else "list").lower()
+        rest = cmd[2:]
+
+        if sub in ("", "list", "ls"):
+            data = {"sessions": session_mod.list_sessions(self)}
+            if not self.non_interactive:
+                if not data["sessions"]:
+                    print("还没有会话。开一个：dsai session new <标题>")
+                for item in data["sessions"]:
+                    print(f"  {item['name']:<44} {item['count']} 条")
+            return data
+
+        if sub == "new":
+            return session_mod.new_session(self, " ".join(rest) or None)
+
+        if sub == "show":
+            if not rest:
+                raise usage_error("用法: session show <会话路径>")
+            path = rest[0]
+            messages = session_mod.transcript(self, path)
+            if not self.non_interactive:
+                if not messages:
+                    print("（空会话）")
+                for msg in messages:
+                    print(f"\n[{msg['role']}] {msg['created'][:16]}")
+                    print((msg["content"] or "(附件)")[:2000])
+            return {"session": path, "messages": messages}
+
+        raise usage_error(f"未知子命令: {sub}",
+                          hint="可用: session list | new [标题] | show <路径>")
+
+    def _cmd_chat(self, cmd):
+        """一轮对话（v3 P2）。消息与回复都会成为加密条目。"""
+        from dsai.core import session as session_mod
+
+        rest = list(cmd[1:])
+        mode = "auto"
+        if rest and rest[0] == "--rules":
+            mode, rest = "rules", rest[1:]
+        if len(rest) < 2:
+            raise usage_error(
+                "用法: chat <会话路径> <消息...>",
+                hint="先 `dsai session new <标题>` 建会话；加 --rules 强制规则模式",
+            )
+        path, text = rest[0], " ".join(rest[1:])
+        try:
+            result = session_mod.chat(self, path, text, mode=mode)
+        except ValueError as exc:
+            raise usage_error(str(exc))
+        if not self.non_interactive:
+            print(f"\n{result['reply']}\n")
+            print(f"[模式 {result['mode']} · 阶梯 {result['tier'].upper()} · "
+                  f"后端 {result['backend']}]")
+        return result
+
+    def _cmd_archive(self, cmd):
+        """网页归档（v3 P3）。抓的是正文，不是页面快照。
+
+        这是命令行里唯一「用户随手给一个公网地址就去连」的动作，所以
+        SSRF 判定全在 ``dsai.core.webarchive``：内网、本机、云元数据端点、
+        以及解析到内网的域名都在那里被拒，本方法只负责参数与展示。
+        """
+        from dsai.core import webarchive
+
+        rest = self._positionals(
+            cmd, valued_flags=("--path", "--name", "--policy"))
+        if not rest:
+            raise usage_error(
+                "用法: archive <url> [--path <目录>] [--name <文件名>] "
+                "[--policy open|gated|never]",
+                hint="只抓公网 http/https 的正文；内网与本机地址一律拒绝",
+            )
+        try:
+            result = webarchive.archive(
+                self, rest[0],
+                path=self._flag_value(cmd, "--path"),
+                name=self._flag_value(cmd, "--name"),
+                policy=self._flag_value(cmd, "--policy"),
+            )
+        except webarchive.ArchiveError as exc:
+            raise CliError(exc.message, code=exc.code, hint=exc.hint)
+
+        if not self.non_interactive:
+            print(f"\n✅ 已归档: {result['ref'][:16]}...")
+            print(f"   标题: {result['title'] or '(无)'}")
+            print(f"   来源: {result['url']}")
+            print(f"   目录: {result['path']}   文件: {result['name']}")
+            print(f"   正文: {result['chars']} 字 / 响应 {result['bytes']} 字节"
+                  f"{'（超过 5MB，已截断）' if result['truncated'] else ''}")
+            print(f"   策略: {result['policy']}")
+            if result["redirects"]:
+                print(f"   重定向: {len(result['redirects'])} 次（每跳都重新过安全检查）")
+        return result
+
     def _cmd_ui(self, cmd):
         """本地只读 Web UI（v0.7.0 门面）。
 
@@ -3544,11 +3977,12 @@ sync 用法（网络双活 — 密文托管，主密钥/明文永不离开本地
         except ValueError as exc:
             raise usage_error(str(exc))
 
-        print("\n🌐 本地只读视图已启动")
+        print("\n🌐 本机驾驶舱已启动（受控写入：上传 / 新建目录 / 复制 / 移动 / 下载 / 删除）")
         print(f"   {url}")
         print(f"   仅本机可访问（127.0.0.1）；空闲 {idle_min:g} 分钟自动退出")
         print("   ⚠️  浏览器里渲染的是解密后的明文——请在可信环境打开，"
               "勿共享屏幕或录屏")
+        print("   ⚠️  上传/下载会在服务端临时目录短暂落地明文，用完即删；删除不可逆")
         print("   按 Ctrl+C 退出\n")
         sys.stdout.flush()
 
@@ -3691,7 +4125,7 @@ heal 用法（自愈期 — 规则化自主执行，中低风险自动、高风�
         elif sub == "review":
             self._trade_review(cmd[2:])
         elif sub == "lease":
-            self._trade_lease(cmd[2:])
+            return self._trade_lease(cmd[2:])
         elif sub in ("export-bundle", "bundle-export"):
             return self._trade_export_bundle(cmd[2:])
         elif sub in ("import-bundle", "bundle-import"):

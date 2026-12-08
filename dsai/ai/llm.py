@@ -430,6 +430,32 @@ class LocalLLM:
     def analyze(self, text: str) -> Dict[str, Any]:
         return self._backend.analyze(text)
 
+    def generate(self, prompt: str, max_tokens: int = 512):
+        """生成式推理。后端不支持或不可用时返回 ``None``。
+
+        这里**不抛异常、也不返回替身文本**：调用方（会话层）要靠 ``None``
+        判断该降级到规则模式并如实告知用户。返回一段「看起来像回答」的假
+        文本是最坏的选择——用户会拿它做判断。
+        """
+        fn = getattr(self._backend, "generate", None)
+        if fn is None:
+            return None
+        probe = getattr(self._backend, "available", None)
+        if callable(probe):
+            try:
+                if not probe():
+                    return None
+            except Exception:
+                return None
+        try:
+            out = fn(prompt, max_tokens=max_tokens)
+        except Exception:
+            return None
+        if not isinstance(out, str):
+            return None
+        out = out.strip()
+        return out or None
+
     # ---- 确定性能力（恒用 SeedClassifier，不经过神经网络） ----
 
     def detect_sensitive(self, text: str) -> List[Dict]:

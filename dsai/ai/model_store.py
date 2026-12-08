@@ -46,6 +46,60 @@ DEFAULT_MODEL_DIR = Path(os.environ.get("DSAI_MODEL_DIR", str(Path.home() / ".ds
 # 镜像回退顺序（决策 #7：ModelScope → hf-mirror → HuggingFace）
 MIRROR_ORDER = ["modelscope", "hf-mirror", "huggingface"]
 
+# --------------------------------------------------------------------------
+# 出站数据规则（模型下载是全系统唯二的联网动作之一，另一处是网页归档）
+# --------------------------------------------------------------------------
+#: 下载请求只带 **URL 与 User-Agent**，不带任何用户数据：没有 ref、没有条目
+#: 统计、没有 DID、没有本机名、没有 Cookie、没有自定义头。镜像站与代理能看到的
+#: 只有「某个 IP 在某个时刻取了哪个模型文件」——这是入站动作的固有元数据，
+#: 不是内容泄露。``tests/test_model_egress.py`` 对请求头做逐项断言。
+#:
+#: UA 不带版本号：版本是可追踪指纹，排查问题不需要它（真实版本走 ``dsai --version``）。
+USER_AGENT = "dsai-os"
+
+#: 代理优先级：``DSAI_PROXY`` > 协议对应变量 > ``ALL_PROXY``。
+#: **``DSAI_PROXY`` 设为空串表示显式直连**——「我不想走代理」和「我没配代理」
+#: 是两件事，混成一个会让排查代理问题时无法排除环境变量干扰。
+_PROXY_KEYS = {
+    "http": ("HTTP_PROXY", "http_proxy"),
+    "https": ("HTTPS_PROXY", "https_proxy"),
+}
+
+def proxy_for(url: str, env: Optional[dict] = None):
+    """解析该 URL 该走哪个代理，返回 ``(proxy, explicit)``。
+
+    ``explicit=True`` 表示用户用 ``DSAI_PROXY`` 明确表过态（含「设为空串 = 直连」），
+    此时不再参考其余环境变量。``explicit=False`` 且 ``proxy is None`` 表示按系统
+    默认行为走（urllib 自己会读 ``http_proxy`` 等，与本函数同一套变量）。
+    """
+    env = os.environ if env is None else env
+    if "DSAI_PROXY" in env:
+        return (env["DSAI_PROXY"].strip() or None), True
+    scheme = urlsplit(url).scheme.lower()
+    for key in _PROXY_KEYS.get(scheme, ()) + ("ALL_PROXY", "all_proxy"):
+        value = env.get(key)
+        if value and value.strip():
+            return value.strip(), False
+    return None, False
+
+
+def build_opener(url: str):
+    """按代理规则构造 opener。
+
+    走代理意味着**代理方能看到你取了哪个模型文件**（域名 + 路径），但看不到
+    任何用户数据——请求里本来就没有。这是要如实告知的取舍，不是零成本。
+    """
+    proxy, explicit = proxy_for(url)
+    if proxy is None and not explicit:
+        return urllib.request.build_opener()
+    if proxy is None:
+        # 显式直连：连环境变量里的代理也不读
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    )
+
+
 # 离线包格式
 PACKAGE_FORMAT = 1
 MANIFEST_JSON = "MANIFEST.json"     # 机器读：结构 + 每文件 sha256
@@ -278,8 +332,10 @@ class ModelStore:
 
         网络异常、HTTP 错误、大小或哈希不符均抛异常（由上层切换下一镜像）。
         """
-        req = urllib.request.Request(url, headers={"User-Agent": "dsai-os/0.3"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        # 请求头只有 UA。不要在这里加任何自定义头——每加一个都可能是指纹，
+        # 也可能被镜像站当作"客户端标识"记下来。见文件头的数据规则说明。
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with build_opener(url).open(req, timeout=60) as resp:
             total = resp.headers.get("Content-Length")
             total = int(total) if total else (expected_size or 0)
 

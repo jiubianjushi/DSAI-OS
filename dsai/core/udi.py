@@ -19,6 +19,7 @@ class DataSchema(Enum):
     HEALTH = "health"
     LOCATION = "location"
     PHOTO = "photo"
+    AUDIO = "audio"
     CUSTOM = "custom"
 
 
@@ -46,12 +47,29 @@ class UDIPacket:
     mime: str = ""
     #: 所在虚拟目录（绝对路径，``/`` 为根）。
     path: str = "/"
+    #: 出站策略。空表示按分类取默认（见 ``egress.default_policy``）；
+    #: 显式给出时以给出值为准（用户/上层命令的决定优先于分类猜测）。
+    egress_policy: str = ""
+    #: 媒体元数据（音频的时长/采样率/声道/位深）。空表示非媒体或未探测。
+    media_meta: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if self.tags is None:
             self.tags = []
         if self.pii is None:
             self.pii = []
+
+
+def _has_text_payload(packet: "UDIPacket") -> bool:
+    """这条数据值不值得算语义向量。音频 / 图像 / 视频一律否。
+
+    判据是「内容能不能被当成文本读」：先看 schema，再看 MIME。两者都只用来
+    **排除**，不用来下结论——排除错了最多少一个向量，而错算一次要几十秒。
+    """
+    if packet.schema in ("audio", "photo"):
+        return False
+    mime = (packet.mime or "").lower()
+    return not mime.startswith(("audio/", "video/", "image/"))
 
 
 class UDI:
@@ -72,6 +90,7 @@ class UDI:
             "message": self._handle_message,
             "file": self._handle_file,
             "note": self._handle_note,
+            "audio": self._handle_audio,
             "health": self._handle_health,
             "location": self._handle_location,
             "photo": self._handle_photo,
@@ -98,10 +117,16 @@ class UDI:
             name=processed.name,
             mime=processed.mime,
             path=processed.path,
+            egress_policy=processed.egress_policy or None,
+            media_meta=processed.media_meta or None,
         )
 
         # 语义向量：若启用 embedder，则随写入存储向量（供语义搜索/去重）
-        if self.embedder is not None:
+        #
+        # **只对文本做**。把一条 19MB 的 WAV（或图片）解成字符串再送进编码器，
+        # 算出来的是一堆对噪声的向量：既检索不到东西，又把入库拖到几十秒。
+        # 这不是优化，是正确性——「这条数据的语义」对音频来说不在它的字节里。
+        if self.embedder is not None and _has_text_payload(processed):
             try:
                 text = processed.payload.decode("utf-8", errors="ignore")
                 vector = self.embedder.embed(text)
@@ -299,6 +324,19 @@ class UDI:
     def _handle_note(self, packet: UDIPacket) -> UDIPacket:
         packet.tags.append("knowledge")
         packet.classification = "personal"
+        return packet
+
+    def _handle_audio(self, packet: UDIPacket) -> UDIPacket:
+        """语音。分类走 ``sensitive`` 而不是 ``personal``。
+
+        理由不是「听起来更严重」，而是分类要能反映**脱敏的可行性**：文本里的
+        手机号可以打码，语音里的声纹不能——一段原始录音导出去，说话人身份就
+        永久跟着走了。分类只影响默认策略（→ ``gated``），真正的判断在
+        ``egress.default_policy`` 与用户显式选择；这里不为它自动设 ``never``
+        （那会违反「never 只能人显式给」这条不变式）。
+        """
+        packet.tags.extend(["audio", "voiceprint"])
+        packet.classification = "sensitive"
         return packet
 
     def _handle_health(self, packet: UDIPacket) -> UDIPacket:

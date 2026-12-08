@@ -12,6 +12,11 @@
 策略由系统按分类给默认值 → AI 可就个案建议 → 用户可改；``never`` 只能由
 用户设定/解除，AI 无权提升（本模块不提供「AI 自动改策略」的入口）。
 
+用户在设置里定的**新条目出站下限**（``security.default_egress_policy``）只作用
+在「没有显式指定策略」时的自动定档这一步，由 ``tighten()`` 执行：只能把新条目
+抬得更严，绝不放宽。显式 ``--policy`` 永远优先——那是用户对**这一条**说的话，
+而下限是对**默认值**说的话。
+
 **v0.9.0 补上的那一层：凭证**
 
 M3 时期 ``gated`` 是放行的，日志刻意写 ``enforced=0`` / ``E_OK_UNENFORCED``
@@ -138,6 +143,40 @@ def normalize_policy(value) -> str:
             f"未知出站策略: {value!r}（可选: {', '.join(POLICIES)}）"
         )
     return pol
+
+
+# 三档严格度排序。定档、设置校验、UI 都读这一份——两套优先级早晚漂移。
+POLICY_RANK = {POLICY_OPEN: 0, POLICY_GATED: 1, POLICY_NEVER: 2}
+
+# 设置读不出来时的下限。取 ``open`` 而不是 ``gated``：``open`` 的意思是
+# 「不额外加严」，此时新条目完全按分类定档；若按 ``gated`` 兜底，一次读设置
+# 失败就会静默把公开内容也抬成 gated，而用户从没这样选过。
+FLOOR_FALLBACK = POLICY_OPEN
+
+
+def tighten(policy: str, floor: str) -> str:
+    """把「下限」作用到策略上：只能收紧，不放宽。
+
+    下限比策略松时什么都不做（``gated`` 遇 ``open`` 下限仍是 ``gated``），
+    更严时抬上去。放宽永远不发生在这一层——那要用户逐条改条目。
+    """
+    base = normalize_policy(policy)
+    low = normalize_policy(floor)
+    return low if POLICY_RANK[low] > POLICY_RANK[base] else base
+
+
+def floor_policy(identity) -> str:
+    """读设置里的「新条目出站下限」。
+
+    这是设置项 ``security.default_egress_policy`` 唯一的作用面：**新条目的默认
+    定档**。它不管历史条目（那些要逐条改），也不管票据/凭证。
+    """
+    try:
+        from dsai.core import settings as S
+        stored = S.load(identity).get("security.default_egress_policy")
+        return normalize_policy(stored) if stored else FLOOR_FALLBACK
+    except Exception:
+        return FLOOR_FALLBACK
 
 
 class EgressGate:

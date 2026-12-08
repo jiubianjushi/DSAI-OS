@@ -1,4 +1,4 @@
-# DSAI-OS v1.0.0
+# DSAI-OS v1.1.0
 
 [简体中文](README.md) | **English**
 
@@ -15,7 +15,7 @@ Read the [security boundary facts](docs/security-boundary-facts.md) before relyi
 
 ### Standalone binaries
 
-Download the asset for your platform and `SHA256SUMS` from the [v1.0.0 release](https://github.com/jiubianjushi/DSAI-OS/releases/tag/v1.0.0).
+Download the asset for your platform and `SHA256SUMS` from the [v1.0.0 release](https://github.com/jiubianjushi/DSAI-OS/releases/tag/v1.0.0) — the current *published* release is still v1.0.0; v1.1.0 has not been published yet.
 
 | Platform | Asset | Run |
 |---|---|---|
@@ -42,7 +42,7 @@ dsai doctor
 The wheel and sdist are attached to the v1.0.0 GitHub Release, so a locally verified wheel can also be installed without PyPI:
 
 ```bash
-python -m pip install dsai_os-1.0.0-py3-none-any.whl
+python -m pip install dsai_os-1.1.0-py3-none-any.whl
 ```
 
 The build and clean-environment installation are tested in this repository. See [distribution status](docs/distribution.md) for whether PyPI, winget and Homebrew publication has actually completed; repository manifests are not proof of external publication.
@@ -77,7 +77,7 @@ Back up the whole data directory, including `.keys/`, `.meta/`, `raw/` and the d
 - **Import and recovery** — dry-run batch import, original filenames on export, tombstone-based deletion propagation and offline backup paths.
 - **Search and local AI** — keyword/semantic retrieval, entity relationships and optional local model packages. Without a model, question answering can retrieve evidence without inventing generated text.
 - **Read-only local UI** — bound to `127.0.0.1`, token/cookie protected, with idle shutdown and no write API.
-- **Encrypted synchronization** — encrypted items and an encrypted manifest, version-vector conflict detection and tombstones. The built-in remote is a filesystem/mounted-directory implementation; S3/WebDAV adapters are extension points, not built-in v1.0.0 services.
+- **Encrypted synchronization** — encrypted items and an encrypted manifest, version-vector conflict detection and tombstones. The built-in remote is a filesystem/mounted-directory implementation; S3/WebDAV adapters are extension points, not built-in v1.1.0 services.
 - **Auditable exchange** — Ed25519 capabilities, scoped leases, egress decisions and recipient-encrypted exchange bundles.
 
 ## The egress gate
@@ -132,7 +132,9 @@ The byte-level format is specified in [trade-protocol.md](docs/trade-protocol.md
 ```text
 put / ls / get / search / import / export   Store, retrieve and migrate content
 stats / paths / ask / review               Inspect the vault and local knowledge
-ui                                         Start the read-only loopback Web UI
+ui                                         Start the loopback cockpit (controlled writes)
+profile / settings / session / chat        Local profiles, settings and local-model chat
+archive <url>                              Fetch a public page's text into the vault (SSRF-guarded)
 sync pull / sync push / sync status        Encrypted multi-device synchronization
 egress policy / cap / log                  Policies, device capabilities and audit
 trade lease / export-bundle / import-bundle Scoped exchange and delivery
@@ -152,7 +154,16 @@ Run `dsai help` or `dsai <command> --help` where supported for the authoritative
 | “The remote holds only ciphertext” | True for the built-in sync format, including its encrypted manifest. It can still observe object sizes, timing and access patterns. |
 | “SHA-256 proves publisher identity” | False. It checks bytes against a digest; it is not a signature or independent provenance proof. |
 | “Deletion erases every copy forever” | False. Remote propagation, exports, recipient copies, snapshots and SSD wear-leveling are separate concerns. |
-| “Third-party audited and formally verified” | Not true for v1.0.0. Tests and internal release checks are not an external audit. |
+| “Voice notes are sent to a model or an upload endpoint” | False in v3 P5a. Recording, encrypted storage and playback are entirely local: no model, no network, no upload. Transcription does not exist yet (P5b), so there is no path that would ship audio out. |
+| “A `never` voice note can neither be played nor exported” | Half true on purpose. Playback goes through `GET /api/media/<ref>` — local read, same semantics as `preview`, not an egress action. `export` still goes through `EgressGate` and returns 403 for `never`. Reading “no egress” as “no playback” would force users to keep voice notes on `gated`, which turns the strictest tier into decoration. |
+| “The 10-minute limit is a client-side countdown” | False: `dsai/core/audio.py::check_limit()` enforces 600s inside the ingest path. Only containers whose duration can be derived deterministically from the header are accepted (WAV / FLAC / M4A); MP3 and OGG are rejected rather than estimated, because estimating wrong would silently accept over-long audio. |
+| “Voiceprints can be masked like a phone number” | False. Masking replaces a text span with `***`; there is no equivalent for a voice. `put --mask` errors out on audio, and voice notes default to `gated`. |
+| “Model downloads carry user data” | False. The only header is `User-Agent: dsai-os` (no version string) and URLs come from the built-in registry — no ref, no item counts, no DID, no cookies. Mirrors and proxies can still see which model file was fetched from which IP at what time; that metadata is inherent to an inbound fetch. |
+| “Proxy settings are ignored by this tool” | False. Precedence is `DSAI_PROXY` > `HTTPS_PROXY`/`HTTP_PROXY` > `ALL_PROXY`, and an empty `DSAI_PROXY` means explicit direct — “I do not want a proxy” and “I have no proxy configured” are different states. Exception: `archive` deliberately bypasses any proxy, because letting the proxy resolve DNS would reopen the DNS-rebinding window that the pinned-IP connection closes. |
+| “Web archive can be used to read internal services” | Refused by this implementation: only `http`/`https`, and loopback, private, link-local (including `169.254.169.254`), CGNAT, IPv6-private and IPv4-mapped targets all fail. Every DNS answer is checked, the TCP connection is pinned to the validated IP, each redirect is re-validated, and no cookie or referer is sent. |
+| “Importing a bundle from the UI skips ingress review” | False. The page is just a caller of `trade import-bundle`: `IngressPort` still checks the sender, the recipient, the purpose and each redaction proof, and stores into `/ingress/<short-did>` with `gated` policy and a `no-reshare` tag. Uploaded files are only written when their relative path matches a fixed shape (`MANIFEST.json`, `MANIFEST.sha256`, `LICENSE.json`, `CAPABILITY.json`, `items/*`, `proofs/*`); anything else is ignored. |
+| “Revoking in the UI invalidates the recipient's copy” | False. Revocation writes this machine's revocation registry only. This implementation also refuses to revoke an ID it never issued (HTTP 404) rather than reporting success. |
+| “Third-party audited and formally verified” | Not true for v1.1.0. Tests and internal release checks are not an external audit. |
 
 See the full [security boundary facts](docs/security-boundary-facts.md), [SECURITY.md](SECURITY.md), and the [egress gate specification](docs/egress-gate-spec.md).
 

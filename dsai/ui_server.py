@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""本地只读 Web UI 服务（v0.7.0 门面）。
+"""本机驾驶舱服务（v0.7.0 只读门面 → v2 受控写入 → v3 P1/P2/P3 扩展）。
 
 **约束（路线图 §3.3 / §6，逐条落地）**
 
@@ -10,13 +10,15 @@
 | 空闲自动退出 | 默认 30 分钟无请求则关闭进程 |
 | 复用命令层 | 每个视图都调 ``DSAIApp._dispatch(..., capture=True)``，不新开业务逻辑 |
 | UI 不直接访问 vault | 服务端只认命令名，所有条目读取都走 ``ls`` / ``inspect`` / ``preview`` |
-| 只读 | 只注册 ``GET``；其余方法一律 405。没有任何写端点 |
+| 写操作受控 | 只开放白名单内的 POST（上传/建目录/移动/删除/复制/导出/设置/档案/会话/归档/bundle/撤销），其余 POST 一律 404；``PUT`` / ``PATCH`` / ``DELETE`` 405 |
+| 破坏性操作需确认 | 删除必须带 ``confirm: true``，删目录还要手输目录名 |
+| 写操作有审计 | 全部经命令层，落 ``access_log`` / ``egress_log`` / 同步墓碑 |
 
-**这里为什么还要一层"只读"的理由**
+**为什么写入面这么窄**
 
 浏览器里渲染的就是解密后的明文。它没有离开本机，但它离开了进程边界——
 截图、录屏、共享窗口都会把它带出去。所以定位是「本机可信环境下的一扇窗」，
-不是「把保险箱搬到网上的服务器」：不绑外部地址、不带写操作、不做多用户。
+不是「把保险箱搬到网上的服务器」：不绑外部地址、不做多用户、写端点逐个列名。
 
 **DNS rebinding 与 CSRF**
 
@@ -30,11 +32,16 @@ A 记录改指 127.0.0.1（DNS rebinding）。两道防线：
 
 import hmac
 import json
+import re
 import secrets
+import shutil
+import tempfile
 import threading
 import time
+import zipfile
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from dsai import ui_web
@@ -51,16 +58,161 @@ _STATUS = {
     "E_AUTH": 401,
     "E_NOT_FOUND": 404,
     "E_PARTIAL": 207,
+    "E_POLICY_NEVER": 403,      # 导出被闸门拒（never / 无凭证）
+    "E_CONFIRM_REQUIRED": 400,  # 破坏性操作缺少确认标志或确认串不匹配
+    "E_CAP_IN_USE": 409,        # 条目仍被活跃授权凭证引用，删除会让凭证悬空
+    "E_TARGET_BLOCKED": 403,    # 归档目标被 SSRF 防护拒（内网/本机/元数据端点）
+    "E_ARCHIVE_DISABLED": 403,  # 网页归档开关未打开
+    # v3 P4 互联：数据侧标签先于凭证，任何凭证都解不开
+    "E_RESHARE_FORBIDDEN": 403,
+    "E_BUNDLE_INVALID": 400,    # 包结构/摘要/密钥不对
+    "E_INGRESS_REJECTED": 400,  # 入站复核拒绝（缺证明、可逆脱敏、不是发给我）
+    # v3 P5 语音：格式认不出 / 时长超限。这是「这条不收」，不是服务器坏了——
+    # 500 会让前端以为重试有用，而换个文件才有用。
+    "E_AUDIO_FORMAT": 400,
+    "E_AUDIO_TOO_LONG": 400,
+    "E_AUDIO_UNKNOWN_DURATION": 400,
+    "E_NO_CAP": 403,            # 出站没有凭证
+    "E_CAP_INVALID": 403,
+    "E_CAP_SCOPE": 403,
+    "E_CAP_EXPIRED": 403,
+    "E_CAP_REVOKED": 403,
+    "E_USES_EXCEEDED": 403,
 }
+
+# 上传限制：与命令层 UDI 的 100MB 上限对齐，稍留余量由命令层做最终裁决
+MAX_UPLOAD = 100 * 1024 * 1024
+MAX_BATCH = 500        # 单次批量操作上限：再多就该用命令行，不该点网页
+WRITE_TMP_PREFIX = "dsai-ui-write-"
+
+# bundle 暂存：导入必须先看清单再落库，两次请求之间文件放在本进程的临时目录里。
+# 30 分钟没用就删——「用户关掉页面」是这个功能最正常的结局，不能留一屋子密文。
+BUNDLE_STAGE_TTL = 1800.0
+#: bundle 顶层只认这四个文件。白名单而非黑名单：清单之外的一切都不该被读进来。
+_BUNDLE_TOP_FILES = frozenset({"MANIFEST.json", "MANIFEST.sha256",
+                               "LICENSE.json", "CAPABILITY.json"})
+_BUNDLE_SUBDIRS = ("items", "proofs")
+#: 段落名：字母数字开头，只允许字母数字点横线下划线。``..`` 连第一个字符都过不了。
+_SEGMENT_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _bundle_relpath(raw: str):
+    """把上传时的相对路径收敛成 bundle 内的合法相对路径，不合法返回 ``None``。
+
+    浏览器给的是客户端可控字符串，可能是 ``../../.keys/identity.json``、
+    ``C:\\x`` 或 ``items/../../x``。这里只认 ``顶层四个文件`` 与
+    ``items/``、``proofs/`` 下的一层文件名——**形状不对就不落盘**，
+    而不是「清洗一下再落盘」：清洗规则总有想不到的边界。
+    """
+    txt = str(raw or "").replace("\\", "/").strip()
+    while txt.startswith("./"):
+        txt = txt[2:]
+    if not txt or txt.startswith("/"):
+        return None
+    if ":" in txt.split("/")[0]:          # Windows 盘符
+        return None
+    parts = [p for p in txt.split("/") if p not in ("", ".")]
+    if len(parts) == 1 and parts[0] in _BUNDLE_TOP_FILES:
+        return parts[0]
+    if (len(parts) == 2 and parts[0] in _BUNDLE_SUBDIRS
+            and _SEGMENT_OK.match(parts[1])):
+        return f"{parts[0]}/{parts[1]}"
+    return None
+
+
+def _copy_name(name: str) -> str:
+    """复制时的默认新名字：``报告.pdf`` → ``报告 - 副本.pdf``。"""
+    from pathlib import Path
+    stem, suffix = Path(str(name or "")).stem, Path(str(name or "")).suffix
+    if not stem:
+        return "副本"
+    return f"{stem} - 副本{suffix}"
 
 
 class ApiError(Exception):
-    def __init__(self, status, code, message, hint=None):
+    def __init__(self, status, code, message, hint=None, details=None):
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
         self.hint = hint
+        # 结构化附加信息（例如「哪几条带 no-reshare」）：界面要靠它高亮具体行，
+        # 只塞进 message 的话前端只能整段打印，点不到具体条目。
+        self.details = details
+
+
+def _parse_multipart(body: bytes, content_type: str):
+    """最小的 multipart/form-data 解析器。
+
+    Python 3.13 移除了 ``cgi``，而本项目不引入第三方依赖（打包链路保持干净），
+    所以这里只解析 UI 自己发出的那一种：若干 ``name=...`` 的文本字段 + 一或多个
+    ``name=file`` 的文件字段。返回 ``(fields: dict[str, str], files: dict[str, list[(name, bytes)]])``
+    ——同名文件字段按出现顺序聚成列表，多选上传不会被后者覆盖。
+    解析不了就抛 ApiError(400)，不让畸形请求打穿服务。
+    """
+    params = {}
+    for part in content_type.split(";")[1:]:
+        if "=" in part:
+            k, v = part.strip().split("=", 1)
+            params[k.lower()] = v.strip('"')
+    boundary = params.get("boundary")
+    if not boundary:
+        raise ApiError(400, "E_USAGE", "multipart 缺少 boundary")
+    delim = b"--" + boundary.encode("ascii", "strict")
+    fields, files = {}, {}
+    # 按分隔符切段；每段形如  headers\r\n\r\n body \r\n
+    for raw in body.split(delim):
+        if not raw or raw in (b"--", b"--\r\n"):
+            continue
+        chunk = raw[2:] if raw.startswith(b"\r\n") else raw
+        if chunk.endswith(b"\r\n"):
+            chunk = chunk[:-2]
+        head, sep, data = chunk.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        head_text = head.decode("utf-8", "replace")
+        disp = ""
+        for line in head_text.split("\r\n"):
+            if line.lower().startswith("content-disposition:"):
+                disp = line
+                break
+        name = ""
+        filename = None
+        for tok in disp.split(";"):
+            tok = tok.strip()
+            if tok.startswith("name="):
+                name = tok[5:].strip('"')
+            elif tok.startswith("filename="):
+                filename = tok[9:].strip('"')
+        if not name:
+            continue
+        if filename is not None:
+            files.setdefault(name, []).append((filename, data))
+        else:
+            fields[name] = data.decode("utf-8", "replace")
+    return fields, files
+
+
+def _safe_upload_name(raw: str) -> str:
+    """清洗浏览器传来的文件名：先取 basename 去掉路径分隔符，再走 vpath。
+
+    命令层的 --name 未做落盘清洗，后续 export 会用它拼落盘路径；
+    这里不洗干净，恶意文件名（含 ../ 或 Windows 盘符）就能穿出导出目录。
+    """
+    from pathlib import Path
+    from dsai.core.vpath import safe_segment
+    base = Path(str(raw or "upload")).name
+    return safe_segment(base)
+
+
+def _default_policy(app) -> str:
+    """当前档案的**新条目出站下限**。
+
+    直接借 ``egress.floor_policy()``，不在 UI 层重算一遍——界面上显示的下限
+    与入库时真正生效的下限必须是同一个值，否则用户按界面预期存数据会落空。
+    """
+    from dsai.core.egress import floor_policy
+    return floor_policy(getattr(app, "identity", None))
 
 
 class UiServer:
@@ -84,11 +236,18 @@ class UiServer:
         self.token = token or secrets.token_urlsafe(24)
         self.idle_timeout = float(idle_timeout)
         self.quiet = quiet
-        self._lock = threading.Lock()       # 命令层不是线程安全的，串行化
+        # RLock 而非 Lock：档案切换与会话写入需要在持锁期间再调命令层，
+        # 普通 Lock 会在这里自锁死。
+        self._lock = threading.RLock()       # 命令层不是线程安全的，串行化
         self._last_seen = time.monotonic()
         self._httpd = None
         self._thread = None
         self._closing = threading.Event()
+        # bundle 导入暂存（stage_id → {dir, created, preview}）与导出下载
+        # （一次性 token → {path, name, created}）。两者都只在内存里登记，
+        # 文件放系统临时目录：进程一退就没人认这些路径了。
+        self._stages = {}
+        self._bundles = {}
 
     # ---- 生命周期 ----
 
@@ -138,6 +297,7 @@ class UiServer:
             except Exception:
                 pass
             self._httpd = None
+        self._purge_temp()
 
     def _watchdog(self) -> None:
         """空闲超时自动退出：进程消失 = token 消失。"""
@@ -167,14 +327,17 @@ class UiServer:
             def do_HEAD(self):
                 outer._handle(self, head_only=True)
 
+            def do_POST(self):
+                outer._handle_write(self)
+
             def _reject(self):
                 outer._send_json(self, 405, {
                     "ok": False,
                     "error": {"code": "E_READ_ONLY",
-                              "message": "本视图只读，不接受写操作"},
-                }, extra={"Allow": "GET, HEAD"})
+                              "message": "不支持该 HTTP 方法"},
+                }, extra={"Allow": "GET, HEAD, POST"})
 
-            do_POST = do_PUT = do_PATCH = do_DELETE = _reject
+            do_PUT = do_PATCH = do_DELETE = _reject
 
         return Handler
 
@@ -194,21 +357,921 @@ class UiServer:
             if path == "/app.js":
                 return self._send(h, 200, ui_web.JS.encode("utf-8"),
                                   "application/javascript; charset=utf-8", head_only)
+            # 录音处理器：CSP 是 script-src 'self'，AudioWorklet 只能从同源加载
+            # （blob: 会被拦）。放宽 CSP 去迁就它等于拆掉 XSS 防线，不值。
+            if path == "/audio-worklet.js":
+                return self._send(h, 200, ui_web.WORKLET.encode("utf-8"),
+                                  "application/javascript; charset=utf-8", head_only)
+            # 本机播放：二进制流 + Range。同样不能塞进 JSON 信封。
+            if path.startswith("/api/media/"):
+                self._check_token(h)
+                return self._media(h, path[len("/api/media/"):], head_only)
+            # bundle 下载走二进制回包，不能塞进 {ok, data} 的 JSON 信封
+            if path.startswith("/api/bundle/"):
+                self._check_token(h)
+                return self._bundle_download(h, path[len("/api/bundle/"):],
+                                             head_only)
             if path.startswith("/api/"):
                 self._check_token(h)
                 data = self._api(path, qs)
                 return self._send_json(h, 200, {"ok": True, "data": data}, head_only)
             raise ApiError(404, "E_NOT_FOUND", f"未知路径: {path}")
         except ApiError as exc:
-            payload = {"ok": False, "error": {"code": exc.code, "message": exc.message}}
-            if exc.hint:
-                payload["error"]["hint"] = exc.hint
+            payload = self._error_payload(exc)
             return self._send_json(h, exc.status, payload, head_only)
         except (BrokenPipeError, ConnectionResetError):
             return
         except Exception as exc:      # 兜底：不让一个异常打穿服务
             payload = {"ok": False, "error": {"code": "E_ERROR", "message": str(exc)}}
             return self._send_json(h, 500, payload, head_only)
+
+    # ---- 写端点（受控 POST）----
+
+    def _handle_write(self, h) -> None:
+        """处理 POST 写请求。
+
+        与读端点共用 Host + token 两道校验；写操作额外走命令层（自带审计），
+        并且只在明确列出的端点上开放。任何未列出的 POST 路径一律 404。
+        """
+        self._last_seen = time.monotonic()
+        parts = urlsplit(h.path)
+        path = parts.path
+        qs = {k: v[0] for k, v in parse_qs(parts.query).items() if v}
+        try:
+            self._check_host(h)
+            self._check_token(h)
+            # Content-Length 上限：挡住超大上传把内存打爆
+            try:
+                length = int(h.headers.get("Content-Length") or "0")
+            except (TypeError, ValueError):
+                length = 0
+            if length <= 0 or length > MAX_UPLOAD:
+                raise ApiError(413, "E_USAGE",
+                               f"请求体需在 1 字节到 {MAX_UPLOAD} 字节之间")
+            body = h.rfile.read(length)
+            data = self._api_write(path, qs, body,
+                                   h.headers.get("Content-Type") or "")
+            return self._send_json(h, 200, {"ok": True, "data": data})
+        except ApiError as exc:
+            payload = self._error_payload(exc)
+            return self._send_json(h, exc.status, payload)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as exc:
+            payload = {"ok": False, "error": {"code": "E_ERROR", "message": str(exc)}}
+            return self._send_json(h, 500, payload)
+
+    def _api_write(self, path, qs, body, content_type):
+        if path == "/api/write/upload":
+            fields, files = _parse_multipart(body, content_type)
+            parts = files.get("file") or []
+            if not parts:
+                raise ApiError(400, "E_USAGE", "缺少 file 字段")
+            vpath = self._need(fields, "path") if "path" in fields else "/"
+            # 策略随上传一起生效：语音用户在录音面板选 never 时，必须在入库
+            # 那一次就定档，不能「先按默认存进去、回头再改」。
+            policy = (fields.get("policy") or "").strip() or None
+            # 单文件上传保持扁平的 put 结果（前端与既有调用方都按这个形状取值）；
+            # 多选上传返回 {uploaded, failed}，逐个入库、单个失败不拖垮整批。
+            if len(parts) == 1:
+                raw_name, payload = parts[0]
+                if not payload:
+                    raise ApiError(400, "E_USAGE", "不能上传空文件")
+                if len(payload) > MAX_UPLOAD:
+                    raise ApiError(413, "E_USAGE", "文件超过 100MB 上限")
+                return self._upload(payload, _safe_upload_name(
+                    fields.get("name") or raw_name), vpath, policy)
+            uploaded, failed = [], []
+            for raw_name, payload in parts:
+                name = _safe_upload_name(fields.get("name") or raw_name)
+                if not payload:
+                    failed.append({"name": name, "message": "不能上传空文件"})
+                    continue
+                if len(payload) > MAX_UPLOAD:
+                    failed.append({"name": name, "message": "文件超过 100MB 上限"})
+                    continue
+                try:
+                    uploaded.append(self._upload(payload, name, vpath, policy))
+                except ApiError as exc:
+                    failed.append({"name": name, "message": exc.message})
+            return {"uploaded": uploaded, "failed": failed}
+
+        # 其余写端点用 JSON 请求体
+        if path == "/api/write/bundle/stage":
+            # 这里不能先解析 JSON：上传的是 multipart，清单在文件里
+            fields, files = _parse_multipart(body, content_type)
+            return self._stage_bundle(fields, files)
+
+        try:
+            obj = json.loads(body.decode("utf-8", "strict"))
+        except Exception:
+            raise ApiError(400, "E_USAGE", "请求体必须是 JSON")
+        if not isinstance(obj, dict):
+            raise ApiError(400, "E_USAGE", "请求体必须是 JSON 对象")
+
+        if path == "/api/write/mkdir":
+            target = (obj.get("path") or "").strip()
+            if not target:
+                raise ApiError(400, "E_USAGE", "缺少 path")
+            return self._cmd("mkdir", target)
+        if path == "/api/write/mv":
+            dst = (obj.get("dst") or "").strip()
+            if not dst:
+                raise ApiError(400, "E_USAGE", "缺少 dst")
+            refs = obj.get("refs")
+            # 单条：{src, dst}；批量（多选拖拽/剪切粘贴）：{refs: [...], dst}
+            if refs is None:
+                src = (obj.get("src") or "").strip()
+                if not src:
+                    raise ApiError(400, "E_USAGE", "缺少 src 或 dst")
+                return self._cmd("mv", src, dst)
+            return self._move_many(refs, dst)
+        if path == "/api/write/copy":
+            refs = obj.get("refs")
+            if refs is None and obj.get("ref"):
+                refs = [obj["ref"]]
+            if not refs:
+                raise ApiError(400, "E_USAGE", "缺少 refs")
+            dst = (obj.get("dst") or "").strip() or "/"
+            return self._copy_many(refs, dst)
+        if path == "/api/write/rm":
+            if obj.get("confirm") is not True:
+                raise ApiError(400, "E_CONFIRM_REQUIRED",
+                               "删除不可逆，必须显式确认")
+            refs = obj.get("refs")
+            if refs is None:
+                ref = (obj.get("ref") or "").strip()
+                if not ref:
+                    raise ApiError(400, "E_USAGE", "缺少 ref")
+                # 单条保持既有扁平形状，前端与旧调用方按 action 取值
+                return self._cmd("rm", ref, "--yes")
+            if not refs:
+                raise ApiError(400, "E_USAGE", "缺少 refs")
+            return self._destroy_many(refs)
+        if path == "/api/write/rmdir":
+            target = (obj.get("path") or "").strip()
+            if not target:
+                raise ApiError(400, "E_USAGE", "缺少 path")
+            if obj.get("confirm") is not True:
+                raise ApiError(400, "E_CONFIRM_REQUIRED",
+                               "删除目录不可逆，必须显式确认")
+            return self._remove_dir(target, str(obj.get("confirm_name") or ""))
+        if path == "/api/write/export":
+            ref = (obj.get("ref") or "").strip()
+            if not ref:
+                raise ApiError(400, "E_USAGE", "缺少 ref")
+            return self._download(ref)
+
+        # ---- v3 P1 / P2 ----
+        if path == "/api/profile/switch":
+            slug = (obj.get("slug") or "").strip()
+            if not slug:
+                raise ApiError(400, "E_USAGE", "缺少 slug")
+            password = obj.get("password") or ""
+            if not password:
+                raise ApiError(401, "E_AUTH",
+                               "切换档案需要输入该档案的主密码")
+            return self._switch_profile(slug, password)
+        if path == "/api/settings":
+            updates = obj.get("updates")
+            if not isinstance(updates, dict) or not updates:
+                raise ApiError(400, "E_USAGE", "缺少 updates")
+            return self._settings_apply(updates, obj.get("password") or None)
+        if path == "/api/sessions":
+            return self._session_new(obj.get("title"))
+        if path == "/api/chat":
+            return self._chat_send(obj)
+        if path == "/api/write/archive":
+            url = (obj.get("url") or "").strip()
+            if not url:
+                raise ApiError(400, "E_USAGE", "缺少 url")
+            return self._archive(url, obj.get("path"), obj.get("name"),
+                                 obj.get("policy"))
+
+        # ---- v3 P4 互联 ----
+        if path == "/api/write/bundle/import":
+            return self._import_stage(obj.get("stage"), obj.get("confirm"))
+        if path == "/api/write/bundle/export":
+            return self._export_bundle(obj.get("refs"), obj.get("to"),
+                                       obj.get("purpose"), obj.get("cap"),
+                                       obj.get("no_reshare"))
+        if path == "/api/write/cap/revoke":
+            return self._revoke_cap(obj.get("cap_id"), obj.get("confirm_id"))
+
+        raise ApiError(404, "E_NOT_FOUND", f"未知写接口: {path}")
+
+    # ---- 档案、设置与会话（v3 P1 / P2）----
+
+    def _switch_profile(self, slug, password):
+        """切换档案 = 换一个已解锁的 app 实例。
+
+        必须重新输入该档案的主密码：主密钥不跨档案缓存，也不会做「记住密码」。
+        切换成功后写登记表的 current，下次启动直接落在新档案。
+
+        构造新实例失败时 ``self.app`` 保持原样——切换要么完整成功，要么完全没发生。
+        """
+        from dsai.cli import DSAIOS
+        from dsai.cli_contract import GlobalOptions
+        from dsai.core.identity import SovereignIdentity
+        from dsai.core import profile as P
+
+        if slug not in {item["slug"] for item in P.list_all()}:
+            raise ApiError(404, "E_NOT_FOUND", f"档案不存在: {slug}")
+        path = P.resolve(slug)
+        ident = SovereignIdentity(str(path))
+        if not ident.unlock(password):
+            raise ApiError(401, "E_AUTH", "密码不正确，档案未切换")
+
+        opts = GlobalOptions()
+        opts.command = ["__ui__"]
+        opts.profile = slug
+        app = DSAIOS(opts)
+        app._profile_slug = slug
+        app._unlock(ident, password)      # 复用登录时那套完整初始化
+
+        with self._lock:
+            self.app = app
+        P.set_current(slug)
+        return {"current": slug}
+
+    def _settings_apply(self, updates, password):
+        from dsai.core import settings as S
+        identity = getattr(self.app, "identity", None)
+        if identity is None:
+            raise ApiError(401, "E_AUTH", "保险箱未解锁")
+        try:
+            values = S.apply(identity, updates, password=password)
+        except S.SettingsError as exc:
+            raise ApiError(400, "E_USAGE", exc.message, exc.hint)
+        return {"updated": {k: values[k] for k in updates}, "values": values}
+
+    def _session_new(self, title):
+        from dsai.core import session as S
+        try:
+            return S.new_session(self.app, title)
+        except Exception as exc:
+            raise ApiError(400, "E_USAGE", str(exc))
+
+    def _chat_send(self, obj):
+        from dsai.core import session as S
+        path = (obj.get("session") or "").strip()
+        text = (obj.get("text") or "").strip()
+        if not path:
+            raise ApiError(400, "E_USAGE", "缺少 session")
+        if not text:
+            raise ApiError(400, "E_USAGE", "消息不能为空")
+        mode = (obj.get("mode") or "auto").strip()
+        if mode not in ("auto", "rules"):
+            mode = "auto"
+        # 一轮对话会写两条条目再推理，必须串行，否则两条并发消息会抢同一个序号
+        with self._lock:
+            try:
+                return S.chat(self.app, path, text, mode=mode)
+            except ValueError as exc:
+                raise ApiError(400, "E_USAGE", str(exc))
+            except ApiError:
+                raise
+            except Exception as exc:
+                raise ApiError(500, "E_ERROR", str(exc))
+
+    # ---- 网页归档（v3 P3）----
+
+    def _archive(self, url, path, name, policy):
+        """抓取并入库。
+
+        抓取最长 15 秒，期间持有命令层那把锁——vault 不是线程安全的，
+        宁可让别的视图排一下队，也不能让「边抓边写」出现半条状态。
+        SSRF 判定全在 ``dsai.core.webarchive``，这里只做错误码映射。
+        """
+        from dsai.core import webarchive as W
+
+        with self._lock:
+            try:
+                return W.archive(self.app, url, path=path, name=name,
+                                 policy=policy)
+            except W.ArchiveError as exc:
+                raise ApiError(_STATUS.get(exc.code, 400), exc.code,
+                               exc.message, exc.hint)
+
+    # ---- v3 P4 互联（bundle 导入/导出、凭证撤销）----
+
+    def _purge_temp(self) -> None:
+        """清掉本进程留下的暂存目录与待下载包。
+
+        不做这一步的话，「关掉页面」会留下一屋子别人的密文——功能正常，
+        垃圾永久。进程崩溃时残留落在系统临时目录里，操作系统会收。
+        """
+        for entry in list(self._stages.values()):
+            shutil.rmtree(str(entry.get("dir") or ""), ignore_errors=True)
+        self._stages.clear()
+        for entry in list(self._bundles.values()):
+            path = Path(str(entry.get("path") or ""))
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+        self._bundles.clear()
+
+    def _sweep_stages(self) -> None:
+        now = time.monotonic()
+        for stage_id, entry in list(self._stages.items()):
+            if now - entry["created"] > BUNDLE_STAGE_TTL:
+                self._stages.pop(stage_id, None)
+                shutil.rmtree(str(entry["dir"]), ignore_errors=True)
+
+    def _stage_bundle(self, fields: dict, files: dict) -> dict:
+        """接收 bundle 文件 → 落临时目录 → 校验并返回清单。**不写库**。
+
+        导入分两步不是流程啰嗦：``import_bundle`` 一旦跑完，明文已经在内存里了。
+        必须让用户先看到「谁给的、多少条、能不能再转发」，再决定要不要收。
+        """
+        parts = files.get("file") or []
+        if not parts:
+            raise ApiError(400, "E_USAGE",
+                           "缺少 file 字段（bundle 的清单与条目文件）")
+        try:
+            paths = json.loads(fields.get("paths") or "[]")
+        except Exception:
+            raise ApiError(400, "E_USAGE", "paths 必须是 JSON 数组")
+        if not isinstance(paths, list) or len(paths) != len(parts):
+            raise ApiError(
+                400, "E_USAGE",
+                "paths 与文件数量不一致：每个文件都要带上它在 bundle 里的相对路径")
+        total = sum(len(payload) for _, payload in parts)
+        if total > MAX_UPLOAD:
+            raise ApiError(413, "E_USAGE", f"bundle 总大小超过 {MAX_UPLOAD} 字节")
+
+        self._sweep_stages()
+        root = Path(tempfile.mkdtemp(prefix="dsai-bundle-stage-"))
+        kept, ignored = [], []
+        try:
+            for raw, (fallback, payload) in zip(paths, parts):
+                label = raw if isinstance(raw, str) and raw.strip() else fallback
+                safe = _bundle_relpath(label)
+                if safe is None:
+                    ignored.append(str(label))
+                    continue
+                target = root / safe
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(payload)
+                kept.append(safe)
+            if not kept:
+                raise ApiError(
+                    400, "E_BUNDLE_INVALID", "没有可用的 bundle 文件",
+                    hint="选中发出方给你的**整个 bundle 文件夹**（含 MANIFEST.json）")
+            preview = self._preview_bundle(root, total, len(kept), ignored)
+        except ApiError:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            shutil.rmtree(root, ignore_errors=True)
+            raise ApiError(400, "E_BUNDLE_INVALID", f"bundle 校验失败: {exc}")
+
+        stage_id = secrets.token_hex(16)
+        self._stages[stage_id] = {"dir": root, "created": time.monotonic(),
+                                  "preview": preview}
+        return dict(preview, stage=stage_id)
+
+    def _preview_bundle(self, root: Path, uploaded: int, kept: int,
+                        ignored: list) -> dict:
+        from dsai.core.ports import short_did
+        from dsai.trading.bundle import inspect_bundle
+
+        try:
+            info = inspect_bundle(root)
+        except FileNotFoundError as exc:
+            raise ApiError(400, "E_BUNDLE_INVALID", f"bundle 校验失败: {exc}")
+        except ValueError as exc:
+            raise ApiError(400, "E_BUNDLE_INVALID", f"bundle 校验失败: {exc}")
+
+        manifest = info["manifest"]
+        # 摘要不符就不往下走：清单本身被改过，后面所有字段都不可信
+        if not info["sums_ok"]:
+            raise ApiError(400, "E_BUNDLE_INVALID",
+                           f"清单摘要不符：{info.get('sums_detail') or ''}".strip())
+
+        lic = manifest.get("license") or {}
+        items = [{"name": it.get("name") or "",
+                  "mime": it.get("mime") or "",
+                  "bytes": int(it.get("bytes") or 0)}
+                 for it in (manifest.get("items") or [])]
+        sender = manifest.get("sender_did") or ""
+        recipient = manifest.get("recipient_did") or ""
+        me = getattr(getattr(self.app, "identity", None), "did", "") or ""
+        return {
+            "bundle_id": manifest.get("bundle_id") or "",
+            "created": manifest.get("created") or "",
+            "sender": sender, "sender_short": short_did(sender),
+            "recipient": recipient, "recipient_short": short_did(recipient),
+            "purpose": lic.get("purpose") or "",
+            "no_reshare": bool(lic.get("no_reshare")),
+            "uses": lic.get("uses"), "expires": lic.get("expires"),
+            "cap_id": manifest.get("cap_id"),
+            "items": items, "count": len(items),
+            "bytes": sum(i["bytes"] for i in items),
+            "uploaded_bytes": uploaded,
+            "files": kept, "ignored": ignored,
+            "for_me": bool(me) and (not recipient or recipient == me),
+        }
+
+    def _import_stage(self, stage_id: str, confirm) -> dict:
+        """确认后入站：验包 → 解密 → 入站复核 → 隔离落库到 ``/ingress/<did8>``。"""
+        if confirm is not True:
+            raise ApiError(400, "E_CONFIRM_REQUIRED",
+                           "导入会把对方的数据落进本机库，必须显式确认")
+        self._sweep_stages()
+        entry = self._stages.pop(str(stage_id or ""), None)
+        if entry is None:
+            raise ApiError(404, "E_NOT_FOUND", "暂存已失效或已被导入",
+                           hint="重新选择 bundle 文件夹")
+        try:
+            with self._lock:
+                result = self._cmd("trade", "import-bundle", str(entry["dir"]))
+        finally:
+            shutil.rmtree(str(entry["dir"]), ignore_errors=True)
+
+        from dsai.core.ports import short_did
+        source = result.get("source_did") or ""
+        return {"imported": result.get("imported") or [],
+                "count": len(result.get("imported") or []),
+                "source_did": source, "source_short": short_did(source),
+                "purpose": result.get("purpose"),
+                "bytes": result.get("bytes"),
+                "path": f"/ingress/{short_did(source)}",
+                "no_reshare": bool(entry["preview"].get("no_reshare"))}
+
+    def _export_bundle(self, refs, to_did, purpose, cap_json, no_reshare) -> dict:
+        """导出为 bundle 并打成 zip。
+
+        顺序照抄命令层：**先过闸门、再读明文、再脱敏、最后加密**。这里多做的只有
+        两件事——导出前把带 ``no-reshare`` 的条目**点名列出来**，以及把产物打成一个
+        浏览器能下载的 zip（浏览器下载不了目录）。
+        """
+        refs = self._as_refs(refs)
+        to_did = (to_did or "").strip()
+        purpose = (purpose or "").strip()
+        if not to_did:
+            raise ApiError(400, "E_USAGE", "缺少目标 DID（收件人的 did:dsai:…）")
+        if not purpose:
+            raise ApiError(400, "E_USAGE", "缺少用途：许可条款里必须有它")
+        cap_text = (cap_json or "").strip()
+        if not cap_text:
+            raise ApiError(
+                403, "E_NO_CAP", "导出需要一张授权凭证（签发只在终端做）",
+                hint="终端运行 trade lease <引用> --to <DID> --purpose <用途> "
+                     "--save cap.json，再把 cap.json 的内容粘进来")
+
+        vault = self._vault()
+        blocked, missing = [], []
+        for ref in refs:
+            meta = vault.get_meta(ref) or {}
+            if not meta:
+                missing.append(ref)
+                continue
+            tags = [str(t).strip().lower() for t in (meta.get("tags") or [])]
+            if "no-reshare" in tags:
+                blocked.append({"ref": ref, "name": meta.get("name") or "",
+                                "path": meta.get("path") or "/"})
+        if missing:
+            raise ApiError(404, "E_NOT_FOUND",
+                           f"条目不存在: {missing[0][:8]}…")
+        # 数据侧标签先于凭证：闸门里也会再判一次（那句才是权威），这里先判是为了
+        # 能在界面上指出「具体哪几条」，而不是让用户对着一句「拒绝」猜。
+        if blocked:
+            raise ApiError(
+                403, "E_RESHARE_FORBIDDEN",
+                f"{len(blocked)} 条数据带 no-reshare 标签，不能导出",
+                hint="入站交付默认带该标签：它表示「这条数据不属于你」。"
+                     "要转发得先在终端显式去掉标签。",
+                details={"blocked": blocked})
+
+        tmp = Path(tempfile.mkdtemp(prefix=WRITE_TMP_PREFIX))
+        cap_path = tmp / "cap.json"
+        cap_path.write_text(cap_text, encoding="utf-8")
+        out_dir = tmp / "bundle"
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        args = ["trade", "export-bundle", *refs, "--to", to_did,
+                "--purpose", purpose, "--cap", str(cap_path), "--out", str(out_dir)]
+        if no_reshare:
+            args.append("--no-reshare")
+        try:
+            with self._lock:
+                result = self._cmd(*args)
+            zip_path = tmp / f"bundle-{stamp}.zip"
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for path in sorted(out_dir.rglob("*")):
+                    if path.is_file():
+                        zf.write(path, path.relative_to(out_dir).as_posix())
+        finally:
+            cap_path.unlink(missing_ok=True)     # 凭证正文不留在盘上
+            shutil.rmtree(out_dir, ignore_errors=True)
+
+        token = secrets.token_urlsafe(18)
+        name = f"bundle-{stamp}.zip"
+        self._bundles[token] = {"path": zip_path, "name": name,
+                                "created": time.monotonic()}
+        return {"bundle_id": result.get("bundle_id"),
+                "items": result.get("items"),
+                "bytes": result.get("bytes"),
+                "cap_id": result.get("cap_id"),
+                "recipient_did": to_did, "purpose": purpose,
+                "no_reshare": bool(no_reshare),
+                "download": token, "name": name,
+                "size": zip_path.stat().st_size}
+
+    def _take_bundle(self, token: str):
+        """取走待下载的包（一次性）。取走即登记失效，链接不能重放。"""
+        entry = self._bundles.pop(str(token or ""), None)
+        if entry is None:
+            return None
+        if time.monotonic() - entry["created"] > BUNDLE_STAGE_TTL:
+            try:
+                Path(entry["path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        return entry
+
+    def _bundle_download(self, h, token: str, head_only: bool = False) -> None:
+        entry = self._take_bundle(token)
+        if entry is None:
+            raise ApiError(404, "E_NOT_FOUND", "下载链接已失效或已使用",
+                           hint="重新生成一次 bundle")
+        path = Path(entry["path"])
+        try:
+            body = path.read_bytes()
+        finally:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+        self._send(h, 200, body, "application/zip", head_only,
+                   extra={"Content-Disposition": f'attachment; filename="{entry["name"]}"'})
+
+    def _revoke_cap(self, cap_id: str, confirm_id: str) -> dict:
+        """撤销一张出站凭证。
+
+        只允许撤销、不允许签发：撤销是收紧方向，签发是放宽方向，这个不对称是故意的。
+        而且**只撤销本机台账里存在的凭证**——手打一个不存在的 ID 然后看到「已撤销」，
+        比拒绝更危险：用户会以为那张真的废了。
+        """
+        cid = (cap_id or "").strip()
+        typed = (confirm_id or "").strip()
+        if not cid:
+            raise ApiError(400, "E_USAGE", "缺少凭证 ID")
+        if not typed:
+            raise ApiError(400, "E_CONFIRM_REQUIRED",
+                           "撤销会立刻让下一次出站被拒，请再输一次凭证 ID 确认")
+        if not (cid.startswith(typed) or typed.startswith(cid[:16])):
+            raise ApiError(400, "E_CONFIRM_REQUIRED", "确认串与凭证 ID 不匹配")
+
+        known = self._known_cap_ids()
+        exact = [k for k in known if k == cid]
+        if not exact:
+            prefixed = [k for k in known if k.startswith(cid)]
+            if len(prefixed) != 1:
+                raise ApiError(
+                    404, "E_NOT_FOUND", "本机台账里没有这张凭证",
+                    hint="凭证只在签发它的设备上可撤销；请到签发设备上操作")
+            cid = prefixed[0]
+        else:
+            cid = exact[0]
+
+        with self._lock:
+            self._cmd("egress", "cap", "revoke", cid)
+        return {"cap_id": cid, "revoked": True}
+
+    def _known_cap_ids(self) -> list:
+        """本机签发过的凭证 ID：设备凭证 + 活跃 lease + 已撤销。"""
+        ids = []
+        caps = self._cmd("egress", "cap", "list") or {}
+        device = caps.get("device_cap") or {}
+        if device.get("cap_id"):
+            ids.append(device["cap_id"])
+        for lease in caps.get("leases") or []:
+            if lease.get("id"):
+                ids.append(lease["id"])
+        ids.extend(self._revoked_ids())
+        return ids
+
+    def _revoked_ids(self) -> list:
+        from dsai.core.capability import RevocationRegistry
+        identity = getattr(self.app, "identity", None)
+        if identity is None:
+            return []
+        try:
+            reg = RevocationRegistry(
+                Path(identity.data_dir) / ".meta" / "revocations.json")
+            return list(reg.list_revoked())
+        except Exception:
+            return []
+
+    def _interconnect(self) -> dict:
+        """互联总览：凭证、入站来源、被标为不可再转发的条目。"""
+        from dsai.core.ports import short_did
+
+        caps = self._cmd("egress", "cap", "list") or {}
+        vault = self._vault()
+
+        sources = []
+        try:
+            ingress = vault.list_dir("/ingress")
+        except Exception:
+            ingress = {"dirs": []}
+        for child in ingress.get("dirs") or []:
+            sources.append({"path": child["path"],
+                            "did8": child["name"],
+                            "items": child.get("item_count") or 0})
+
+        blocked, total_blocked = [], 0
+        try:
+            for meta in vault.query():
+                tags = [str(t).strip().lower() for t in (meta.get("tags") or [])]
+                if "no-reshare" in tags:
+                    total_blocked += 1
+                    if len(blocked) < 100:
+                        blocked.append({"ref": meta["ref"],
+                                        "name": meta.get("name") or "",
+                                        "path": meta.get("path") or "/"})
+        except Exception:
+            pass
+
+        revoked = self._revoked_ids()
+        return {
+            "device": self._version(),
+            "identity": short_did(getattr(self.app.identity, "did", "")),
+            "device_cap": caps.get("device_cap"),
+            "leases": caps.get("leases") or [],
+            "revoked": revoked,
+            "sources": sources,
+            "no_reshare": {"count": total_blocked, "items": blocked},
+            "ports": [
+                {"name": "内部", "dir": "/", "rule":
+                 "本机读写；不产生出站，不受闸门约束"},
+                {"name": "出站", "dir": "—", "rule":
+                 "判策略 → 查凭证 → 记账；never 档任何凭证都不放行"},
+                {"name": "入站", "dir": "/ingress/<did8>", "rule":
+                 "复核来源与脱敏证明；策略固定 gated，标签带 no-reshare"},
+            ],
+        }
+
+    def _media(self, h, ref: str, head_only: bool = False) -> None:
+        """本机播放：把条目原始字节流回浏览器，支持单段 Range。
+
+        与 ``/api/download`` 的差别是**语义**，不是实现细节：
+
+        - ``download`` 走 ``export`` → 过 ``EgressGate``，``never`` 档直接 403，
+          因为那是「把数据拿出库」；
+        - ``media`` 走本地读取，与 ``preview`` 同类：用户听自己屏幕上的声音，
+          数据没有离开本机，也没有离开进程边界的既有方式。
+
+        所以 ``never`` 档的语音**能播、不能导出**。这个不对称是故意的：
+        如果「不能出站」被理解成「不能听」，用户就只能把语音存成 ``gated``
+        才敢用，等于把最严的那一档逼成摆设。
+        """
+        import urllib.parse
+
+        ref = urllib.parse.unquote(ref or "").strip()
+        if not ref:
+            raise ApiError(400, "E_USAGE", "缺少 ref")
+
+        try:
+            data, meta = self.app.read_media(ref)
+        except CliError as exc:
+            raise ApiError(_STATUS.get(exc.code, 500), exc.code, exc.message)
+
+        total = len(data)
+        ctype = meta.get("mime") or "application/octet-stream"
+        # 非音频也允许流式读（比如以后要内联看 PDF），但用 nosniff 挡住
+        # 浏览器把它当 HTML 渲染——同源页面里的反射型内容是真实风险。
+        rng = (h.headers.get("Range") or "").strip()
+
+        if rng.startswith("bytes="):
+            spec = rng[6:].split(",")[0].strip()      # 多段 Range 只服务第一段
+            head, _, tail = spec.partition("-")
+            try:
+                if head:
+                    start = int(head)
+                    end = int(tail) if tail else total - 1
+                else:
+                    # bytes=-N：最后 N 字节
+                    start = max(0, total - int(tail))
+                    end = total - 1
+            except ValueError:
+                start, end = 0, total - 1
+
+            if total == 0 or start >= total:
+                return self._send_json(
+                    h, 416,
+                    {"ok": False, "error": {"code": "E_RANGE",
+                                            "message": "Range 超出内容长度"}},
+                    head_only, extra={"Content-Range": f"bytes */{total}"},
+                )
+            end = min(max(end, start), total - 1)
+            return self._send(
+                h, 206, data[start:end + 1], ctype, head_only,
+                extra={"Accept-Ranges": "bytes",
+                       "Content-Range": f"bytes {start}-{end}/{total}"},
+            )
+
+        return self._send(h, 200, data, ctype, head_only,
+                          extra={"Accept-Ranges": "bytes"})
+
+    # ---- 批量与目录操作 ----
+    def _vault(self):
+        vault = getattr(self.app, "vault", None)
+        if vault is None:
+            raise ApiError(503, "E_AUTH", "保险箱未解锁")
+        return vault
+
+    @staticmethod
+    def _as_refs(refs) -> list:
+        if not isinstance(refs, list):
+            raise ApiError(400, "E_USAGE", "refs 必须是数组")
+        out = [str(r).strip() for r in refs if str(r).strip()]
+        if not out:
+            raise ApiError(400, "E_USAGE", "refs 不能为空")
+        if len(out) > MAX_BATCH:
+            raise ApiError(413, "E_USAGE", f"单次最多操作 {MAX_BATCH} 条")
+        return out
+
+    def _move_many(self, refs, dst: str) -> dict:
+        moved, failed = [], []
+        for ref in self._as_refs(refs):
+            try:
+                moved.append(self._cmd("mv", ref, dst))
+            except ApiError as exc:
+                failed.append({"ref": ref, "message": exc.message})
+        return {"moved": moved, "failed": failed}
+
+    def _copy_many(self, refs, dst: str) -> dict:
+        """库内真副本：内容重新加密入库，策略/分类/PII 全部继承源条目。
+
+        关键：``never`` 档复制出来仍是 ``never``。若复制时给默认策略，
+        一条 never 数据会立刻以 gated 的身份获得外传资格——这是绕过闸门最省事的路径。
+        """
+        vault = self._vault()
+        copied, failed = [], []
+        with self._lock:
+            for ref in self._as_refs(refs):
+                meta = vault.get_meta(ref)
+                if not meta:
+                    failed.append({"ref": ref, "message": "条目不存在"})
+                    continue
+                try:
+                    new_ref = vault.duplicate(
+                        ref, name=_copy_name(meta.get("name") or ""), path=dst)
+                except Exception as exc:      # 单条失败不拖垮整批
+                    failed.append({"ref": ref, "message": str(exc)})
+                    continue
+                if not new_ref:
+                    failed.append({"ref": ref, "message": "复制失败"})
+                    continue
+                new_meta = vault.get_meta(new_ref) or {}
+                copied.append({
+                    "src": ref, "ref": new_ref,
+                    "name": new_meta.get("name", ""),
+                    "path": new_meta.get("path", dst),
+                    "egress_policy": new_meta.get("egress_policy", ""),
+                })
+        return {"copied": copied, "failed": failed}
+
+    def _destroy_many(self, refs) -> dict:
+        destroyed, failed = [], []
+        for ref in self._as_refs(refs):
+            try:
+                destroyed.append(self._cmd("rm", ref, "--yes"))
+            except ApiError as exc:
+                failed.append({"ref": ref, "message": exc.message})
+        return {"destroyed": destroyed, "failed": failed}
+
+    def _remove_dir(self, target: str, confirm_name: str) -> dict:
+        """递归删除目录：先逐条密码学销毁，再清理目录行。
+
+        顺序不可颠倒——``remove_dir`` 会拒绝删除还挂着条目的目录，这是刻意的护栏：
+        先删目录行会留下「不存在的目录里的孤儿条目」，且不产生墓碑。
+        要求手输目录名：目录删除一次带走 N 个条目，比单条删除更需要一次显式停顿。
+        """
+        from dsai.core import vpath as vp
+
+        vault = self._vault()
+        path = vp.normalize(target)
+        if path == vp.ROOT:
+            raise ApiError(400, "E_USAGE", "不能删除根目录")
+        base = vp.basename(path)
+        if confirm_name.strip() != base:
+            raise ApiError(400, "E_CONFIRM_REQUIRED",
+                           f"请手输目录名「{base}」以确认删除",
+                           hint="目录下的全部条目都会被立即销毁，无法恢复")
+        with self._lock:
+            items = vault.items_under(path)
+        # 预检活跃授权：有条目被凭证引用时整批拒绝，避免删到一半发现凭证悬空
+        leased = self._leased_refs([it["ref"] for it in items])
+        if leased:
+            raise ApiError(409, "E_CAP_IN_USE",
+                           f"{len(leased)} 个条目存在活跃授权凭证，删除会让凭证悬空",
+                           hint="先用 oblivion obliterate 端到端遗忘，或先撤销相关凭证")
+
+        destroyed, failed = [], []
+        for it in items:
+            try:
+                destroyed.append(self._cmd("rm", it["ref"], "--yes"))
+            except ApiError as exc:
+                failed.append({"ref": it["ref"], "name": it.get("name", ""),
+                               "message": exc.message})
+        if failed:
+            # 已销毁的如实报告，目录行保留（否则条目成了孤儿）
+            return {"path": path, "destroyed": len(destroyed),
+                    "failed": failed, "dirs": [],
+                    "partial": True}
+        with self._lock:
+            result = vault.remove_dir(path, recursive=True)
+        return {"path": path, "destroyed": len(destroyed), "failed": [],
+                "dirs": result.get("removed", []), "partial": False}
+
+    def _leased_refs(self, refs) -> list:
+        """哪些 ref 还被活跃 lease 引用（拿不到 broker 就当没有，不阻塞删除）。"""
+        if not refs:
+            return []
+        try:
+            broker = self.app._broker()
+            active = broker.lease_manager.list_active()
+        except Exception:
+            return []
+        wanted = set(refs)
+        return [a for a in active if a.get("res") in wanted]
+
+
+    def _upload(self, payload: bytes, name: str, vpath: str,
+                policy: str = None) -> dict:
+        """把上传字节写到服务端专属临时文件，再交给 put 命令入库。
+
+        源路径完全由服务端生成，前端无法指定——否则 put 可读本机任意文件。
+        """
+        import tempfile
+        from pathlib import Path
+        tmp_dir = tempfile.mkdtemp(prefix=WRITE_TMP_PREFIX)
+        tmp_path = Path(tmp_dir) / ("upload-" + secrets.token_hex(8))
+        try:
+            tmp_path.write_bytes(payload)
+            # 明文临时文件：仅本人可读写（Windows 上 chmod 语义有限，尽量收紧）
+            try:
+                tmp_path.chmod(0o600)
+            except OSError:
+                pass
+            args = ["put", str(tmp_path), "--name", name, "--path", vpath]
+            if policy:
+                args += ["--policy", policy]
+            return self._cmd(*args)
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                Path(tmp_dir).rmdir()
+            except OSError:
+                pass
+
+    def _download(self, ref: str) -> dict:
+        """导出到服务端临时文件再读回，走 export（过闸门），不走 get。"""
+        import base64
+        import tempfile
+        from pathlib import Path
+        tmp_dir = tempfile.mkdtemp(prefix=WRITE_TMP_PREFIX)
+        out = Path(tmp_dir) / ("export-" + secrets.token_hex(8))
+        try:
+            meta = self._cmd("export", ref, "--out", str(out))
+            if not out.exists():
+                raise ApiError(500, "E_ERROR", "导出未生成文件")
+            payload = out.read_bytes()
+            name = _safe_upload_name(meta.get("name") or ref[:8])
+            return {
+                "ref": ref,
+                "name": name,
+                "mime": meta.get("mime") or "application/octet-stream",
+                "size": len(payload),
+                "policy": meta.get("egress_policy"),
+                "enforced": meta.get("enforced"),
+                "data": base64.b64encode(payload).decode("ascii"),
+            }
+        finally:
+            try:
+                out.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                Path(tmp_dir).rmdir()
+            except OSError:
+                pass
 
     # ---- 安全校验 ----
 
@@ -276,9 +1339,27 @@ class UiServer:
     # ---- 路由 ----
 
     def _api(self, path: str, qs: dict):
+        if path == "/api/profiles":
+            from dsai.core import profile as P
+            return {
+                "current": P.current(),
+                "active": getattr(self.app, "_profile_slug", None),
+                "profiles": P.list_all(),
+            }
+        if path == "/api/settings":
+            from dsai.core import settings as S
+            return S.describe(getattr(self.app, "identity", None))
+        if path == "/api/sessions":
+            from dsai.core import session as S
+            return {"sessions": S.list_sessions(self.app)}
+        if path == "/api/session":
+            from dsai.core import session as S
+            target = self._need(qs, "path")
+            return {"session": target,
+                    "messages": S.transcript(self.app, target)}
         if path == "/api/ping":
             return {
-                "ui": "read-only",
+                "ui": "cockpit",
                 "version": self._version(),
                 "port": self.port,
             }
@@ -307,6 +1388,28 @@ class UiServer:
             return self._status()
         if path == "/api/egress":
             return self._cmd("egress", "log", str(self._int(qs, "limit", 20, 1, 200)))
+        # ---- v2 驾驶舱：全部只读，复用命令层 ----
+        if path == "/api/overview":
+            return self._overview()
+        if path == "/api/caps":
+            return self._cmd("egress", "cap", "list")
+        if path == "/api/interconnect":
+            return self._interconnect()
+        if path == "/api/egress-log":
+            return self._cmd("egress", "log", str(self._int(qs, "limit", 50, 1, 200)))
+        if path == "/api/audit":
+            return self._cmd("audit", str(self._int(qs, "limit", 50, 1, 200)))
+        if path == "/api/entities":
+            return self._cmd("entity", "list", "--limit",
+                             str(self._int(qs, "limit", 50, 1, 500)))
+        if path == "/api/entity-graph":
+            return self._cmd("entity", "graph")
+        if path == "/api/doctor":
+            return self._doctor()
+        if path == "/api/models":
+            return self._cmd("model", "list")
+        if path == "/api/sync":
+            return self._sync_snapshot()
         if path == "/api/ask":
             # 只读视图里「提问」也是一次读：GET 带参数，不破「只有 GET」的约束。
             # 返回结构和 shell 里的 dsai ask --json 完全一致。
@@ -318,6 +1421,69 @@ class UiServer:
                 args.append("--no-llm")
             return self._cmd(*args)
         raise ApiError(404, "E_NOT_FOUND", f"未知接口: {path}")
+
+    def _overview(self) -> dict:
+        """概览落地页：聚合多个轻量只读命令，一屏看懂本机状态。
+
+        只取计数与摘要，不做全文检索或明文读取——聚合端点不该变成新的
+        数据通道。任何单项取不到都给空值，不让整页因为一个子系统挂掉。
+        """
+        def safe(fn, default):
+            try:
+                return fn()
+            except ApiError:
+                return default
+
+        stats = safe(lambda: self._cmd("stats"),
+                     {"total_items": 0, "total_size": 0, "by_classification": {}})
+        eg = safe(lambda: self._cmd("egress", "policy"),
+                  {"counts": {}, "special": []})
+        caps = safe(lambda: self._cmd("egress", "cap", "list"),
+                    {"device_cap": None, "leases": []})
+        entities = safe(lambda: self._cmd("entity", "list", "--limit", "1"),
+                        {"entities": [], "stats": {}})
+        sync = self._sync_snapshot()          # 内部已兜底未配置场景
+
+        cap_count = 0
+        if isinstance(caps, dict):
+            if isinstance(caps.get("device_cap"), dict):
+                cap_count += 1
+            cap_count += len(caps.get("leases") or [])
+        estats = (entities or {}).get("stats") or {} if isinstance(entities, dict) else {}
+        counts = (eg or {}).get("counts") or {} if isinstance(eg, dict) else {}
+
+        return {
+            "stats": stats,
+            "egress": counts,
+            "sync": sync,
+            "entities": {
+                "total": estats.get("entities", 0),
+                "links": estats.get("links", 0),
+                "corrections": estats.get("corrections", 0),
+            },
+            "caps": cap_count,
+            "did": getattr(getattr(self.app, "identity", None), "did", "") or "",
+            "profile": getattr(self.app, "_profile_slug", None) or "default",
+            # 徽章显示的是「新条目出站下限」：写死 gated 会和真实设置对不上
+            "default_policy": _default_policy(self.app),
+            "version": self._version(),
+        }
+
+    def _doctor(self) -> dict:
+        """完整自检报告。
+
+        这是 UI 里唯一不经命令层的视图（见 docs/ui-v2-plan.md §2.1）：
+        `_cmd_doctor` 在 warn/fail 时故意抛错，拿不到报告；而驾驶舱必须
+        把问题项显示出来。Doctor.run() 纯只读，不碰明文、不写库。
+        """
+        from dsai.core.doctor import Doctor
+
+        identity = getattr(self.app, "identity", None)
+        vault = getattr(self.app, "vault", None)
+        gate_fn = getattr(self.app, "_egress_gate_or_none", None)
+        gate = gate_fn() if callable(gate_fn) else None
+        with self._lock:                       # 与命令层一致：串行化，避免并发读
+            return Doctor(identity, vault, gate).run()
 
     def _status(self) -> dict:
         stats = self._cmd("stats")
@@ -435,6 +1601,15 @@ class UiServer:
         return __version__
 
     # ---- 响应 ----
+
+    @staticmethod
+    def _error_payload(exc: "ApiError") -> dict:
+        err = {"code": exc.code, "message": exc.message}
+        if exc.hint:
+            err["hint"] = exc.hint
+        if exc.details:
+            err["details"] = exc.details
+        return {"ok": False, "error": err}
 
     def _send_json(self, h, status: int, payload: dict,
                    head_only: bool = False, extra: dict = None) -> None:

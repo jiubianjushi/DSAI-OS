@@ -40,6 +40,19 @@ _CODE_TO_EXIT = {
     "E_CAP_REVOKED": EXIT_POLICY,
     "E_USES_EXCEEDED": EXIT_POLICY,
     "E_RESHARE_FORBIDDEN": EXIT_POLICY,
+    # v3 P3 网页归档：目标被 SSRF 防护拒绝、或开关没开——都是「不做」，
+    # 不是临时故障。归到 6 才能让脚本区分「换一个 URL」与「重试同一件事」。
+    "E_TARGET_BLOCKED": EXIT_POLICY,
+    "E_ARCHIVE_DISABLED": EXIT_POLICY,
+    # v3 P4 互联：坏包与入站复核拒绝同样不是临时故障——重发同一个包不会有结果，
+    # 得让发送方修包或补证明。
+    "E_BUNDLE_INVALID": EXIT_POLICY,
+    "E_INGRESS_REJECTED": EXIT_POLICY,
+    # v3 P5 语音：格式/时长不合规是**输入问题**（改文件即可重试），不是策略拒绝，
+    # 所以归 2 而不是 6——脚本不该把它当"换个说法再试一次"。
+    "E_AUDIO_FORMAT": EXIT_USAGE,
+    "E_AUDIO_TOO_LONG": EXIT_USAGE,
+    "E_AUDIO_UNKNOWN_DURATION": EXIT_USAGE,
 }
 
 
@@ -102,6 +115,7 @@ class GlobalOptions:
     __slots__ = (
         "json", "password_stdin", "no_prompt", "assume_yes",
         "offline", "verbose", "show_version", "show_help", "command",
+        "profile",
     )
 
     def __init__(self):
@@ -114,6 +128,7 @@ class GlobalOptions:
         self.show_version = False
         self.show_help = False
         self.command = []
+        self.profile = None
 
     @property
     def interactive(self):
@@ -153,7 +168,10 @@ def parse_global(argv):
     rest = []
     passthrough = False
 
-    for arg in argv:
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        i += 1
         if passthrough:
             rest.append(arg)
             continue
@@ -165,6 +183,15 @@ def parse_global(argv):
             continue
         if arg == "--version":
             opts.show_version = True
+            continue
+        # --profile 需要取值，不能当布尔开关处理；也保留在命令参数之外。
+        if arg == "--profile":
+            if i < len(argv):
+                opts.profile = argv[i]
+                i += 1
+            continue
+        if arg.startswith("--profile="):
+            opts.profile = arg.split("=", 1)[1]
             continue
         if arg in _BOOL_FLAGS:
             setattr(opts, _BOOL_FLAGS[arg], True)
