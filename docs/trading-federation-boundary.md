@@ -1,10 +1,10 @@
 # DSAI-OS 跨设备联邦边界（T6）
 
-> 版本：V1.0　|　状态：**边界定稿并已落地（T6，2026-12-19，工作区，未发版）**　|　日期：2026-12-19
-> 上游：`docs/trading-delivery-plan.md`（V2.6 §5 T6）、`docs/trade-model.md`（V1.0）、`docs/trading-phase-boundary.md`（V2.2 §6.3 / §9）、`docs/trade-protocol.md`（§15 `dsai-federation/1`）
+> 版本：V1.0　|　状态：**边界定稿并已落地（T6，2026-12-19；合入 v2.0.0 发版）**　|　日期：2026-12-19
+> 上游：`docs/trading-delivery-plan.md`（V2.7 §5 T6）、`docs/trade-model.md`（V1.0）、`docs/trading-phase-boundary.md`（V2.2 §6.3 / §9）、`docs/trade-protocol.md`（§15 `dsai-federation/1`）
 > 实现：`dsai/trading/federated.py`、`dsai/trading/broker.py:TradeBroker.authorize_federation`、`dsai/cli.py:_trade_fed*`、`dsai/cli_contract.py`
 > 测试：`tests/test_federated.py`（30 项）
-> 归期：**v2.x**（可独立发版；代码版本仍是已发布的 v1.1.0）
+> 归期：**v2.0.0**（原规划 v2.x 可独立发版；2026-12-19 随 T1–T5 合为一版发布）
 
 ---
 

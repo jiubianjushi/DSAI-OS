@@ -1,6 +1,6 @@
 # DSAI-OS 下一步规划：目录 · 文件操作 · 图形化 · 数据交互 · 同步 · 模型
 
-> 版本：V5.5　|　状态：**成熟期（含自愈期）收尾完成；交易期 T1–T6 已全部落地工作区（未发版）：语义矫正 / 契约收口 / 交易界面 / 双主体真实链路 / 自托管撮合目录 / 跨设备联邦**。已发布 v1.1.0；下一主线见 `docs/trading-delivery-plan.md`（V2.6，交易期已全部落地，待提交与发版）　|　日期：2026-12-11（回填 2026-12-19）
+> 版本：V5.6　|　状态：**成熟期（含自愈期）收尾完成；交易期 T1–T6 已合为 v2.0.0 一次发布（2026-12-19，tag/构建/回填进行中）**。上一发布 v1.1.0；下一主线见 `docs/trading-delivery-plan.md`（V2.7，交易期六期全部进入 v2.0.0）　|　日期：2026-12-11（回填 2026-12-19）
 
 ---
 
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 变更内容 | 章节定位 |
 |---|---|---|---|
+| V5.6 | 2026-12-19 | **交易期发版：v2.0.0（T1–T6 合为一版）**。版本号 1.1.0 → 2.0.0（`dsai/__init__.py` / README 三处 / README.en / SECURITY / 文档站），除 bump 外顺带把 README 的交易段落更新为 v2.0.0 实际行为（删除「v1.1.0 行为有两处冲突」的过渡提示；`trade` 命令参考补齐 lease/serve/fetch/envelope/directory/market/fed 全子命令；10.1 节改为「受限视图 bundle + 在线交付」；路线图与设计文档表同步）；新建 `docs/release-notes-v2.0.0.md`；`docs/trading-delivery-plan.md` 升 **V2.7**（§6 版本表改写为 v2.0.0 单行，v1.2.0/v1.3.0/v2.x 细分不再单独发版；§12 收尾）；`docs/delivery-roadmap.md` 升 V5.6。tag `v2.0.0` 触发三平台构建；wheel/sdist 本地构建上传；`SHA256SUMS` + `packaging/` 清单发布后用服务端 digest 回填；全量 `1177 passed + 1 skipped`、冒烟 83/83 | §4 / §13 |
 | V5.5 | 2026-12-19 | **交易期 T6 跨设备联邦落地（工作区，未发版；与 T1–T5 一起待发版）**：新建 `docs/trading-federation-boundary.md`（V1.0：形态、只传权重与样本数、披露阈值、握手鉴权、威胁模型）；`dsai/trading/federated.py` 扩为跨设备协议 `dsai-federation/1`（`GET /health` + `POST /federation`，默认回环、`--lan` 仅信任局域网、`--ttl`/`--once`，只接受 `{weights, bias, n}`、夹带原始字段即拒；`FedServer` 强制 `min_group ≥ 20` 与 `DisclosureThresholdError`；DP seed 可复现；`FederationService` 锁内握手复用 `authorize_federation` 并核销写回执/审计；`FederationClient.fetch/aggregate`）；CLI `trade fed serve/fetch/aggregate` 与契约码 `E_FEDERATION_REFUSED`(6)/`E_FEDERATION_UNREACHABLE`(1)/`E_DISCLOSURE_THRESHOLD`(6)；`tests/test_federated.py` 30 项。规划升 V2.6，边界升 V2.2，协议增 §15，事实表 `docs/trading-facts.md` 加 §4.4 并刷新 §3/§5/§6。全量 `1177 passed + 1 skipped`、冒烟 83/83。T6 归 v2.x（待发版） | §4 / §13 |
 | V5.4 | 2026-12-19 | **交易期 T5 自托管撮合目录落地（工作区，未发版；与 T1–T4 一起待发版）**：新建 `docs/trading-directory-boundary.md`（V1.0，**回答风险 1**：第一批供需来自既有双边/熟人协作关系，不建官方公共目录；目录是用户自托管的小范围公告板）；新增 `dsai/trading/directory.py`（`dsai-directory/1`：仅 5 条路由、默认回环/`--lan` 仅信任局域网、只收签名信封元数据与披露摘要、`ref8` + 摘要、禁词+白名单构造、无价格/资金/托管入口、复用 R1–R7 与 `candidate_listings` 做条件引荐并返回全部不排序、成交事件只记条款与 `credential_id` 引用）；CLI `trade directory serve/status/publish/browse/refer/deal/deals` 与契约码 `E_DIRECTORY_REJECTED`(6)/`E_DIRECTORY_UNREACHABLE`(1)；`tests/test_directory.py` 14 项。规划升 V2.5，边界升 V2.1，协议增 §14，事实表 `docs/trading-facts.md` 加 §4.3。全量 `1163 passed + 1 skipped`、冒烟 83/83。T5 归 v2.0（待发版） | §4 / §13 |
 | V5.3 | 2026-12-19 | **交易期 T1–T4 全部落地（工作区，未发版）**：T1 语义矫正（去货币/去 copy/分类矩阵/sensitive 从严）+ T2 契约收口（`--json`、退出码 0/2/6、预检、撮合改造、持久化、事实表）+ T3 交易界面（只出证明、只撤销不签发）+ **T4 双主体真实链路**（在线交付 `dsai-delivery/1` 临时端点、签名交易信封 `dsai-trade-envelope/1`、跨端核销与 `refused` 回执、离线 bundle 只装受限视图且只认 `channel=offline`）。F69 在边界 V2.0 定死为「仅局域网/回环临时监听」（不做 NAT 穿透/中继）；交易规划升 V2.4，事实表 `docs/trading-facts.md` 刷新。全量 `1149 passed + 1 skipped`、冒烟 83/83。T1–T3 合为 v1.2.0、T4 归 v1.3.0，均待发版 | §4 / §13 |
@@ -426,9 +427,7 @@ A push -> blocked=True   reason=stale        <- 拦住了
 | **v0.9.0** | 闸门与协议 ✅ **已发布** | **M8 ✅** `EgressGate` 凭证层 + 三端口拆分 + bundle 规范与参考实现 + 双身份闭环 |
 | **v1.0** | 分发 ✅ **已交付** | **M9 ✅** `dsai doctor` + PyPI 打包链路实测 + winget/Homebrew 清单 + 文档站 + 英文 README + 安全边界事实表 |
 | **v1.1.0** | 图形化 ✅ **已发布** | Web UI v2（驾驶舱 / 受控写入 / 资源管理器）+ v3 P1–P5a（多档案 / 设置 / AI 会话 / 网页归档 / 互联 UI / 语音）+ 设置项语义修正（下限而非默认档）+ 模型联网数据规则审计 |
-| **v1.2.0** | 摆上台面 ✅ **工作区完成，未发版** | 交易期 T1 语义矫正 + T2 契约收口 + T3 交易界面；同期把成熟期四智能能力（analyze / insights / review / dedup）与自愈记录搬上界面；修批量 import 音频跨路径不一致 |
-| **v1.3.0** | 两个主体 ✅ **工作区完成，未发版** | 交易期 T4：在线点对点交付（`trade serve` / `trade fetch`）、交易信封、跨端核销、离线 bundle 只装受限视图；两台独立 DID 完成一次真实 lease 授权；断网 / 撤销即失效 |
-| **v2.0** | 出现服务端 ✅ **工作区完成，未发版** | 交易期 T5：自托管授权撮合目录（`dsai-directory/1`，只收签名元数据与披露摘要、条件引荐、无价格/资金/托管入口；默认回环、`--lan` 仅信任局域网；**不定价、不托管资金**，不建官方公共目录）；边界与风险 1 回答见 `docs/trading-directory-boundary.md` |
+| **v2.0.0** | 交易期 ✅ **合为一次发布**（2026-12-19，tag/构建/回填进行中） | T1 语义矫正（去货币、去副本交易、sensitive 从严档）+ T2 契约收口（全子命令 `--json`、退出码 0/2/3/6）+ T3 交易界面（只撤销不签发）+ T4 双主体真实链路（在线交付 `dsai-delivery/1`、签名信封 `dsai-trade-envelope/1`、跨端核销、离线 bundle 只装受限视图）+ T5 自托管授权撮合目录（`dsai-directory/1`）+ T6 跨设备联邦（`dsai-federation/1`、披露阈值 `min_group ≥ 20`）；原 v1.2.0/v1.3.0/v2.0/v2.x 四版细分不再单独发版 |
 
 **版本口径**：v0.5.x = 六阶段工程完成；v1.0 = 可被外部验证的产品形态。README 路线图同步修正。
 
@@ -876,9 +875,9 @@ PyPI（`pip install dsai-os`）、winget / Homebrew、文档站（快速开始 /
 
 ## 13. 交易期（下一主线）
 
-成熟期与自愈期已收尾，交易期接棒。完整规划见 **`docs/trading-delivery-plan.md`**（V2.6），**交易模型**见 `docs/trade-model.md`（V1.0），边界见 `docs/trading-phase-boundary.md`（V2.2，含 F69 端点可达性、§6.8 目录形态、§6.9 联邦跨设备形态拍板），目录边界见 `docs/trading-directory-boundary.md`（V1.0），联邦边界见 `docs/trading-federation-boundary.md`（V1.0）。本节只记主线判断，避免两处各写一份。
+成熟期与自愈期已收尾，交易期接棒并已发版。完整规划见 **`docs/trading-delivery-plan.md`**（V2.7），**交易模型**见 `docs/trade-model.md`（V1.0），边界见 `docs/trading-phase-boundary.md`（V2.2，含 F69 端点可达性、§6.8 目录形态、§6.9 联邦跨设备形态拍板），目录边界见 `docs/trading-directory-boundary.md`（V1.0），联邦边界见 `docs/trading-federation-boundary.md`（V1.0），发布说明见 `docs/release-notes-v2.0.0.md`。本节只记主线判断，避免两处各写一份。
 
-> **落地状态（2026-12-18/19，工作区，未发版）**：T1–T6 已全部完成——T1+T2+T3 合为 v1.2.0、T4 归 v1.3.0、T5 归 v2.0、T6 归 v2.x（均待发版；代码版本仍是已发布的 v1.1.0）。T5 已落自托管撮合目录（只存元数据与摘要、条件引荐、无价格入口），风险 1 已由 `docs/trading-directory-boundary.md` §8 回答（第一批供需来自既有双边协作关系，不建公共目录）；T6 已落跨设备联邦 `dsai-federation/1`（只传 `{weights, bias, n}`、夹带原始字段即拒、披露阈值 `min_group ≥ 20`、握手复用 lease 授权校验、默认回环）。交易期各期至此全部落地，下一步为提交/按版本表 bump/正式发版。
+> **落地状态（2026-12-19，v2.0.0 发版）**：T1–T6 已全部完成，并**合为 v2.0.0 一次发布**（原 v1.2.0/v1.3.0/v2.0.0/v2.x 四版细分不再单独发版；六期代码处于同一提交，释放同一个版本号）。T5 已落自托管撮合目录（只存元数据与摘要、条件引荐、无价格入口），风险 1 已由 `docs/trading-directory-boundary.md` §8 回答（第一批供需来自既有双边协作关系，不建公共目录）；T6 已落跨设备联邦 `dsai-federation/1`（只传 `{weights, bias, n}`、夹带原始字段即拒、披露阈值 `min_group ≥ 20`、握手复用 lease 授权校验、默认回环）。交易期各期至此全部落地并进入 v2.0.0。
 
 ### 13.1 一句话
 

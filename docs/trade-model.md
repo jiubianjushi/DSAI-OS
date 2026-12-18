@@ -1,7 +1,7 @@
 # DSAI-OS 交易模型
 
-> 版本：V1.0　|　状态：**设计定稿；T1/T2/T3/T4/T5/T6 已落地（2026-12-18/19，未发版）**　|　日期：2026-12-11（回填 2026-12-19）
-> 上游：`docs/trading-delivery-plan.md`（V2.6 交付规划）、`docs/trading-phase-boundary.md`（V2.2 边界）、`docs/trade-protocol.md`（bundle 字节级协议 + `dsai-directory/1` §14 + `dsai-federation/1` §15）、`docs/trading-directory-boundary.md`（目录边界 V1.0）、`docs/trading-federation-boundary.md`（联邦边界 V1.0）
+> 版本：V1.0　|　状态：**设计定稿；T1/T2/T3/T4/T5/T6 已落地并合为 v2.0.0 发版（2026-12-19）**　|　日期：2026-12-11（回填 2026-12-19）
+> 上游：`docs/trading-delivery-plan.md`（V2.7 交付规划）、`docs/trading-phase-boundary.md`（V2.2 边界）、`docs/trade-protocol.md`（bundle 字节级协议 + `dsai-directory/1` §14 + `dsai-federation/1` §15）、`docs/trading-directory-boundary.md`（目录边界 V1.0）、`docs/trading-federation-boundary.md`（联邦边界 V1.0）
 > 本文回答的是「**交易的对象、状态与判定规则是什么**」；规划回答「分几期做」，协议回答「包怎么封」。
 > 落地事实表：`docs/trading-facts.md`（每行指到 `文件:函数`）。T3 已落地（交易界面，只出证明、只撤销不签发）；T4 已落地（在线交付端点 + 交易信封 + 跨端核销 + 只装受限视图的 bundle）；T5 已落地（自托管授权撮合目录，只存元数据与摘要、条件引荐、无价格入口）；T6 已落地（跨设备联邦 `dsai-federation/1`：只传权重与样本数、披露阈值 `min_group ≥ 20` 拒绝小样本聚合、握手复用 lease 授权校验并写回执）。
 
@@ -419,9 +419,9 @@ M1/M3 的差别值得强调：**M3 防的是「忘规格默认放行」，M1 防
 | T1 语义矫正 | Grant 定型（`compute` / `terms` / 无金额）、删 `copy`、sensitive 硬条件 | 不新增对象，只减字段 | ✅ 已落地（2026-12-18） |
 | T2 契约收口 | Offer / Demand / `compatible()` / Receipt 四类事件落契约与持久化；`disclosure.py` 判定链 | 不做界面、不做交付 | ✅ 已落地（2026-12-18；事实表 `docs/trading-facts.md`） |
 | T3 交易界面 | Offer 表单 = `constraints` + `disclosure` 上限；授权与回执时间线 | 界面不暴露 ViewSpec 内容，只出证明 | ✅ 已落地（2026-12-19；`ui_server._trade_snapshot` 只出 `disclosure_report` 与 `view_kind/view_digest`，界面只撤销不签发） |
-| T4 双主体 | Delivery 真实发生、跨端核销、离线包只装视图 | 不做目录、不做自动撮合 | ✅ 已落地（2026-12-19；`delivery.py` / `envelope.py` / `bundle.py`；`tests/test_delivery.py` 16 项 + 全量 `1149 passed + 1 skipped`；未发版） |
-| T5 撮合目录 | Offer / Demand 上目录，只搬元数据与相容判定 | 目录无价格入口、无资金 | ✅ 已落地（2026-12-19；`directory.py` 协议 `dsai-directory/1`、`market.candidate_listings` 共用；`tests/test_directory.py` 14 项 + 全量 `1163 passed + 1 skipped`；边界与风险 1 回答见 `docs/trading-directory-boundary.md`；未发版） |
-| T6 隐私计算 | `aggregate` 的披露阈值、`model_update` 的跨设备形态 | FHE / SMPC 仍后置 | ✅ 已落地（2026-12-19；`federated.py` 协议 `dsai-federation/1`、`DisclosureThresholdError`、`FederationClient.aggregate(seed=…)`；`tests/test_federated.py` 30 项 + 全量 `1177 passed + 1 skipped`；边界见 `docs/trading-federation-boundary.md`；未发版） |
+| T4 双主体 | Delivery 真实发生、跨端核销、离线包只装视图 | 不做目录、不做自动撮合 | ✅ 已落地（2026-12-19；`delivery.py` / `envelope.py` / `bundle.py`；`tests/test_delivery.py` 16 项 + 全量 `1149 passed + 1 skipped`；已随 v2.0.0 发布） |
+| T5 撮合目录 | Offer / Demand 上目录，只搬元数据与相容判定 | 目录无价格入口、无资金 | ✅ 已落地（2026-12-19；`directory.py` 协议 `dsai-directory/1`、`market.candidate_listings` 共用；`tests/test_directory.py` 14 项 + 全量 `1163 passed + 1 skipped`；边界与风险 1 回答见 `docs/trading-directory-boundary.md`；已随 v2.0.0 发布） |
+| T6 隐私计算 | `aggregate` 的披露阈值、`model_update` 的跨设备形态 | FHE / SMPC 仍后置 | ✅ 已落地（2026-12-19；`federated.py` 协议 `dsai-federation/1`、`DisclosureThresholdError`、`FederationClient.aggregate(seed=…)`；`tests/test_federated.py` 30 项 + 全量 `1177 passed + 1 skipped`；边界见 `docs/trading-federation-boundary.md`；已随 v2.0.0 发布） |
 
 **T1 之外的所有期都要读这一份模型**——它是判断「这个功能属不属于交易期」的唯一尺子：凡是需要「条目字节」或「金额」才能实现的功能，一律不属于。
 

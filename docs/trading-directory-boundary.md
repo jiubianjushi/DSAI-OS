@@ -1,7 +1,7 @@
 # DSAI-OS 授权撮合目录边界（T5）
 
-> 版本：V1.0　|　状态：**边界定稿并已落地（T5，2026-12-19，工作区，未发版）**　|　日期：2026-12-19
-> 上游：`docs/trading-delivery-plan.md`（V2.6 §5 T5）、`docs/trade-model.md`（V1.0）、`docs/trading-phase-boundary.md`（V2.0 §6.1 / §9）、`docs/trade-protocol.md`（§14 `dsai-directory/1`）、`docs/trading-federation-boundary.md`（联邦边界 V1.0，T6）
+> 版本：V1.0　|　状态：**边界定稿并已落地（T5，2026-12-19；合入 v2.0.0 发版）**　|　日期：2026-12-19
+> 上游：`docs/trading-delivery-plan.md`（V2.7 §5 T5）、`docs/trade-model.md`（V1.0）、`docs/trading-phase-boundary.md`（V2.0 §6.1 / §9）、`docs/trade-protocol.md`（§14 `dsai-directory/1`）、`docs/trading-federation-boundary.md`（联邦边界 V1.0，T6）
 > 实现：`dsai/trading/directory.py`、`dsai/trading/market.py:candidate_listings`、`dsai/cli.py:_trade_directory*`、`dsai/cli_contract.py`
 > 测试：`tests/test_directory.py`（14 项）
 > 规划要求「T5 必须单独立项出边界文档后再动手」，且立项前必须先回答**风险 1（第一批供需从哪来）**——本文 §8。

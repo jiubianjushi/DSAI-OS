@@ -1,4 +1,4 @@
-# DSAI-OS v1.1.0
+# DSAI-OS v2.0.0
 
 [简体中文](README.md) | **English**
 
@@ -15,7 +15,7 @@ Read the [security boundary facts](docs/security-boundary-facts.md) before relyi
 
 ### Standalone binaries
 
-Download the asset for your platform and `SHA256SUMS` from the [v1.1.0 release](https://github.com/jiubianjushi/DSAI-OS/releases/tag/v1.1.0).
+Download the asset for your platform and `SHA256SUMS` from the [v1.1.0 release](https://github.com/jiubianjushi/DSAI-OS/releases/tag/v1.1.0) — the current *published* release is still v1.1.0; v2.0.0 has not been published yet.
 
 | Platform | Asset | Run |
 |---|---|---|
@@ -42,7 +42,7 @@ dsai doctor
 The wheel and sdist are attached to the v1.1.0 GitHub Release, so a locally verified wheel can also be installed without PyPI:
 
 ```bash
-python -m pip install dsai_os-1.1.0-py3-none-any.whl
+python -m pip install dsai_os-2.0.0-py3-none-any.whl
 ```
 
 The build and clean-environment installation are tested in this repository. See [distribution status](docs/distribution.md) for whether PyPI, winget and Homebrew publication has actually completed; repository manifests are not proof of external publication.
@@ -77,7 +77,7 @@ Back up the whole data directory, including `.keys/`, `.meta/`, `raw/` and the d
 - **Import and recovery** — dry-run batch import, original filenames on export, tombstone-based deletion propagation and offline backup paths.
 - **Search and local AI** — keyword/semantic retrieval, entity relationships and optional local model packages. Without a model, question answering can retrieve evidence without inventing generated text.
 - **Read-only local UI** — bound to `127.0.0.1`, token/cookie protected, with idle shutdown and no write API.
-- **Encrypted synchronization** — encrypted items and an encrypted manifest, version-vector conflict detection and tombstones. The built-in remote is a filesystem/mounted-directory implementation; S3/WebDAV adapters are extension points, not built-in v1.1.0 services.
+- **Encrypted synchronization** — encrypted items and an encrypted manifest, version-vector conflict detection and tombstones. The built-in remote is a filesystem/mounted-directory implementation; S3/WebDAV adapters are extension points, not built-in v2.0.0 services.
 - **Auditable exchange** — Ed25519 capabilities, scoped leases, egress decisions and recipient-encrypted exchange bundles.
 
 ## The egress gate
@@ -108,24 +108,31 @@ The UDI boundary is split into three ports:
 
 The gate is not an operating-system sandbox. Other software, screenshots, a compromised account or a modified client can bypass it.
 
-## Exchange bundles
+## Scoped delivery: restricted-view bundles and online delivery
+
+Synchronization is the same identity across devices; delivery is between two different identities. What is delivered is a **restricted view or result computed for the credential's disclosure spec**, never raw item bytes. `trade lease --view` takes a ViewSpec (`record_view` / `aggregate` / `model_update`; `aggregate` requires `min_group ≥ 20`), and `--channel online|offline` is inside the signed grant — an online grant cannot export an offline bundle and vice versa.
 
 ```bash
-# Issue and save a scoped lease
-dsai trade lease <ref> --to <recipient-did> --purpose analysis --save lease.json
-
-# Export, inspect, and import
+# Seller A: issue a scoped lease (offline channel for bundles), then export
+dsai trade lease <ref> --to <recipient-did> --purpose analysis --limit 3 \
+  --view '{"kind":"aggregate","min_group":20}' --channel offline --save lease.json
 dsai trade export-bundle <ref> --to <recipient-did> \
-  --purpose analysis --cap lease.json --out ./delivery --no-reshare
+  --purpose analysis --cap lease.json --out ./delivery
+
+# Buyer B: inspect (no decryption) and import
 dsai trade inspect-bundle ./delivery
 dsai trade import-bundle ./delivery
+
+# Online delivery: the seller runs a temporary endpoint, the buyer fetches with an online grant
+dsai trade serve --ttl 600          # loopback only by default; --lan binds 0.0.0.0
+dsai trade fetch <url> --cap online-lease.json --out result.json
 ```
 
-The bundle format uses Ed25519→X25519 conversion, ECDH, HKDF-SHA256 and AES-256-GCM. Item ciphertext is authenticated with AAD bound to the bundle and item reference. Manifests and license/capability JSON are **not encrypted as a whole**; inspect them before sharing.
+The bundle format uses Ed25519→X25519 conversion, ECDH, HKDF-SHA256 and AES-256-GCM. Every bundle item must carry a `view_kind` and `view_digest` (checked on both export and import); raw ciphertext items are refused. Manifests and license/capability JSON are **not encrypted as a whole**; inspect them before sharing. The transaction envelope (`dsai-trade-envelope/1`), the self-hosted directory (`dsai-directory/1`) and cross-device federation (`dsai-federation/1`, weights and sample counts only, disclosure threshold `min_group ≥ 20`) follow the same rules: no currency, no copy sale, no price fields.
 
-Encryption is not anonymization. Binary items are encrypted, not field-redacted. PII detection can miss context. License terms rely on the recipient's compliance. Revoking a lease does not recall a copy already delivered. The `no-reshare` tag is enforced by this implementation on later external exports, but another implementation can ignore it.
+Encryption is not anonymization. PII detection can miss context. Revoking a lease does not recall a copy already delivered; online delivery fails closed at the next request. The `no-reshare` tag is enforced by this implementation on later external exports, but another implementation can ignore it.
 
-The byte-level format is specified in [trade-protocol.md](docs/trade-protocol.md), with test vectors intended to support an independent implementation.
+The byte-level formats are specified in [trade-protocol.md](docs/trade-protocol.md), with test vectors intended to support an independent implementation.
 
 ## Command overview
 
@@ -137,7 +144,9 @@ profile / settings / session / chat        Local profiles, settings and local-mo
 archive <url>                              Fetch a public page's text into the vault (SSRF-guarded)
 sync pull / sync push / sync status        Encrypted multi-device synchronization
 egress policy / cap / log                  Policies, device capabilities and audit
-trade lease / export-bundle / import-bundle Scoped exchange and delivery
+trade lease / export-bundle / import-bundle   Scoped delivery (restricted views only)
+trade serve / fetch / envelope / directory    Online delivery, signed envelopes, self-hosted directory
+trade fed serve / fetch / aggregate           Cross-device federation (weights and sample counts only)
 model list / import / update               Optional local model packages
 key split / recover                        Offline Shamir recovery shares
 rm / tombstones                            Irreversible application-layer deletion
@@ -163,7 +172,7 @@ Run `dsai help` or `dsai <command> --help` where supported for the authoritative
 | “Web archive can be used to read internal services” | Refused by this implementation: only `http`/`https`, and loopback, private, link-local (including `169.254.169.254`), CGNAT, IPv6-private and IPv4-mapped targets all fail. Every DNS answer is checked, the TCP connection is pinned to the validated IP, each redirect is re-validated, and no cookie or referer is sent. |
 | “Importing a bundle from the UI skips ingress review” | False. The page is just a caller of `trade import-bundle`: `IngressPort` still checks the sender, the recipient, the purpose and each redaction proof, and stores into `/ingress/<short-did>` with `gated` policy and a `no-reshare` tag. Uploaded files are only written when their relative path matches a fixed shape (`MANIFEST.json`, `MANIFEST.sha256`, `LICENSE.json`, `CAPABILITY.json`, `items/*`, `proofs/*`); anything else is ignored. |
 | “Revoking in the UI invalidates the recipient's copy” | False. Revocation writes this machine's revocation registry only. This implementation also refuses to revoke an ID it never issued (HTTP 404) rather than reporting success. |
-| “Third-party audited and formally verified” | Not true for v1.1.0. Tests and internal release checks are not an external audit. |
+| “Third-party audited and formally verified” | Not true for v2.0.0. Tests and internal release checks are not an external audit. |
 
 See the full [security boundary facts](docs/security-boundary-facts.md), [SECURITY.md](SECURITY.md), and the [egress gate specification](docs/egress-gate-spec.md).
 
@@ -176,7 +185,8 @@ See the full [security boundary facts](docs/security-boundary-facts.md), [SECURI
 - [Capability specification](docs/capability-spec.md)
 - [Data lifecycle model](docs/data-lifecycle-model.md)
 - [Delivery roadmap](docs/delivery-roadmap.md)
-- [v1.1.0 release notes](docs/release-notes-v1.1.0.md) (current)
+- [v2.0.0 release notes](docs/release-notes-v2.0.0.md) (current)
+- [v1.1.0 release notes](docs/release-notes-v1.1.0.md)
 - [v1.0.0 release notes](docs/release-notes-v1.0.0.md)
 
 ## Development and verification

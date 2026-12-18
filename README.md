@@ -9,7 +9,7 @@
 
 ```
 ┌─────────────────────────────────────────┐
-│  版本：v1.1.0-maturity                  │
+│  版本：v2.0.0-maturity                  │
 │  状态：成熟期可交付产品                   │
 │  代码量：~30,000 行 Python（含测试）      │
 │  依赖：Python 3.10+ + cryptography + qrcode │
@@ -95,7 +95,7 @@ python dsai.py
 ```bash
 $ python dsai.py
 ==================================================
-  DSAI-OS 成熟期 v1.1.0
+  DSAI-OS 成熟期 v2.0.0
   数据主权 · AI原生 · 渐进生长
 ==================================================
 
@@ -594,33 +594,39 @@ dsai> egress cap revoke <凭证ID>           # 撤销后下一次出站即 E_CAP
 > 审计表只存 `HMAC(master_key, ref)` 摘要而不是明文 ref：本机能反查，日志本身泄露不出
 > 条目身份。历史日志里的 `enforced=0` 保留原样——那是「当时确实没拦」的证据。
 
-### 10.1 授权交付 bundle（两个身份之间的交付）
-
-> **边界提醒（2026-12-11）**：本节的 bundle 目前装的仍是「脱敏副本」。按已定的产品边界，
-> 它应当只装**按凭证裁剪的受限视图**（不含原始条目字节），改造在 v1.2.0 之后（见
-> `docs/trading-delivery-plan.md` T4）。在此之前**不要用它交付真正敏感的数据**——
-> 离线包一旦落地就无法召回，撤销只能约束后续。
+### 10.1 授权交付：受限视图 bundle 与在线交付（两个身份之间的交付）
 
 同步是**同一身份**的多设备一致；交付是**两个不同身份**之间的事。两者不混用。
+授权交付的是**按凭证披露规格当场算出的受限视图 / 结果**，不是原始条目字节：
+`trade lease` 的 `--view` 是 ViewSpec（`record_view` / `aggregate` / `model_update`；
+`aggregate` 必须 `min_group ≥ 20`），`--channel online|offline` 写进签名的凭证腔
+（在线凭证不能拿来导出离线 bundle，反之亦然）。
 
 ```bash
-# 卖方 A：先签发使用权凭证（发给 B 的 DID），再打包
-dsai trade lease <引用> --to <B的DID> --purpose analysis --limit 3 --save cap.json
+# 卖方 A：按披露规格签发授权凭证（--channel offline 用于离线 bundle），再打包
+dsai trade lease <引用> --to <B的DID> --purpose analysis --limit 3 \
+  --view '{"kind":"aggregate","min_group":20}' --channel offline --save cap.json
 dsai trade export-bundle <引用> --to <B的DID> --purpose analysis --cap cap.json --out ./bundle
 
 # 买方 B：先验包（不解密），再入站
 dsai trade inspect-bundle ./bundle
 dsai trade import-bundle ./bundle        # → 隔离落 /ingress/<A的did8>，分类 shared，策略 gated
+
+# 在线交付（另一条路）：卖方临时开端点，买方持在线凭证取结果（断网 / 撤销即失效）
+dsai trade serve --ttl 600               # 默认仅回环 127.0.0.1；--lan 才绑 0.0.0.0
+dsai trade fetch <URL> --cap online-cap.json --out result.json
 ```
 
-- 每条出站**先过闸门再解密**，然后脱敏（PII 打码）并加密（AES-256-GCM）。
+- 每条出站**先过闸门再解密**；bundle 条目必须是视图产物（带 `view_kind` 与 `view_digest`，
+  可逆即拒），导出与入站两端都校验——**「脱敏副本」这条路已作废**，个人数据不可交易。
 - 密钥交换不需要额外交付加密公钥：由双方 Ed25519 DID 直接换算 X25519（双向可验的测试向量在协议文档里）。
 - 清单摘要算的是**规范化 JSON**，`sha256sum -c` 之外也能用任意实现复核。
 - 入站一律 `gated`——**对方声明「可公开」不作数**，要再出去必须自己重新签凭证。
 - `no_reshare` 的包入站后条目带 `no-reshare` 标签，**再导出必被拒**
   （`E_RESHARE_FORBIDDEN`，退出码 6），哪怕你另签一张允许再分发的凭证。
   标签是数据侧的限制，凭证是权限侧的限制，两者互不覆盖。
-- 规范：`docs/trade-protocol.md`（含字节级测试向量）；闸门侧见
+- 规范：`docs/trade-protocol.md`（`dsai-bundle/1`、`dsai-delivery/1`、`dsai-trade-envelope/1`、
+  `dsai-directory/1`、`dsai-federation/1`，含字节级测试向量）；闸门侧见
   `docs/egress-gate-spec.md`（含 14 条互通检查清单）。
 
 ---
@@ -1067,7 +1073,7 @@ AI 会话（会话即条目）
   egress cap revoke <凭证ID>  撤销凭证
   egress log [条数]       出站审计（只存 ref 摘要，不含明文；放行与拒绝都记）
   trade export-bundle <引用...> --to <DID> --purpose <用途> --cap <凭证文件> [--out 目录] [--no-reshare]
-                          打包脱敏副本 bundle（先过闸门→再解密→脱敏→加密）
+                          按凭证披露规格导出受限视图 bundle（须 channel=offline）
   trade inspect-bundle <目录>  只读校验清单摘要与条目（不解密、不动库）
   trade import-bundle <目录>   验包→解密→入站复核→隔离落库 /ingress/<did8>
   export <引用> [路径]    单条导出（过策略判定 + 留痕；never 档拒绝，退出码 6）
@@ -1096,20 +1102,31 @@ AI 会话（会话即条目）
   heal rollback <id>       回滚某次自动执行（据快照恢复）
   heal rules               列出内置规则（风险/可回滚）
 
-交易（授权使用，明文永不离开主权内核）
-  ⚠ 本组命令描述的是 **v1.1.0 的实际行为**，与 2026-12-11 已定的产品边界有两处冲突：
-    ① 不设货币（`--amount 钻` 将删除，对价改为条款）；
-    ② 个人数据不可交易（`--type copy` 将作废，只保留 `lease`）。
-    改造计划见 `docs/trading-delivery-plan.md` T1；在此之前不要把 `copy` 用于真实敏感数据。
-  trade price <引用>       AI 价值评估（价值因子 + 价值档，不代表售价——本产品无货币）
-  trade review <引用> --type lease|copy [--purpose X] [--anonymized]  合规审查（不合规拦截；copy 待作废）
-  trade lease <引用> --to <DID> --purpose <用途> [--ttl H] [--limit N] [--amount 钻]  签发使用权凭证（--amount 待删除）
-  trade anonymize <引用>   生成脱敏副本（附可逆性证明报告）
-  trade revoke <凭证ID>    撤销使用权凭证
-  trade leases             查看活跃 lease
-  trade market demo        数据市场撮合演示（中心化撮合，零知识托管，走 TradeBroker 闭环）
-  trade broker demo [--type lease|copy] [--purpose X] [--ttl H] [--limit N]  交易编排器演示（合规→挂牌→撮合→清算→交付全闭环）
-  trade fed demo           联邦学习演示（横向 FedAvg，数据不出本地 + 联合建模授权校验）
+交易（授权使用，明文永不离开主权内核；无货币、不提供副本交易）
+  trade price <引用>       数据价值评估（价值档，不是售价）
+  trade review <引用> --type lease [--purpose X] [--ttl H] [--limit N] [--view JSON]
+                           授权前合规审查（不合规退出 6）
+  trade lease <引用> --to <DID> --purpose <用途> [--ttl H] [--limit N] [--terms 条款]
+              [--view JSON] [--channel online|offline] [--save 文件]
+                           签发授权凭证（用途非法退出 2；条款 reciprocal/attribution/grant/none；
+                           --view 披露规格 ViewSpec；--channel 决定在线交付或离线受限视图 bundle）
+  trade serve [--host H] [--port P] [--lan] [--ttl 秒] [--once]
+                           临时开在线交付端点（默认仅回环 127.0.0.1；--lan 才绑 0.0.0.0）
+  trade fetch <URL> --cap <凭证文件> [--view JSON] [--out 结果文件] [--timeout 秒]
+                           买方持凭证请求一次在线交付（被拒退出 6；端点不可达退出 1；撤销即失效）
+  trade envelope export|import|peek ...  交易信封（listing/demand/match 签名信封；验签导入）
+  trade directory serve|status|publish|browse|refer|deal|deals ...
+                           自托管授权撮合目录（只收元数据与摘要、只做条件引荐、无价格/资金入口；默认仅回环）
+  trade anonymize <引用>    生成脱敏结果 + 重标识风险报告（披露控制）
+  trade revoke <凭证ID>     撤销授权凭证（本机无此凭证退出 6）
+  trade leases              查看活跃授权
+  trade market offer|offers|withdraw|demand|demands|match|accept|deals|demo
+                           挂牌/需求/条件相容匹配/成交（返回全部不排序；无价格）
+  trade broker demo         交易编排器演示（预检→审查→挂牌→匹配→凭证→成交）
+  trade fed demo|serve|fetch|aggregate
+                           跨设备联邦：serve 临时端点（默认仅回环；只返回权重与样本数），
+                           fetch 持 modeling/training 凭证取更新，aggregate 聚合多方更新
+                           （披露阈值 min_group ≥ 20，样本不足拒绝输出）
 
 消亡（冷数据识别 / 遗忘建议 / 冷归档 / 不可逆销毁，遗忘权）
   oblivion scan              扫描冷数据（连续 180 天未访问）
@@ -1236,7 +1253,7 @@ v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
   🌱 本地存储      🌿 跨平台自带运行时           🌳 纯 NumPy 推理（零原生运行时）
   → 成熟期：本地 LLM、语义搜索、深度分析、安全评估常态化、网络双活（见 docs/maturity-phase-boundary.md）
   → 自愈期（成熟期二期）：存储一致性自检、同步失败自恢复、规则化自主执行（见 docs/self-healing-phase-boundary.md）
-  → 交易期：中心化市场平台、隐私计算、授权凭证/脱敏副本交易（见 docs/trading-phase-boundary.md）
+  → 交易期（v2.0.0）：授权使用（无货币、无副本交易）、条件匹配与自托管撮合目录、在线交付/签名信封/受限视图 bundle、跨设备联邦（见 docs/trade-model.md、docs/trading-facts.md）
   → 消亡期：冷数据识别、遗忘建议、冷归档、不可逆销毁（见 docs/extinction-phase-boundary.md）
 ```
 
@@ -1300,14 +1317,19 @@ v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
 | `docs/collaboration-model.md` | 主体轴 | 多用户协作：交互/衍生/变异/继承 |
 | `docs/capability-spec.md` | 授权凭证 | 交易与协作交汇的「钥匙」 |
 | `docs/egress-gate-spec.md` | **出站闸门** | 判定算法、凭证校验九步、拒绝码、审计字段——**按它可独立实现第二个闸门** |
-| `docs/trade-protocol.md` | **脱敏副本协议** | bundle 目录结构、字段、**字节级测试向量**——按它可独立实现第二个导出工具 |
+| `docs/trade-protocol.md` | **交付协议** | `dsai-bundle/1` / `dsai-delivery/1` / `dsai-trade-envelope/1` / `dsai-directory/1` / `dsai-federation/1`：字段与**字节级测试向量**——按它可独立实现第二个导出/交付工具 |
+| `docs/trade-model.md` | **交易模型** | 交易的对象是「一次可撤销、有上限、带披露规格的取用权」（V1.0） |
+| `docs/trading-facts.md` | **交易期事实表** | 每行指到 `文件:函数`；代码强制 / 有条件成立 / 不成立 |
+| `docs/trading-federation-boundary.md` | 阶段边界 | 跨设备联邦 `dsai-federation/1`（只传权重与样本数、披露阈值 `min_group ≥ 20`） |
+| `docs/trading-directory-boundary.md` | 阶段边界 | 自托管授权撮合目录 `dsai-directory/1`（只存元数据与摘要、无价格入口） |
 | `docs/security-boundary-facts.md` | **安全事实表** | 每条主张的状态、失效条件与验证方式；对外安全口径的事实源 |
 | `docs/distribution.md` | **安装与分发** | 安装、升级、备份、PyPI 打包复现与包管理器状态 |
 | `docs/site/index.html` | **文档站** | 纯静态、可离线打开；正文细节仍指向上述规范 |
 | `docs/growth-phase-boundary.md` | 阶段边界 | 成长期功能边界定义 |
 | `docs/maturity-phase-boundary.md` | 阶段边界 | 成熟期功能边界规划（本地 LLM/语义搜索/安全评估/网络双活） |
 | `docs/self-healing-phase-boundary.md` | 阶段边界 | 自愈期（成熟期二期）功能边界规划（存储一致性自检/同步自恢复/规则化自主执行） |
-| `docs/trading-phase-boundary.md` | 阶段边界 | 交易期功能边界规划（中心化市场/隐私计算/授权凭证·脱敏副本交易） |
+| `docs/trading-phase-boundary.md` | 阶段边界 | 交易期功能边界（授权使用、不设货币、个人数据不可交易；V2.2） |
+| `docs/trading-delivery-plan.md` | 交付规划 | 交易期六期（T1–T6）功能全集与版本表（V2.6，v2.0.0 含 T1–T6） |
 | `docs/extinction-phase-boundary.md` | 阶段边界 | 消亡期功能边界规划（冷数据识别/遗忘建议/不可逆销毁） |
 
 ---
@@ -1332,4 +1354,4 @@ v0.1.0        v0.2.0        v0.5.0        v0.6.0        v0.8.0        v1.0
 └─────────────────────────────────────────┘
 ```
 
-**DSAI-OS 成熟期 v1.1.0 | 2026-12-09**
+**DSAI-OS 成熟期 v2.0.0 | 2026-12-19**

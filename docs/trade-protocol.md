@@ -1,7 +1,7 @@
 # 交易协议：授权交付 bundle
 
 > 版本：`dsai-bundle/1`（离线受限视图交付）· `dsai-delivery/1`（在线交付，T4）· `dsai-trade-envelope/1`（交易信封，T4）· `dsai-directory/1`（授权撮合目录，T5）· `dsai-federation/1`（跨设备联邦，T6）
-> 适用：DSAI-OS v0.9.0 起（在线交付与交易信封随 v1.3.0，目录随 v2.0，跨设备联邦随 v2.x，均未发版）
+> 适用：DSAI-OS v0.9.0 起；在线交付、交易信封、授权撮合目录与跨设备联邦自 v2.0.0 起（2026-12-19，原 v1.3.0/v2.0/v2.x 细分合为一版发布）
 > 配套实现：`dsai/trading/bundle.py`、`dsai/trading/delivery.py`、`dsai/trading/envelope.py`、`dsai/trading/directory.py`、`dsai/trading/federated.py`
 >
 > **T6 补编（2026-12-19）**：新增 §15 跨设备联邦协议 `dsai-federation/1`（只传 `{weights, bias, n}`，夹带原始数据字段即拒；披露阈值 `min_group ≥ 20`；握手复用 lease 授权校验并写回执；默认仅回环、`--lan` 仅信任局域网；边界见 `docs/trading-federation-boundary.md`）。

@@ -36,7 +36,7 @@ DSAI-OS 将数据视为**持续增长的、有生命周期的资产**，而非�
 
 > **成熟期细分（2026-12-06）**：成熟期进一步细分为 v1（智能能力：本地 LLM、语义搜索、深度分析、安全评估常态化、网络双活）与 v2「自愈期」（自愈 + 规则化自主执行：存储一致性自检、同步失败自恢复、中低风险按规则自动执行）。v2 不新增顶层阶段，是 §3.3「低风险预授权」的首次落地。详见 `docs/self-healing-phase-boundary.md`。
 
-### 2.1 阶段落地状态（2026-12-11 · v1.1.0；2026-12-19 回填交易期 T1/T2/T3/T4/T5/T6，未发版）
+### 2.1 阶段落地状态（2026-12-11 · v1.1.0；2026-12-19 回填交易期 T1–T6，合为 v2.0.0 发版）
 
 | 阶段 | 代码 | 可验证 | 说明 |
 |---|---|---|---|
@@ -44,7 +44,7 @@ DSAI-OS 将数据视为**持续增长的、有生命周期的资产**，而非�
 | 成长期 | ✅ | ✅ | 分类、摘要、审计、监控、ACL、凭证 |
 | 成熟期 v1 | ✅ | ✅（CLI） | 八项 DoD 全绿；`analyze` / `insights` / `review` / `dedup` / `sec` / `key` 六项**零界面**，见 `maturity-phase-boundary.md` §10 |
 | 自愈期 v2 | ✅ | ✅（CLI） | 五项 DoD 全绿；`.trash` 无过期清理，见 `self-healing-phase-boundary.md` §10 |
-| 交易期 | ✅ 语义 / ✅ 契约 / ✅ 界面 / ✅ 双主体 / ✅ 目录 / ✅ 跨设备联邦 | 部分 | T1 语义矫正 + T2 契约收口 + T3 交易界面 + T4 双主体真实链路 + T5 自托管授权撮合目录 + T6 跨设备联邦已落工作区（`--json` 全子命令、退出码 0/2/3/6、预检/两次审查/撮合改造/持久化、交易视图、`REVIEW`/`LIST`/`LEASE` 三类审计事件、在线交付 `dsai-delivery/1`、签名信封 `dsai-trade-envelope/1`、bundle 只装受限视图、目录协议 `dsai-directory/1`（只存元数据与摘要、条件引荐、无价格入口、默认回环）、联邦协议 `dsai-federation/1`（只传 `{weights, bias, n}`、夹带原始字段即拒、披露阈值 `min_group ≥ 20`、DP seed 可复现、握手复用 lease 授权校验、默认回环）、事实表 `docs/trading-facts.md`）；SMPC/FHE 仍后置。见 `trading-delivery-plan.md`（V2.6）、`trading-directory-boundary.md` 与 `trading-federation-boundary.md` |
+| 交易期 | ✅ 语义 / ✅ 契约 / ✅ 界面 / ✅ 双主体 / ✅ 目录 / ✅ 跨设备联邦 | 部分 | T1 语义矫正 + T2 契约收口 + T3 交易界面 + T4 双主体真实链路 + T5 自托管授权撮合目录 + T6 跨设备联邦已合为 v2.0.0 发版（`--json` 全子命令、退出码 0/2/3/6、预检/两次审查/撮合改造/持久化、交易视图、`REVIEW`/`LIST`/`LEASE` 三类审计事件、在线交付 `dsai-delivery/1`、签名信封 `dsai-trade-envelope/1`、bundle 只装受限视图、目录协议 `dsai-directory/1`（只存元数据与摘要、条件引荐、无价格入口、默认回环）、联邦协议 `dsai-federation/1`（只传 `{weights, bias, n}`、夹带原始字段即拒、披露阈值 `min_group ≥ 20`、DP seed 可复现、握手复用 lease 授权校验、默认回环）、事实表 `docs/trading-facts.md`）；SMPC/FHE 仍后置。见 `trading-delivery-plan.md`（V2.7）、`trading-directory-boundary.md` 与 `trading-federation-boundary.md` |
 | 消亡期 | ✅ 8/8 | 部分 | 状态机 / 冷数据识别 / 遗忘建议 / 依赖清理 / 不可逆销毁 / tombstone 审计全部落地；同样**零界面**，见 `extinction-phase-boundary.md` §7 |
 
 **读法**：「代码 ✅」表示有实现与测试；「可验证 ✅」表示普通用户能通过界面或稳定 CLI 契约验证。两者分开记。

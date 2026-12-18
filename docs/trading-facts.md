@@ -1,7 +1,7 @@
 # 交易期事实表
 
-> 适用版本：v1.1.0 已发布代码 + T1/T2/T3/T4/T5/T6 工作区改动（拟 v1.2.0/v1.3.0/v2.0/v2.x，未发版）　|　更新：2026-12-19
-> 上游：`docs/trade-model.md`（V1.0 模型）、`docs/trading-delivery-plan.md`（V2.6 规划）、`docs/trade-protocol.md`（协议：`dsai-bundle/1` + `dsai-delivery/1` + `dsai-trade-envelope/1` + `dsai-directory/1` + `dsai-federation/1`）、`docs/trading-directory-boundary.md`（目录边界 V1.0）、`docs/trading-federation-boundary.md`（联邦边界 V1.0）、`docs/security-boundary-facts.md`（安全边界事实源）
+> 适用版本：v2.0.0（T1–T6 合为一版，2026-12-19；上一发布 v1.1.0）　|　更新：2026-12-19
+> 上游：`docs/trade-model.md`（V1.0 模型）、`docs/trading-delivery-plan.md`（V2.7 规划）、`docs/trade-protocol.md`（协议：`dsai-bundle/1` + `dsai-delivery/1` + `dsai-trade-envelope/1` + `dsai-directory/1` + `dsai-federation/1`）、`docs/trading-directory-boundary.md`（目录边界 V1.0）、`docs/trading-federation-boundary.md`（联邦边界 V1.0）、`docs/security-boundary-facts.md`（安全边界事实源）
 >
 > 这张表是交易期口径的**事实源**。目标不是把承诺写得更大，而是让每条主张都能落到
 > 一个具体函数、一条可复现命令上；第三方可按「如何验证」逐行复查。
