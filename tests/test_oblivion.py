@@ -1,7 +1,7 @@
 """DSAI-OS 消亡期 — 遗忘编排器（Oblivion）测试
 
 覆盖：遗忘建议（可追溯 / 排除活跃授权 / 排除 critical）/
-销毁前置依赖清理（原子：撤销 lease + 下架挂牌 + 清副本）/
+销毁前置依赖清理（原子：撤销 lease + 下架挂牌；副本交易已作废，无待交付副本）/
 交易中互斥守卫 / 端到端遗忘（active 覆写 / archived 归档包销毁）。
 """
 
@@ -14,9 +14,8 @@ from dsai.core.identity import SovereignIdentity
 from dsai.core.vault import DataVault
 
 from dsai.trading.lease import LeaseManager
-from dsai.trading.broker import TradeBroker
 from dsai.trading.market import MarketPlatform, Order
-from dsai.trading.constants import TRADE_LEASE, TRADE_COPY
+from dsai.trading.constants import TRADE_LEASE
 
 from dsai.extinction import (
     Oblivion,
@@ -96,7 +95,7 @@ class TestSuggest:
 # 销毁前置依赖清理（决策 #7）
 # ----------------------------------------------------------------------
 class TestPurgeDependencies:
-    def test_purge_revokes_lease_cancels_listing_clears_copy(self, tmp_path):
+    def test_purge_revokes_lease_cancels_listing(self, tmp_path):
         vault = _vault(tmp_path)
         seller = _identity(tmp_path)
         ref = vault.put("note", b"x", classification="personal", pii=[])
@@ -111,22 +110,19 @@ class TestPurgeDependencies:
         lid = platform.list(Listing(
             seller_did=seller.did, data_ref=ref, schema="note",
             classification="personal", tags=[], size=1,
-            suggested_price=5, trade_type=TRADE_LEASE, purpose="analysis",
+            trade_type=TRADE_LEASE, purpose="analysis",
         ))
 
-        # 副本缓存
-        broker = TradeBroker(vault, seller, lease_manager=lm)
-        broker._prepared[ref] = "stub-copy"
-
+        # 副本交易已作废：不存在「待交付脱敏副本」这一步，也没了清副本的返回字段
         ob = Oblivion(vault)
         deps = ob.purge_dependencies(
-            ref, lease_manager=lm, broker=broker, platform=platform,
+            ref, lease_manager=lm, platform=platform,
         )
         assert cred.id() in deps["revoked_leases"]
         assert lid in deps["cancelled_listings"]
-        assert deps["cleared_copies"] is True
+        assert "cleared_copies" not in deps
         assert lm.is_revoked(cred.id())
-        assert ref not in broker._prepared
+        assert platform.listings[lid].status == "withdrawn"
 
     def test_purge_blocks_on_matched_listing(self, tmp_path):
         """交易中互斥：已撮合挂牌 → 拒绝销毁（原子预检）。"""
@@ -139,12 +135,12 @@ class TestPurgeDependencies:
         lid = platform.list(Listing(
             seller_did=seller.did, data_ref=ref, schema="note",
             classification="personal", tags=[], size=1,
-            suggested_price=5, trade_type=TRADE_LEASE, purpose="analysis",
+            trade_type=TRADE_LEASE, purpose="analysis",
         ))
-        platform.bid(Order(buyer_did="did:dsai:buyer", listing_id=lid,
-                           offer_price=5, trade_type=TRADE_LEASE,
-                           purpose="analysis"))
-        platform.match()  # 撮合 → matched
+        oid = platform.bid(Order(buyer_did="did:dsai:buyer", listing_id=lid,
+                                 trade_type=TRADE_LEASE,
+                                 purpose="analysis"))
+        platform.select_pair(lid, oid)  # 选定匹配 → matched
 
         ob = Oblivion(vault)
         with pytest.raises(ValueError, match="交易中"):
@@ -197,7 +193,7 @@ class TestObliterate:
         lid = platform.list(Listing(
             seller_did=seller.did, data_ref=ref, schema="note",
             classification="personal", tags=[], size=1,
-            suggested_price=5, trade_type=TRADE_LEASE, purpose="analysis",
+            trade_type=TRADE_LEASE, purpose="analysis",
         ))
 
         ob = Oblivion(vault)

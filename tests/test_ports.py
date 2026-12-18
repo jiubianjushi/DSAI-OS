@@ -84,7 +84,7 @@ class TestEgressPort:
     def test_allowed_with_valid_cap(self, env):
         ref = env["vault"].put("note", b"payload", classification="personal")
         cap = Capability(iss=env["me"].did, aud=env["peer"].did, res=ref,
-                         cap=["read"],
+                         cap=["compute"],
                          exp=(datetime.now(timezone.utc)
                               + timedelta(hours=1)).isoformat())
         cap.sign(env["me"])
@@ -160,15 +160,17 @@ class TestIngressPort:
             ingress.review(env2)
         assert "可逆" in str(exc.value)
 
-    def test_allows_no_pii_copy(self, env):
-        """未检出 PII 的副本 reversible=True 只是诚实标注，不该拒收。"""
+    def test_rejects_no_pii_reversible_as_raw(self, env):
+        """reversible=True 且未检出 PII：视图等于原文，协议 §7.2 收紧后一律拒收。"""
         ingress = IngressPort(env["vault"], env["internal"],
                              local_did=env["me"].did)
         env2 = _envelope(env["peer"].did, env["me"].did)
         env2["items"][0]["proof"] = {"mode": "text", "pii_masked": 0,
                                      "pii_types": [], "reversible": True,
                                      "risk_level": "medium"}
-        assert ingress.review(env2)["count"] == 1
+        with pytest.raises(IngressRejected) as exc:
+            ingress.review(env2)
+        assert "原文" in str(exc.value)
 
     def test_rejects_critical_risk(self, env):
         ingress = IngressPort(env["vault"], env["internal"],

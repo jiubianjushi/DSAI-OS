@@ -171,6 +171,16 @@ td.mut{color:var(--fg-2); font-size:12px}
 }
 .banner b{color:var(--warn)}
 
+/* ---------- 交易（T3） ---------- */
+.tr-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}
+.tr-lab{font-size:12px;color:var(--fg-2);display:flex;flex-direction:column;gap:4px}
+.tr-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.tr-find{margin:10px 0 0;padding:10px 12px;border-radius:8px;border:1px solid var(--line);
+  background:var(--bg-3);font-size:12.5px;line-height:1.65}
+.tr-find.bad{border-color:rgba(242,85,90,.45)}
+.tr-find ol, .tr-find ul{margin:4px 0 0 18px;padding:0}
+.tr-find li{margin:3px 0}
+
 /* ---- 状态卡片 ---- */
 .cards{display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:14px}
 .card{background:var(--bg-2); border:1px solid var(--line); border-radius:var(--radius); padding:14px 16px}
@@ -359,6 +369,8 @@ HTML = r"""<!doctype html>
   <div class="nav-i" data-view="audit"><span class="ico">=</span>审计足迹</div>
   <div class="nav-i" data-view="sync"><span class="ico">⇅</span>同步</div>
   <div class="nav-i" data-view="doctor"><span class="ico">✚</span>诊断</div>
+  <div class="nav-g">交易</div>
+  <div class="nav-i" data-view="trade"><span class="ico">⇌</span>交易</div>
   <div class="nav-g">系统</div>
   <div class="nav-i" data-view="profiles"><span class="ico">◑</span>档案</div>
   <div class="nav-i" data-view="archive"><span class="ico">⤓</span>网页归档</div>
@@ -642,6 +654,164 @@ HTML = r"""<!doctype html>
     </div>
   </section>
 
+  <section id="view-trade" hidden>
+    <div class="banner"><span>⇌</span><div>交易的是<b>一次可撤销、有上限、带披露规格的取用权</b>，不是数据本身，也没有价格与货币。
+      <b>签发授权凭证只在终端做</b>；这里只做挂牌、受理与<b>撤销</b>（撤销是收紧方向，签发是放宽）。
+      披露报告与摘要可见，<b>视图内容不会出现在这里</b>。</div></div>
+    <div class="headline"><h2>交易</h2><span class="sub" id="trade-sub"></span>
+      <span style="margin-left:auto"><button class="btn" id="trade-refresh">刷新</button></span>
+    </div>
+    <div id="tr-action-out"></div>
+
+    <div class="panel">
+      <div class="panel-h" id="tr-tradable-h">可授权条目</div>
+      <div id="tr-tradable"></div>
+    </div>
+    <div class="panel" style="margin-top:12px">
+      <div class="panel-h" id="tr-blocked-h">暂不可挂牌（列出具体原因）</div>
+      <div id="tr-blocked"></div>
+    </div>
+
+    <div class="panel" id="tr-offer-panel" style="margin-top:12px">
+      <div class="panel-h">挂牌 · 设置授权条件（无价格、无金额、无「最优」）</div>
+      <div style="padding:12px 14px">
+        <div class="tr-grid">
+          <label class="tr-lab">条目
+            <select id="tr-ref" class="ix-sel"></select>
+          </label>
+          <label class="tr-lab">用途
+            <select id="tr-purpose" class="ix-sel">
+              <option value="analysis">analysis · 分析</option>
+              <option value="modeling">modeling · 建模</option>
+              <option value="training">training · 训练</option>
+            </select>
+          </label>
+          <label class="tr-lab">条款（非货币）
+            <select id="tr-terms" class="ix-sel">
+              <option value="none">none · 无附加条款</option>
+              <option value="attribution">attribution · 署名</option>
+              <option value="reciprocal">reciprocal · 互惠</option>
+              <option value="grant">grant · 授权回馈</option>
+            </select>
+          </label>
+          <label class="tr-lab">期限（小时，留空=不限）
+            <input id="tr-ttl" class="ix-input" inputmode="numeric" placeholder="例如 72">
+          </label>
+          <label class="tr-lab">次数上限（留空=不限）
+            <input id="tr-limit" class="ix-input" inputmode="numeric" placeholder="例如 5">
+          </label>
+          <label class="tr-lab">披露规格
+            <select id="tr-vkind" class="ix-sel">
+              <option value="">不指定（仅非 sensitive）</option>
+              <option value="aggregate">aggregate · 聚合结果</option>
+              <option value="model_update">model_update · 模型更新</option>
+            </select>
+          </label>
+          <label class="tr-lab">最小分组（aggregate 用，≥20）
+            <input id="tr-ming" class="ix-input" inputmode="numeric" value="20">
+          </label>
+          <label class="tr-lab">DP epsilon（≤1.0）
+            <input id="tr-eps" class="ix-input" inputmode="decimal" value="1.0">
+          </label>
+        </div>
+        <div class="hint" style="margin-top:8px">
+          sensitive 只能 aggregate / model_update，且须设期限（≤720h）与次数（≤10）；critical 连授权都不做。
+          界面只提交规格（kind / 阈值 / DP），不提交也不展示视图内容。
+        </div>
+        <div class="tr-row" style="margin-top:10px">
+          <button class="btn" id="tr-review-btn">先看合规</button>
+          <button class="btn" id="tr-offer-btn">挂牌</button>
+          <span class="hint" id="tr-offer-msg"></span>
+        </div>
+        <div id="tr-review-out"></div>
+      </div>
+    </div>
+
+    <div class="panel" style="margin-top:12px">
+      <div class="panel-h" id="tr-listings-h">我的挂牌</div>
+      <div id="tr-listings"></div>
+    </div>
+
+    <div class="panel" style="margin-top:12px">
+      <div class="panel-h">登记需求（受权方 · 无价格）</div>
+      <div style="padding:12px 14px">
+        <div class="tr-grid">
+          <label class="tr-lab">受权方 DID
+            <input id="tr-d-to" class="ix-input" placeholder="did:dsai:…" spellcheck="false">
+          </label>
+          <label class="tr-lab">用途
+            <select id="tr-d-purpose" class="ix-sel">
+              <option value="analysis">analysis</option>
+              <option value="modeling">modeling</option>
+              <option value="training">training</option>
+            </select>
+          </label>
+          <label class="tr-lab">定向挂牌（可选）
+            <select id="tr-d-listing" class="ix-sel"></select>
+          </label>
+          <label class="tr-lab">期限（小时）
+            <input id="tr-d-ttl" class="ix-input" inputmode="numeric" placeholder="留空=不限">
+          </label>
+          <label class="tr-lab">次数
+            <input id="tr-d-uses" class="ix-input" inputmode="numeric" placeholder="留空=不限">
+          </label>
+          <label class="tr-lab">期望披露规格（可选）
+            <select id="tr-d-vkind" class="ix-sel">
+              <option value="">未指定</option>
+              <option value="aggregate">aggregate</option>
+              <option value="model_update">model_update</option>
+            </select>
+          </label>
+        </div>
+        <div class="tr-row" style="margin-top:8px">
+          <label class="askopt"><input type="checkbox" id="tr-d-attr"> 接受署名条款</label>
+          <label class="askopt"><input type="checkbox" id="tr-d-recip"> 接受互惠条款</label>
+          <button class="btn" id="tr-demand-btn">登记需求</button>
+          <span class="hint" id="tr-demand-msg"></span>
+        </div>
+        <div class="hint" style="margin-top:6px">sensitive 挂牌的需求必须选披露规格（aggregate / model_update），否则不相容。</div>
+      </div>
+    </div>
+
+    <div class="panel" style="margin-top:12px">
+      <div class="panel-h" id="tr-demands-h">收到的需求</div>
+      <div id="tr-demands"></div>
+    </div>
+
+    <div class="panel" style="margin-top:12px">
+      <div class="panel-h" id="tr-matches-h">条件相容匹配</div>
+      <div id="tr-matches"></div>
+    </div>
+
+    <div class="panel" style="margin-top:12px">
+      <div class="panel-h" id="tr-deals-h">成交记录</div>
+      <div class="tr-row" style="padding:10px 14px 0">
+        <input id="tr-deal-kw" class="ix-input" style="flex:1;min-width:180px"
+               placeholder="过滤：条目 ref / 成交 ID / 凭证 ID" spellcheck="false">
+        <select id="tr-deal-party" class="ix-sel"><option value="">全部对手方</option></select>
+        <select id="tr-deal-time" class="ix-sel">
+          <option value="">全部时间</option>
+          <option value="7">最近 7 天</option>
+          <option value="30">最近 30 天</option>
+        </select>
+      </div>
+      <div id="tr-deals"></div>
+    </div>
+
+    <div class="panel" style="margin-top:12px">
+      <div class="panel-h" id="tr-caps-h">授权凭证</div>
+      <div class="hint" id="tr-caps-note" style="padding:10px 14px 0">
+        签发授权凭证只在终端做；界面只可撤销（撤销是收紧方向），没有签发按钮。
+      </div>
+      <div id="tr-caps"></div>
+    </div>
+
+    <div class="panel" style="margin-top:12px">
+      <div class="panel-h" id="tr-ledger-h">授权台账时间线</div>
+      <div id="tr-ledger"></div>
+    </div>
+  </section>
+
   <section id="view-settings" hidden>
     <div class="headline"><h2>设置</h2><span class="sub" id="set-sub"></span></div>
     <div id="set-groups"></div>
@@ -692,7 +862,7 @@ const state = {
 };
 const VIEWS = ['overview','browse','timeline','ask','status','entities',
                'caps','egress','audit','sync','doctor','sessions','voice',
-               'profiles','archive','interconnect','settings'];
+               'profiles','archive','interconnect','trade','settings'];
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => {
@@ -2926,6 +3096,673 @@ function ixRenderPorts(d) {
   });
 }
 
+/* ---------- 交易（T3）：界面只撤销不签发，不展示视图内容 ---------- */
+
+let tradeData = null;
+
+function trNumVal(sel) {
+  const raw = ($(sel).value || '').trim();
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isInteger(n) ? n : NaN;
+}
+
+function trViewSpec(kindSel, mingSel, epsSel) {
+  const kind = $(kindSel).value;
+  if (!kind) return null;
+  const spec = { kind: kind };
+  const mgRaw = ($(mingSel).value || '').trim();
+  if (mgRaw) {
+    const mg = Number(mgRaw);
+    if (Number.isInteger(mg) && mg > 0) spec.min_group = mg;
+  }
+  const epsRaw = ($(epsSel).value || '').trim();
+  if (epsRaw) {
+    const eps = Number(epsRaw);
+    if (Number.isFinite(eps) && eps > 0) spec.dp = { enabled: true, epsilon: eps };
+  }
+  return spec;
+}
+
+function tradeResultBox(title, res) {
+  const passed = !!res.passed;
+  const box = el('div', 'tr-find' + (passed ? '' : ' bad'));
+  const head = el('div', null, (passed ? '✓ ' : '✗ ') + title);
+  head.style.fontWeight = '600';
+  box.appendChild(head);
+  const blocks = res.blocks || [];
+  if (blocks.length) {
+    box.appendChild(el('div', 'hint', '拦截原因（blocks）'));
+    const ol = el('ol');
+    blocks.forEach((b) => ol.appendChild(el('li', null, b)));
+    box.appendChild(ol);
+  }
+  const findings = res.findings || [];
+  if (findings.length) {
+    box.appendChild(el('div', 'hint', '审查发现（findings）'));
+    const ul = el('ul');
+    findings.forEach((f) => ul.appendChild(el('li', null, f)));
+    box.appendChild(ul);
+  }
+  (res.warnings || []).forEach((w) => box.appendChild(el('div', 'warn', '⚠️ ' + w)));
+  return box;
+}
+
+function tradeErrBox(e, title) {
+  const det = (e && e.details) || {};
+  const box = tradeResultBox(
+    (title || '操作失败') + '：' + ((e && e.message) || String(e))
+      + (e && e.code ? ' [' + e.code + ']' : ''),
+    { passed: false, blocks: det.blocks || [], findings: det.findings || [],
+      warnings: det.warnings || [] });
+  if (e && e.hint) box.appendChild(el('div', 'hint', e.hint));
+  return box;
+}
+
+function tradeShowError(e, title) {
+  const box = $('#tr-action-out');
+  if (!box) return;
+  box.replaceChildren(tradeErrBox(e, title));
+}
+
+function tradeFormPayload() {
+  const ref = $('#tr-ref').value;
+  if (!ref) throw new Error('先选一条可挂牌条目');
+  const ttl = trNumVal('#tr-ttl');
+  const limit = trNumVal('#tr-limit');
+  if (Number.isNaN(ttl) || Number.isNaN(limit)) {
+    throw new Error('期限与次数须为整数（留空=不限）');
+  }
+  const payload = {
+    ref: ref,
+    purpose: $('#tr-purpose').value,
+    terms: $('#tr-terms').value,
+  };
+  if (ttl !== null) payload.ttl = ttl;
+  if (limit !== null) payload.limit = limit;
+  const view = trViewSpec('#tr-vkind', '#tr-ming', '#tr-eps');
+  if (view) payload.view = view;
+  return payload;
+}
+
+async function tradeReview(refArg) {
+  const out = $('#tr-review-out');
+  const action = $('#tr-action-out');
+  if (action) action.replaceChildren();
+  let payload;
+  try {
+    if (refArg) $('#tr-ref').value = refArg;
+    payload = tradeFormPayload();
+  } catch (e) {
+    out.replaceChildren(el('div', 'warn', e.message));
+    return;
+  }
+  out.replaceChildren(el('div', 'hint', '合规审查中…'));
+  try {
+    const r = await apiWrite('/api/write/trade/review', payload);
+    out.replaceChildren(tradeResultBox(
+      r.passed ? '合规审查通过（可以挂牌）' : '合规审查拦截（不能挂牌）', r));
+  } catch (e) {
+    out.replaceChildren(tradeErrBox(e, '合规审查请求失败'));
+  }
+}
+
+async function tradeOffer() {
+  const out = $('#tr-review-out');
+  const msg = $('#tr-offer-msg');
+  const action = $('#tr-action-out');
+  if (action) action.replaceChildren();
+  let payload;
+  try {
+    payload = tradeFormPayload();
+  } catch (e) {
+    out.replaceChildren(el('div', 'warn', e.message));
+    return;
+  }
+  msg.textContent = '提交中…';
+  try {
+    const r = await apiWrite('/api/write/trade/offer', payload);
+    msg.textContent = '已挂牌：' + String(r.offer_id || '').slice(0, 22) + '…';
+    out.replaceChildren(tradeResultBox('挂牌成功（' + r.offer_id + '）', r.review || {}));
+    toast('已挂牌 ' + String(r.offer_id || '').slice(0, 12) + '…');
+    await loadTrade();
+  } catch (e) {
+    msg.textContent = '被拦截：' + e.message;
+    // 合规拦下：只显示具体 blocks / findings，不提供覆盖拦截的逃生按钮
+    out.replaceChildren(tradeErrBox(e, '挂牌被拦截'));
+    if (e.code === 'E_TRADE_BLOCKED') {
+      if (action) action.replaceChildren(tradeErrBox(e, '挂牌被拦截'));
+    }
+    toast(e.message);
+  }
+}
+
+async function withdrawListing(lid) {
+  const ok = await askConfirm(
+    '撤回挂牌',
+    `撤回挂牌 ${String(lid).slice(0, 20)}… 后不再接受需求；已成交的授权凭证不受影响。`,
+    '撤回');
+  if (!ok) return;
+  try {
+    await apiWrite('/api/write/trade/withdraw', { listing_id: lid });
+    toast('已撤回 ' + String(lid).slice(0, 12) + '…');
+    await loadTrade();
+  } catch (e) {
+    toast(e.message);
+    tradeShowError(e, '撤回挂牌失败');
+  }
+}
+
+async function tradeDemand() {
+  const msg = $('#tr-demand-msg');
+  const action = $('#tr-action-out');
+  if (action) action.replaceChildren();
+  const to = ($('#tr-d-to').value || '').trim();
+  if (!to) { msg.textContent = '请填写受权方 DID'; return; }
+  const payload = {
+    to: to,
+    purpose: $('#tr-d-purpose').value,
+    accepts: {
+      attribution: $('#tr-d-attr').checked,
+      reciprocal: $('#tr-d-recip').checked,
+    },
+  };
+  const lid = $('#tr-d-listing').value;
+  if (lid) payload.listing_id = lid;
+  const ttl = trNumVal('#tr-d-ttl');
+  const uses = trNumVal('#tr-d-uses');
+  if (Number.isNaN(ttl) || Number.isNaN(uses)) {
+    msg.textContent = '期限与次数须为正整数（留空=不限）';
+    return;
+  }
+  if (ttl !== null) payload.ttl = ttl;
+  if (uses !== null) payload.uses = uses;
+  const vk = $('#tr-d-vkind').value;
+  if (vk) {
+    const v = { kind: vk };
+    if (vk === 'aggregate') v.min_group = 20;
+    v.dp = { enabled: true, epsilon: 1.0 };
+    payload.view = v;
+  }
+  msg.textContent = '登记中…';
+  try {
+    const r = await apiWrite('/api/write/trade/demand', payload);
+    msg.textContent = '已登记需求：' + String(r.demand_id || '').slice(0, 22) + '…';
+    toast('需求已登记（无价格）');
+    await loadTrade();
+  } catch (e) {
+    msg.textContent = '登记失败：' + e.message;
+    toast(e.message);
+    tradeShowError(e, '登记需求失败');
+  }
+}
+
+async function acceptDeal(lid, oid) {
+  const action = $('#tr-action-out');
+  if (action) action.replaceChildren();
+  const order = ((tradeData && tradeData.demands) || [])
+    .find((x) => x.order_id === oid);
+  const ok = await askConfirm(
+    '受理需求并授权',
+    `受理需求 ${String(oid).slice(0, 20)}… 会对挂牌 ${String(lid).slice(0, 20)}… `
+    + '签发授权凭证并记录成交。签发是放宽方向；确认后凭证立即生效（之后可在下方撤销）。',
+    '受理并授权');
+  if (!ok) return;
+  const payload = { listing_id: lid, demand_id: oid, confirm: true };
+  if (order) {
+    if (order.ttl_hours !== null && order.ttl_hours !== undefined) payload.ttl = order.ttl_hours;
+    if (order.uses !== null && order.uses !== undefined) payload.limit = order.uses;
+  }
+  try {
+    const r = await apiWrite('/api/write/trade/accept', payload);
+    toast('已成交：凭证 ' + String(r.cap_id || '').slice(0, 12) + '…');
+    await loadTrade();
+  } catch (e) {
+    toast(e.message);
+    tradeShowError(e, '受理并授权失败');
+  }
+}
+
+async function revokeTradeCap(capId) {
+  const sid = String(capId).slice(0, 8);
+  const ok = await askConfirm(
+    '撤销授权凭证',
+    `撤销凭证 ${sid}… 后，下一次使用（交付 / 校验 / 出站）会被直接拒绝。这只会收紧权限，不会放宽。`,
+    '撤销', sid);
+  if (!ok) return;
+  const action = $('#tr-action-out');
+  if (action) action.replaceChildren();
+  try {
+    await apiWrite('/api/write/trade/cap/revoke', { cap_id: capId, confirm_id: sid });
+    toast('已撤销 ' + sid + '…');
+    await loadTrade();
+  } catch (e) {
+    toast(e.message);
+    tradeShowError(e, '撤销授权凭证失败');
+  }
+}
+
+function renderTradeTradable(d) {
+  const box = $('#tr-tradable');
+  const items = d.tradable_items || [];
+  $('#tr-tradable-h').textContent = `可授权条目（${items.length}）· 预检结论 + 价值档`;
+  const sel = $('#tr-ref');
+  const prev = sel.value;
+  sel.innerHTML = '';
+  if (!items.length) {
+    const opt = el('option', null, '（暂无可挂牌条目）');
+    opt.value = '';
+    sel.appendChild(opt);
+  } else {
+    items.forEach((it) => {
+      const opt = el('option', null,
+        `${it.name || String(it.ref).slice(0, 10)} · ${it.classification || '?'}`
+        + ` · ${it.value_label || it.value_band || '价值档 —'}`);
+      opt.value = it.ref;
+      sel.appendChild(opt);
+    });
+    if (Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+  }
+  box.innerHTML = '';
+  if (!items.length) {
+    box.appendChild(el('div', 'empty', '没有预检通过、可挂牌的条目（never 条目需先在目录里改档，或先入库新条目）'));
+    return;
+  }
+  const t = el('table');
+  const head = el('tr');
+  ['条目', '分类', '出站', '价值档', '预检', ''].forEach((x) => head.appendChild(el('th', null, x)));
+  const thead = el('thead'); thead.appendChild(head); t.appendChild(thead);
+  const tb = el('tbody');
+  items.forEach((it) => {
+    const tr = el('tr');
+    const nm = el('td', 'name', it.name || String(it.ref).slice(0, 12));
+    nm.title = `${it.ref} · ${it.path || '/'}`;
+    tr.appendChild(nm);
+    const c = el('td');
+    c.appendChild(el('span', 'chip' + (it.classification === 'sensitive' ? ' pii' : ''),
+      it.classification || '—'));
+    tr.appendChild(c);
+    const eg = el('td');
+    eg.appendChild(el('span', 'chip' + (it.egress_policy === 'never' ? ' never' : ''),
+      it.egress_policy || 'gated'));
+    tr.appendChild(eg);
+    const vb = el('td', 'mut', it.value_label || it.value_band || '—');
+    if (it.value_score !== null && it.value_score !== undefined) vb.title = 'value_score=' + it.value_score;
+    tr.appendChild(vb);
+    tr.appendChild(el('td', 'mut', '可挂牌 ✓'));
+    const act = el('td');
+    const b1 = el('button', 'btn', '看合规');
+    b1.style.cssText = 'padding:3px 9px;font-size:11.5px;margin-right:6px';
+    b1.onclick = (e) => { e.stopPropagation(); tradeReview(it.ref); };
+    const b2 = el('button', 'btn', '选它挂牌');
+    b2.style.cssText = 'padding:3px 9px;font-size:11.5px';
+    b2.onclick = (e) => {
+      e.stopPropagation();
+      $('#tr-ref').value = it.ref;
+      $('#tr-offer-panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      toast('已选中：' + (it.name || String(it.ref).slice(0, 10)));
+    };
+    act.appendChild(b1); act.appendChild(b2);
+    tr.appendChild(act);
+    tb.appendChild(tr);
+  });
+  t.appendChild(tb); box.appendChild(t);
+}
+
+function renderTradeBlocked(d) {
+  const box = $('#tr-blocked');
+  const items = d.blocked_items || [];
+  $('#tr-blocked-h').textContent = `暂不可挂牌（${items.length}）· 列出具体原因`;
+  box.innerHTML = '';
+  if (!items.length) {
+    box.appendChild(el('div', 'empty', '没有被拦下的条目'));
+    return;
+  }
+  items.forEach((it) => {
+    const r = el('div');
+    r.style.cssText = 'padding:10px 14px;border-bottom:1px solid var(--line)';
+    const top = el('div', 'tr-row');
+    const nm = el('span', null, it.name || String(it.ref).slice(0, 12));
+    nm.style.fontWeight = '550';
+    top.appendChild(nm);
+    top.appendChild(el('span', 'chip' + (it.egress_policy === 'never' ? ' never' : ''),
+      `出站 ${it.egress_policy || 'gated'}`));
+    if (it.classification) top.appendChild(el('span', 'chip', it.classification));
+    const path = el('span', 'hint', `${it.path || '/'} · ${String(it.ref).slice(0, 18)}…`);
+    path.title = it.ref;
+    top.appendChild(path);
+    r.appendChild(top);
+    (it.blocks || []).forEach((b) => r.appendChild(el('div', 'warn', '✗ ' + b)));
+    box.appendChild(r);
+  });
+}
+
+function renderTradeForms(d) {
+  const sel = $('#tr-d-listing');
+  const prev = sel.value;
+  sel.innerHTML = '';
+  const o0 = el('option', null, '不指定（按相容条件匹配）');
+  o0.value = '';
+  sel.appendChild(o0);
+  (d.listings || []).filter((l) => l.status === 'open').forEach((l) => {
+    const opt = el('option', null,
+      `${String(l.listing_id).slice(0, 16)} · ${l.classification} · ${l.purpose || '—'}`);
+    opt.value = l.listing_id;
+    sel.appendChild(opt);
+  });
+  if (Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+}
+
+function renderTradeListings(d) {
+  const box = $('#tr-listings');
+  const ls = d.listings || [];
+  $('#tr-listings-h').textContent = `我的挂牌（${ls.length}）· 条件设置（无价格）`;
+  box.innerHTML = '';
+  if (!ls.length) { box.appendChild(el('div', 'empty', '还没有挂牌')); return; }
+  ls.forEach((l) => {
+    const r = el('div');
+    r.style.cssText = 'padding:10px 14px;border-bottom:1px solid var(--line)';
+    const top = el('div', 'tr-row');
+    const id = el('span', null, String(l.listing_id));
+    id.style.cssText = 'font-weight:600;font-family:ui-monospace,Consolas,monospace;font-size:12.5px';
+    top.appendChild(id);
+    const stCls = l.status === 'open' ? ' open'
+      : (l.status === 'withdrawn' || l.status === 'closed' ? ' never' : ' pii');
+    top.appendChild(el('span', 'chip' + stCls, l.status || '—'));
+    top.appendChild(el('span', 'chip', '分类 ' + (l.classification || '—')));
+    top.appendChild(el('span', 'chip', '条款 ' + ((l.terms || {}).basis || 'none')));
+    top.appendChild(el('span', 'hint', `用途 ${l.purpose || '—'}`));
+    if (l.status === 'open' || l.status === 'matched') {
+      const b = el('button', 'btn', '撤回');
+      b.style.cssText = 'padding:3px 9px;font-size:11.5px;margin-left:auto';
+      b.onclick = () => withdrawListing(l.listing_id);
+      top.appendChild(b);
+    }
+    r.appendChild(top);
+
+    const con = l.constraints || {};
+    const meta = el('div', 'hint', `约束：期限 ≤ ${con.max_ttl_hours ?? '不限'}h · `
+      + `次数 ≤ ${con.max_uses ?? '不限'} · 条目 ${String(l.data_ref || '').slice(0, 14)}…`);
+    meta.title = l.data_ref || '';
+    r.appendChild(meta);
+    const rep = l.disclosure_report || {};
+    const dp = rep.dp || {};
+    const dpText = dp.required ? `必开（ε ≤ ${dp.epsilon_max ?? 1.0}）` : '未强制';
+    r.appendChild(el('div', 'hint',
+      `披露报告：kinds ${(rep.kinds || []).join(' / ') || '—'}`
+      + ` · min_group ${rep.min_group ?? '—'} · DP ${dpText}`));
+    box.appendChild(r);
+  });
+}
+
+function renderTradeDemands(d) {
+  const box = $('#tr-demands');
+  const orders = d.demands || [];
+  const matches = d.matches || [];
+  $('#tr-demands-h').textContent = `收到的需求（${orders.length}）· 无价格、无金额`;
+  box.innerHTML = '';
+  if (!orders.length) { box.appendChild(el('div', 'empty', '还没有收到需求')); return; }
+  orders.forEach((o) => {
+    const r = el('div', 'ix-pick');
+    r.style.flexWrap = 'wrap';
+    const nm = el('span', 'nm', String(o.order_id || '').slice(0, 18) + '…');
+    nm.title = o.order_id || '';
+    nm.style.fontFamily = 'ui-monospace,Consolas,monospace';
+    r.appendChild(nm);
+    const stCls = o.status === 'open' ? ' open'
+      : (o.status === 'withdrawn' || o.status === 'closed' ? ' never' : ' pii');
+    r.appendChild(el('span', 'chip' + stCls, o.status || '—'));
+    const buyer = el('span', 'meta', '受权方 ' + String(o.buyer_did || '').slice(0, 20) + '…');
+    buyer.title = o.buyer_did || '';
+    r.appendChild(buyer);
+    r.appendChild(el('span', 'chip', '用途 ' + (o.purpose || '—')));
+    r.appendChild(el('span', 'meta', `期限 ${o.ttl_hours ?? '不限'}h · 次数 ${o.uses ?? '不限'}`));
+    r.appendChild(el('span', 'meta', '期望视图 ' + (o.wanted_view_kind || '未指定')
+      + (o.wanted_view_digest
+        ? ' · ' + String(o.wanted_view_digest).replace('sha256:', '').slice(0, 10) + '…' : '')));
+    const acc = o.accepts || {};
+    const obligations = [];
+    if (acc.attribution) obligations.push('署名');
+    if (acc.reciprocal) obligations.push('互惠');
+    r.appendChild(el('span', 'meta', '接受义务 ' + (obligations.length ? obligations.join(' / ') : '无')));
+    if (o.listing_id) r.appendChild(el('span', 'meta', '定向挂牌 ' + String(o.listing_id).slice(0, 16) + '…'));
+    if (o.status === 'open' && matches.some((m) => m.order_id === o.order_id)) {
+      r.appendChild(el('span', 'chip open', '有相容挂牌'));
+    }
+    box.appendChild(r);
+  });
+}
+
+function renderTradeMatches(d) {
+  const box = $('#tr-matches');
+  const ms = d.matches || [];
+  $('#tr-matches-h').textContent = `条件相容匹配（${ms.length}）· 不排序、无价格`;
+  box.innerHTML = '';
+  if (!ms.length) {
+    box.appendChild(el('div', 'empty',
+      '暂无相容匹配：用途 / 期限 / 次数 / 披露规格 / 义务 / 领域须全部相容'));
+    return;
+  }
+  ms.forEach((m) => {
+    const r = el('div', 'ix-pick');
+    r.style.flexWrap = 'wrap';
+    const nm = el('span', 'nm',
+      `${String(m.listing_id).slice(0, 16)}… ↔ ${String(m.order_id).slice(0, 16)}…`);
+    nm.title = `${m.listing_id} ↔ ${m.order_id}`;
+    nm.style.fontFamily = 'ui-monospace,Consolas,monospace';
+    r.appendChild(nm);
+    const ref = el('span', 'meta', '条目 ' + String(m.data_ref || '').slice(0, 12) + '…');
+    ref.title = m.data_ref || '';
+    r.appendChild(ref);
+    const by = el('span', 'meta', '受权方 ' + String(m.buyer_did || '').slice(0, 16) + '…');
+    by.title = m.buyer_did || '';
+    r.appendChild(by);
+    r.appendChild(el('span', 'meta', '用途 ' + (m.purpose || '—')));
+    r.appendChild(el('span', 'meta', '条款 ' + ((m.terms || {}).basis || 'none')));
+    const b = el('button', 'btn', '受理并授权');
+    b.style.cssText = 'padding:3px 9px;font-size:11.5px;margin-left:auto';
+    b.onclick = () => acceptDeal(m.listing_id, m.order_id);
+    r.appendChild(b);
+    box.appendChild(r);
+  });
+}
+
+function renderTradeDeals() {
+  const box = $('#tr-deals');
+  const d = tradeData || {};
+  const deals = d.deals || [];
+  $('#tr-deals-h').textContent = `成交记录（${deals.length}）· 按条目 / 对手方 / 时间可查`;
+  const partySel = $('#tr-deal-party');
+  const prev = partySel.value;
+  const parties = new Set();
+  deals.forEach((x) => {
+    if (x.buyer_did) parties.add(x.buyer_did);
+    if (x.seller_did) parties.add(x.seller_did);
+  });
+  partySel.innerHTML = '';
+  const all = el('option', null, '全部对手方');
+  all.value = '';
+  partySel.appendChild(all);
+  Array.from(parties).sort().forEach((p) => {
+    const o = el('option', null, p.length > 26 ? p.slice(0, 26) + '…' : p);
+    o.value = p;
+    o.title = p;
+    partySel.appendChild(o);
+  });
+  if (Array.from(partySel.options).some((o) => o.value === prev)) partySel.value = prev;
+
+  const kw = ($('#tr-deal-kw').value || '').trim().toLowerCase();
+  const party = partySel.value;
+  const days = Number($('#tr-deal-time').value || 0);
+  const cutoff = days > 0 ? (Date.now() - days * 86400000) : null;
+  const list = deals.filter((x) => {
+    if (party && x.buyer_did !== party && x.seller_did !== party) return false;
+    if (cutoff !== null) {
+      const ts = Date.parse(x.recorded_at || '');
+      if (!Number.isFinite(ts) || ts < cutoff) return false;
+    }
+    if (kw) {
+      const hay = [x.deal_id, x.listing_id, x.order_id, x.credential_id,
+                   x.data_ref, x.buyer_did, x.seller_did, x.purpose, x.view_digest]
+        .filter(Boolean).join(' ').toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+  box.innerHTML = '';
+  if (!deals.length) { box.appendChild(el('div', 'empty', '暂无成交记录')); return; }
+  if (!list.length) { box.appendChild(el('div', 'empty', '没有符合筛选条件的成交记录')); return; }
+  const t = el('table');
+  const head = el('tr');
+  ['时间', '成交 ID', '条目', '受权方', '凭证', '用途', '条款', '视图摘要']
+    .forEach((x) => head.appendChild(el('th', null, x)));
+  const thead = el('thead'); thead.appendChild(head); t.appendChild(thead);
+  const tb = el('tbody');
+  list.slice().reverse().forEach((x) => {
+    const tr = el('tr');
+    tr.appendChild(el('td', 'mut', String(x.recorded_at || '').slice(0, 19).replace('T', ' ')));
+    const did = el('td', 'mut', String(x.deal_id || '').slice(0, 14) + '…');
+    did.title = x.deal_id || '';
+    tr.appendChild(did);
+    const ref = el('td', 'mut', String(x.data_ref || '').slice(0, 12) + '…');
+    ref.title = x.data_ref || '';
+    tr.appendChild(ref);
+    const by = el('td', 'mut', String(x.buyer_did || '').slice(0, 18) + (x.buyer_did ? '…' : ''));
+    by.title = x.buyer_did || '';
+    tr.appendChild(by);
+    const cap = el('td', 'mut', x.credential_id ? String(x.credential_id).slice(0, 14) + '…' : '—');
+    cap.title = x.credential_id || '';
+    tr.appendChild(cap);
+    tr.appendChild(el('td', 'mut', x.purpose || '—'));
+    tr.appendChild(el('td', 'mut', ((x.terms || {}).basis) || 'none'));
+    const vd = el('td', 'mut', x.view_digest
+      ? String(x.view_digest).replace('sha256:', '').slice(0, 12) + '…' : '—');
+    vd.title = x.view_digest || '';
+    tr.appendChild(vd);
+    tb.appendChild(tr);
+  });
+  t.appendChild(tb);
+  box.appendChild(t);
+}
+
+function renderTradeCaps(d) {
+  const box = $('#tr-caps');
+  const caps = d.credentials || [];
+  $('#tr-caps-h').textContent = `授权凭证（${caps.length}）· 剩余次数 / 到期 / 撤销`;
+  box.innerHTML = '';
+  if (!caps.length) {
+    box.appendChild(el('div', 'empty', '还没有授权凭证：成交或在终端签发后出现在这里'));
+    return;
+  }
+  caps.forEach((c) => {
+    const r = el('div', 'ix-pick');
+    r.style.flexWrap = 'wrap';
+    const nm = el('span', 'nm', String(c.cap_id).slice(0, 16) + '…');
+    nm.title = c.cap_id;
+    nm.style.fontFamily = 'ui-monospace,Consolas,monospace';
+    r.appendChild(nm);
+    const st = c.revoked ? '已撤销' : (c.expired ? '已过期' : (c.active ? '有效' : '—'));
+    const stCls = c.revoked ? ' never' : (c.active ? ' open' : '');
+    r.appendChild(el('span', 'chip' + stCls, st));
+    r.appendChild(el('span', 'chip', c.purpose || '—'));
+    const rem = (c.remaining === null || c.remaining === undefined) ? '不限' : c.remaining;
+    r.appendChild(el('span', 'meta',
+      `已用 ${c.delivered ?? 0} / 上限 ${c.limit ?? '不限'} · 剩余 ${rem}`));
+    r.appendChild(el('span', 'meta',
+      '到期 ' + (c.exp ? String(c.exp).slice(0, 19).replace('T', ' ') : '不限时')));
+    r.appendChild(el('span', 'meta',
+      '视图 ' + (c.view_kind || '—') + ' · '
+      + (c.view_digest ? String(c.view_digest).replace('sha256:', '').slice(0, 10) + '…' : '—')));
+    if (c.refusals) r.appendChild(el('span', 'chip pii', '拒绝 ' + c.refusals));
+    const aud = el('span', 'meta', '受权方 ' + String(c.aud || '').slice(0, 18) + '…');
+    aud.title = c.aud || '';
+    r.appendChild(aud);
+    if (c.active) {
+      const b = el('button', 'btn', '撤销');
+      b.style.cssText = 'padding:3px 9px;font-size:11.5px';
+      b.onclick = () => revokeTradeCap(c.cap_id);
+      r.appendChild(b);
+    }
+    box.appendChild(r);
+  });
+}
+
+const TR_EVENT_LABEL = { issued: '签发', delivered: '交付', refused: '拒绝', revoked: '撤销' };
+
+function renderTradeLedger(d) {
+  const box = $('#tr-ledger');
+  const rows = (d.ledger || []).slice().reverse();
+  $('#tr-ledger-h').textContent = `授权台账时间线（${rows.length}）· issued / delivered / refused / revoked`;
+  box.innerHTML = '';
+  if (!rows.length) { box.appendChild(el('div', 'empty', '暂无台账事件')); return; }
+  const tl = el('div', 'tl');
+  tl.style.cssText = 'padding:10px 14px';
+  rows.forEach((ev) => {
+    const kind = ev.event || '';
+    const item = el('div', 'ev');
+    const line = el('div', 't');
+    const cls = (kind === 'revoked' || kind === 'refused') ? ' never'
+      : (kind === 'issued' ? ' open' : '');
+    line.appendChild(el('span', 'chip' + cls, TR_EVENT_LABEL[kind] || kind || '—'));
+    line.appendChild(document.createTextNode(' ' + String(ev.id || '').slice(0, 16) + '…'));
+    item.appendChild(line);
+    const parts = [];
+    if (ev.purpose) parts.push('用途 ' + ev.purpose);
+    if (ev.view_kind) parts.push('视图 ' + ev.view_kind);
+    if (ev.view_digest) parts.push('摘要 ' + String(ev.view_digest).replace('sha256:', '').slice(0, 12) + '…');
+    if (ev.terms) parts.push('条款 ' + ((ev.terms || {}).basis || '—'));
+    if (ev.reason) parts.push('原因 ' + ev.reason);
+    if (ev.seq !== undefined) parts.push('第 ' + ev.seq + ' 次');
+    if (ev.remaining !== undefined) parts.push('剩余 ' + (ev.remaining === null ? '不限' : ev.remaining));
+    const at = ev.at || ev.issued_at || ev.delivered_at || ev.revoked_at || '';
+    parts.push('时间 ' + String(at).slice(0, 19).replace('T', ' '));
+    item.appendChild(el('div', 's', parts.join(' · ')));
+    tl.appendChild(item);
+  });
+  box.appendChild(tl);
+}
+
+async function loadTrade() {
+  const sub = $('#trade-sub');
+  sub.textContent = '加载中…';
+  const action = $('#tr-action-out');
+  if (action) action.replaceChildren();
+  let d;
+  try {
+    d = await api('/api/trade');
+  } catch (e) {
+    sub.textContent = '';
+    ['#tr-tradable', '#tr-blocked', '#tr-listings', '#tr-demands',
+     '#tr-matches', '#tr-deals', '#tr-caps', '#tr-ledger'].forEach((s) => {
+      const n = $(s);
+      if (n) n.replaceChildren(el('div', 'warn', '加载失败：' + e.message));
+    });
+    return;
+  }
+  tradeData = d;
+  const c = d.counts || {};
+  sub.textContent = `可挂牌 ${c.tradable ?? 0} · 不可挂牌 ${c.blocked ?? 0}`
+    + ` · 挂牌 ${c.listings ?? 0} · 需求 ${c.demands ?? 0} · 匹配 ${c.matches ?? 0}`
+    + ` · 成交 ${c.deals ?? 0} · 有效凭证 ${c.active_credentials ?? 0}`;
+  renderTradeTradable(d);
+  renderTradeBlocked(d);
+  renderTradeForms(d);
+  renderTradeListings(d);
+  renderTradeDemands(d);
+  renderTradeMatches(d);
+  renderTradeDeals();
+  renderTradeCaps(d);
+  renderTradeLedger(d);
+}
+
+$('#trade-refresh').onclick = () => loadTrade();
+$('#tr-review-btn').onclick = () => tradeReview();
+$('#tr-offer-btn').onclick = tradeOffer;
+$('#tr-demand-btn').onclick = tradeDemand;
+$('#tr-deal-kw').oninput = renderTradeDeals;
+$('#tr-deal-party').onchange = renderTradeDeals;
+$('#tr-deal-time').onchange = renderTradeDeals;
+
 async function revokeCap(capId, label) {
   const shortId = (capId || '').slice(0, 8);
   const ok = await askConfirm(
@@ -2979,6 +3816,7 @@ function switchView(view) {  state.view = view;
   if (view === 'profiles') loadProfiles();
   if (view === 'archive') loadArchive();
   if (view === 'interconnect') loadInterconnect();
+  if (view === 'trade') loadTrade();
   if (view === 'settings') loadSettings();
 }
 

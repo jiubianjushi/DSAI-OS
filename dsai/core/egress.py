@@ -264,8 +264,19 @@ class EgressGate:
         tmp.replace(p)
         return cred
 
+    @staticmethod
+    def _required_cap(action: str) -> str:
+        """该动作要求凭证具备的能力。
+
+        交易交付（bundle 导出）要求 ``compute``：授权交付的是「按规格算出的
+        视图/结果」，不是读条目字节——要求 ``read`` 会诱导实现者开一条读
+        条目的路（docs/trade-model.md §3.4）。其余出站仍要求 ``read``。
+        """
+        return "compute" if action == ACTION_BUNDLE_EXPORT else "read"
+
     def _check_cap(self, cap, ref: str, target_id: str,
-                   needs_reshare: bool = False) -> tuple:
+                   needs_reshare: bool = False, action: str = "",
+                   consume: bool = True) -> tuple:
         """返回 ``(ok, code, msg, cap_id)``。默认拒绝，逐条给理由。"""
         if cap is None:
             return False, R_NO_CAP, REASON_TEXT[R_NO_CAP], None
@@ -304,9 +315,10 @@ class EgressGate:
                 return False, R_CAP_SCOPE, (
                     "凭证资源与本条目不一致（该凭证不是给这条数据的）"
                 ), cap_id
-        if "read" not in (cap.cap or []):
+        need = self._required_cap(action)
+        if need not in (cap.cap or []):
             return False, R_CAP_SCOPE, (
-                f"凭证能力为 {cap.cap}，缺少 read"
+                f"凭证能力为 {cap.cap}，缺少 {need}"
             ), cap_id
 
         # 3. 再分发：凭证写了 no_reshare，就不能拿它做允许再分发的交付
@@ -315,7 +327,9 @@ class EgressGate:
 
         # 4. 放行并消耗额度（有 limit 时）。判定即使用：调用方拿到 allowed
         #    之后一定会读数据，不存在「判了不用」的合法路径。
-        if cap.limit is not None and cap_id not in self._caps_consumed:
+        #    ``consume=False`` 用于「判定先行 → 执行视图 → 核销写回执」的交付
+        #    路径：视图执行失败时不应提前扣掉一次额度（核销由调用方在返回前做）。
+        if consume and cap.limit is not None and cap_id not in self._caps_consumed:
             try:
                 self.verifier.consume(cap)
                 self._caps_consumed.add(cap_id)
@@ -394,7 +408,8 @@ class EgressGate:
     # ---------------------------------------------------------------- 判定
     def judge(self, action: str, ref: str = "", policy: str = None,
               target_id: str = "", target_type: str = TARGET_HUMAN,
-              purpose: str = "", cap=None, needs_reshare: bool = False) -> dict:
+              purpose: str = "", cap=None, needs_reshare: bool = False,
+              consume: bool = True) -> dict:
         """只判定不写日志。
 
         ``policy`` 显式给出时优先（``model update`` 固定 ``gated``，它没有对应条目）；
@@ -444,6 +459,7 @@ class EgressGate:
             cap = self.load_device_cap()
         ok, code, msg, cap_id = self._check_cap(
             cap, ref=ref, target_id=target_id, needs_reshare=needs_reshare,
+            action=action, consume=consume,
         )
         if not ok:
             return self._decision(False, code, pol, msg, cap_id=cap_id,

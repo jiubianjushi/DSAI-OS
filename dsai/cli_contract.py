@@ -48,6 +48,29 @@ _CODE_TO_EXIT = {
     # 得让发送方修包或补证明。
     "E_BUNDLE_INVALID": EXIT_POLICY,
     "E_INGRESS_REJECTED": EXIT_POLICY,
+    # 交易期：副本交易已作废（不是「暂时没开」），合规拦截同样不是临时故障——
+    # 换参数重试也不会过，脚本不该把它当可重试失败。
+    "E_TRADE_FORBIDDEN": EXIT_POLICY,
+    "E_TRADE_BLOCKED": EXIT_POLICY,
+    # T4 双主体：交付被拒（撤销/过期/次数用尽/规格不符/通道不对）与信封非法
+    # 都是「不做这件事」，重试同一请求不会有结果；端点不可达才是可重试错误（1）。
+    "E_DELIVERY_REFUSED": EXIT_POLICY,
+    "E_ENVELOPE_INVALID": EXIT_POLICY,
+    "E_DELIVERY_UNREACHABLE": EXIT_ERROR,
+    # T5 撮合目录：目录拒收（带正文/密钥/映射/价格字段、签名不符、未声明字段、
+    # 找不到对象）同样不是临时故障——重发同一个包不会有结果；目录不可达才是
+    # 可重试错误（1）。
+    "E_DIRECTORY_REJECTED": EXIT_POLICY,
+    "E_DIRECTORY_UNREACHABLE": EXIT_ERROR,
+    # T6 隐私计算：联邦握手被拒（用途不符/无效/撤销/过期/次数用尽/通道不对）
+    # 与聚合样本数低于披露阈值都是「不做这件事」（6）；端点不可达可重试（1）。
+    "E_FEDERATION_REFUSED": EXIT_POLICY,
+    "E_FEDERATION_UNREACHABLE": EXIT_ERROR,
+    "E_DISCLOSURE_THRESHOLD": EXIT_POLICY,
+    # T2 补齐：撤销/成交时找不到有效授权、撤回/成交时挂牌不存在——
+    # 同属「不做这件事」（策略拒绝），不是临时故障。
+    "E_NO_VALID_LEASE": EXIT_POLICY,
+    "E_NO_SUCH_LISTING": EXIT_POLICY,
     # v3 P5 语音：格式/时长不合规是**输入问题**（改文件即可重试），不是策略拒绝，
     # 所以归 2 而不是 6——脚本不该把它当"换个说法再试一次"。
     "E_AUDIO_FORMAT": EXIT_USAGE,
@@ -61,16 +84,32 @@ class CliError(Exception):
 
     携带机器可读的 ``code`` 与人类可读的 ``message``。``exit_code`` 可由
     code 推导，也可显式指定（少数命令需要 5 而 code 仍是 E_ERROR）。
+    ``details`` 是可选的机器可读附加上下文（例如合规拦截的 ``blocks`` 列表），
+    仅供调用方（UI 服务端 / 脚本）展示具体原因，不改变退出码或错误码。
     """
 
-    def __init__(self, message, code="E_ERROR", exit_code=None, hint=None):
+    def __init__(self, message, code="E_ERROR", exit_code=None, hint=None,
+                 details=None):
         super().__init__(message)
         self.message = message
         self.code = code
         self.hint = hint
+        self.details = details
         self.exit_code = (
             exit_code if exit_code is not None else _CODE_TO_EXIT.get(code, EXIT_ERROR)
         )
+
+
+def _error_details(result) -> dict:
+    """把合规审查/预检结论压成 ``CliError.details``（不含明文）。"""
+    if not isinstance(result, dict):
+        return {}
+    return {
+        "passed": bool(result.get("passed")),
+        "blocks": list(result.get("blocks") or []),
+        "warnings": list(result.get("warnings") or []),
+        "findings": list(result.get("findings") or []),
+    }
 
 
 def auth_error(message, hint=None):

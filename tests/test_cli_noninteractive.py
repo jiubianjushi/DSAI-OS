@@ -302,3 +302,204 @@ def test_double_dash_passes_through(home):
                             extra_env={"DSAI_PASSWORD": PASSWORD})
     assert code == 0
     assert doc["data"]["query"] == "--json"
+
+
+# ---------------------------------------------------------------- 交易期契约（T1/T2）
+# 这组走真实子进程，验的是「退出码 + JSON 错误码 + 结构化输出」。
+# T2 验收口径：脚本不看输出文本、只看退出码即可判断 —— 成功 0 / 参数错 2 / 策略拒绝 6。
+
+VIEW_JSON = json.dumps({
+    "kind": "aggregate", "group_by": ["age_band"],
+    "metrics": [{"name": "count"}], "min_group": 20,
+    "dp": {"epsilon": 1.0},
+})
+
+
+@pytest.fixture(scope="module")
+def sensitive_ref(home):
+    """一条会被分类器判为 sensitive 的健康数据。"""
+    src = home / "sensitive.txt"
+    src.write_text(
+        "患者张三，身份证 110101199003072316，手机号 13812345678，"
+        "诊断为高血压，就诊于协和医院。",
+        encoding="utf-8",
+    )
+    code, doc, err = run_json(["put", str(src)], home,
+                              extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 0, f"{doc} {err}"
+    return home, doc["data"]["ref"]
+
+
+def test_trade_review_copy_exits_policy(seeded):
+    """副本交易一律拒：退出码 6 + E_TRADE_FORBIDDEN（不是重试可过的错）。"""
+    home, ref = seeded
+    code, doc, _ = run_json(["trade", "review", ref, "--type", "copy"], home,
+                            extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 6
+    assert doc["ok"] is False
+    assert doc["error"]["code"] == "E_TRADE_FORBIDDEN"
+
+
+def test_trade_review_sensitive_requires_limit_and_ttl(sensitive_ref):
+    """sensitive 从严档：缺 --limit/--ttl 即拒，退出码 6。"""
+    home, ref = sensitive_ref
+    code, doc, _ = run_json(
+        ["trade", "review", ref, "--type", "lease", "--purpose", "analysis"],
+        home, extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 6
+    assert doc["error"]["code"] == "E_TRADE_BLOCKED"
+    assert "次数上限" in doc["error"]["message"]
+    assert "有效期" in doc["error"]["message"]
+
+
+def test_trade_review_sensitive_without_view_exits_6(sensitive_ref):
+    """T2 第四项硬条件：sensitive 无披露规格即拒（E_TRADE_BLOCKED / 6）。"""
+    home, ref = sensitive_ref
+    code, doc, _ = run_json(
+        ["trade", "review", ref, "--type", "lease", "--purpose", "analysis",
+         "--ttl", "24", "--limit", "5"],
+        home, extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 6
+    assert doc["error"]["code"] == "E_TRADE_BLOCKED"
+    assert "披露规格" in doc["error"]["message"]
+
+
+def test_trade_review_sensitive_forbids_modeling(sensitive_ref):
+    """sensitive 禁止 modeling 用途——即便 limit/ttl/view 都在限内。"""
+    home, ref = sensitive_ref
+    code, doc, _ = run_json(
+        ["trade", "review", ref, "--type", "lease", "--purpose", "modeling",
+         "--ttl", "24", "--limit", "5", "--view", VIEW_JSON],
+        home, extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 6
+    assert doc["error"]["code"] == "E_TRADE_BLOCKED"
+    assert "modeling" in doc["error"]["message"]
+
+
+def test_trade_review_sensitive_within_limits_passes(sensitive_ref):
+    home, ref = sensitive_ref
+    code, doc, _ = run_json(
+        ["trade", "review", ref, "--type", "lease", "--purpose", "analysis",
+         "--ttl", "24", "--limit", "5", "--view", VIEW_JSON],
+        home, extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 0, f"{doc}"
+    assert doc["ok"] is True
+    assert doc["data"]["passed"] is True
+
+
+def test_trade_lease_rejects_amount(sensitive_ref):
+    """不设货币：--amount 是无此选项的参数错误（退出码 2）。"""
+    home, ref = sensitive_ref
+    code, doc, _ = run_json(
+        ["trade", "lease", ref, "--to", "did:dsai:bob",
+         "--purpose", "analysis", "--amount", "10"],
+        home, extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 2
+    assert doc["error"]["code"] == "E_USAGE"
+    assert "--amount" in doc["error"]["message"]
+
+
+def test_trade_lease_invalid_purpose_exits_2(sensitive_ref):
+    """T2：用途非法属输入问题，退出码 2（不是策略拒绝 6）。"""
+    home, ref = sensitive_ref
+    code, doc, _ = run_json(
+        ["trade", "lease", ref, "--to", "did:dsai:bob",
+         "--purpose", "marketing", "--ttl", "24", "--limit", "5"],
+        home, extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 2
+    assert doc["error"]["code"] == "E_USAGE"
+    assert "用途非法" in doc["error"]["message"]
+
+
+def test_trade_lease_issues_compute_capability(sensitive_ref):
+    """#8/#9 验收：新签发 Grant 能力为 compute，且条款/披露规格进签名 cav。"""
+    home, ref = sensitive_ref
+    cap_file = home / "issued-cap.json"
+    code, doc, err = run_json(
+        ["trade", "lease", ref, "--to", "did:dsai:bob",
+         "--purpose", "analysis", "--ttl", "24", "--limit", "5",
+         "--terms", "grant", "--view", VIEW_JSON, "--save", str(cap_file)],
+        home, extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 0, f"{doc} {err}"
+    assert doc["data"]["terms"] == {"basis": "grant"}
+    assert doc["data"]["view_kind"] == "aggregate"
+    saved = json.loads(cap_file.read_text("utf-8"))
+    assert saved["cap"] == ["compute"]
+    ops = {c["op"] for c in saved["cav"]}
+    assert {"purpose", "terms", "view"} <= ops
+
+
+def test_trade_revoke_unknown_is_no_valid_lease(home):
+    """T2 契约码：撤销本机不存在的凭证 → E_NO_VALID_LEASE / 6。"""
+    code, doc, _ = run_json(["trade", "revoke", "cred_does_not_exist"], home,
+                            extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 6
+    assert doc["error"]["code"] == "E_NO_VALID_LEASE"
+
+
+def test_trade_market_persists_across_processes(home):
+    """T2 F41：挂牌/需求/成交落盘——换一个进程仍然读得到；退出码契约同步验证。"""
+    src = home / "plain-market-note.txt"
+    src.write_text("普通工作笔记，仅含日常安排。", encoding="utf-8")
+    code, doc, err = run_json(["put", str(src)], home,
+                              extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 0, f"{doc} {err}"
+    ref = doc["data"]["ref"]
+
+    # ① 挂牌（进程 1）
+    code, doc, _ = run_json(
+        ["trade", "market", "offer", ref, "--purpose", "analysis",
+         "--ttl", "24", "--limit", "5", "--terms", "grant"],
+        home, extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 0, f"{doc}"
+    lid = doc["data"]["offer_id"]
+
+    # ② 另一进程读挂牌列表：挂牌仍在（重启不丢）
+    code, doc, _ = run_json(["trade", "market", "offers"], home,
+                            extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 0
+    assert any(o["listing_id"] == lid for o in doc["data"]["offers"])
+
+    # ③ 重复挂牌 → 策略拒绝 6
+    code, doc, _ = run_json(
+        ["trade", "market", "offer", ref, "--purpose", "analysis"],
+        home, extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 6
+    assert doc["error"]["code"] == "E_TRADE_BLOCKED"
+
+    # ④ 登记需求 → 匹配 → 选定并成交
+    code, doc, _ = run_json(
+        ["trade", "market", "demand", "--to", "did:dsai:bob",
+         "--listing", lid, "--purpose", "analysis", "--ttl", "24",
+         "--uses", "5", "--accept-attribution"],
+        home, extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 0, f"{doc}"
+    oid = doc["data"]["demand_id"]
+
+    code, doc, _ = run_json(["trade", "market", "match"], home,
+                            extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 0
+    assert any(m["listing_id"] == lid and m["order_id"] == oid
+               for m in doc["data"]["matches"])
+
+    code, doc, _ = run_json(
+        ["trade", "market", "accept", lid, oid, "--ttl", "24", "--limit", "5"],
+        home, extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 0, f"{doc}"
+    deal_id = doc["data"]["deal_id"]
+
+    # ⑤ 新进程读成交记录：成交记录仍在
+    code, doc, _ = run_json(["trade", "market", "deals"], home,
+                            extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 0
+    assert any(d["deal_id"] == deal_id for d in doc["data"]["deals"])
+    assert all("amount" not in d and "price" not in d
+               for d in doc["data"]["deals"])
+
+
+def test_trade_withdraw_missing_listing_exits_6(home):
+    """T2 契约码：撤回不存在的挂牌 → E_NO_SUCH_LISTING / 6。"""
+    code, doc, _ = run_json(["trade", "market", "withdraw", "offer_missing"],
+                            home, extra_env={"DSAI_PASSWORD": PASSWORD})
+    assert code == 6
+    assert doc["error"]["code"] == "E_NO_SUCH_LISTING"

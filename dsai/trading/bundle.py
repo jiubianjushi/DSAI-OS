@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""脱敏副本 bundle 的参考实现（v0.9.0 M8）。
+"""受限视图 bundle 的参考实现（v0.9.0 M8；原「脱敏副本 bundle」）。
 
-规范见 ``docs/trade-protocol.md``。这里只做三件事：**打包、验包、解包**。
-任何「价值判断」（这条能不能卖、卖多少钱）都不在这里——那是提案层的事。
+规范见 ``docs/trade-protocol.md`` 与 ``docs/trade-model.md``。这里只做三件事：
+**打包、验包、解包**。任何「价值判断」（这条能不能给、给到什么粒度）都不在这里——
+那是披露规格判定层（T2 ``disclosure.py``）的事。
 
 **密钥交换为什么不引入新依赖**
 
@@ -162,11 +163,33 @@ def _decrypt(key: bytes, blob: bytes, aad: bytes) -> bytes:
 def export_bundle(out_dir, items: List[dict], *, sender_did: str,
                   recipient_did: str, master_key: bytes, license_terms: dict,
                   cap=None, overwrite: bool = False) -> dict:
-    """把已脱敏的条目打成一个 bundle。
+    """把受限视图打成一个 bundle（F48：只装受限视图 + 凭证引用）。
 
-    ``items`` 每项：``{ref8, name, mime, path, summary, data(脱敏后明文 bytes), proof(dict)}``。
-    调用方负责**先过闸门再做脱敏**——本函数不判定「能不能给」。
+    ``items`` 每项：``{ref8, name, mime, path, summary,
+    data(视图 JSON 字节), proof(dict), view_kind(ViewSpec 三类之一),
+    view_digest(sha256:…)}``。
+    **调用方负责先判定再执行视图**——本函数只校验「这确实是视图产物」
+    （缺 view_kind / view_digest 或证明可逆一律拒），不判定「能不能给」。
     """
+    from dsai.trading.disclosure import VIEW_KINDS
+
+    if not isinstance(items, (list, tuple)) or not items:
+        raise ValueError("bundle 至少需要一个受限视图条目")
+    for it in items:
+        vk = it.get("view_kind")
+        vd = it.get("view_digest")
+        if vk not in VIEW_KINDS or not (isinstance(vd, str)
+                                        and vd.startswith("sha256:")):
+            raise ValueError(
+                "bundle 只装受限视图：条目缺少 view_kind / view_digest"
+                "（不能把原始条目密文装进 items）")
+        proof = it.get("proof") or {}
+        if not proof:
+            raise ValueError("bundle 条目缺少证明（proof）")
+        if proof.get("reversible") is True:
+            raise ValueError(
+                "bundle 条目的证明不得为可逆（reversible=true 等于交付原文）")
+
     out = Path(out_dir)
     if out.exists() and any(out.iterdir()) and not overwrite:
         raise FileExistsError(f"目标目录非空: {out}（确认覆盖请加 --overwrite）")
@@ -205,6 +228,8 @@ def export_bundle(out_dir, items: List[dict], *, sender_did: str,
             "bytes": len(it["data"]),
             "sha256_cipher": _sha256(blob),
             "proof": f"{PROOFS_DIR}/{ref8}.json",
+            "view_kind": it["view_kind"],
+            "view_digest": it["view_digest"],
         })
 
     license_terms = dict(license_terms or {})
@@ -286,6 +311,21 @@ def import_bundle(path, master_key: bytes, local_did: str,
     if not sums["ok"]:
         raise ValueError(sums["detail"])
 
+    # F48 / M8：bundle 的 items 必须是 ViewSpec 产物（带 view_kind + view_digest），
+    # 否则「看起来是 bundle、实际装的是条目密文」——拒收
+    from dsai.trading.disclosure import VIEW_KINDS
+    items = manifest.get("items") or []
+    if not items:
+        raise ValueError("bundle 不含任何条目")
+    for entry in items:
+        vk = entry.get("view_kind")
+        vd = entry.get("view_digest")
+        if vk not in VIEW_KINDS or not (isinstance(vd, str)
+                                        and vd.startswith("sha256:")):
+            raise ValueError(
+                "bundle 条目缺少受限视图标识（view_kind / view_digest）："
+                "拒绝「把原始条目密文装进 items」的包")
+
     recipient = manifest.get("recipient_did") or ""
     if local_did and recipient and recipient != local_did:
         raise ValueError(
@@ -301,7 +341,7 @@ def import_bundle(path, master_key: bytes, local_did: str,
     payloads: Dict[str, bytes] = {}
     total = 0
 
-    for entry in manifest.get("items") or []:
+    for entry in items:
         ref8 = entry["ref8"]
         target = _safe_rel(root, ITEMS_DIR, f"{ref8}.enc")
         blob = target.read_bytes()
@@ -329,10 +369,10 @@ def import_bundle(path, master_key: bytes, local_did: str,
         "license": manifest.get("license") or {},
         "cap_id": manifest.get("cap_id"),
         "items": [dict(e, proof=e.get("proof_data") or {})
-                  for e in (manifest.get("items") or [])],
+                  for e in items],
     }
     # 证明数据只在 envelope 里用，回填进 manifest 会让摘要对不上
-    for e in manifest.get("items") or []:
+    for e in items:
         e.pop("proof_data", None)
     return {"envelope": envelope, "payloads": payloads,
             "bytes": total, "manifest": manifest}
@@ -352,6 +392,6 @@ def _safe_rel(root: Path, *parts: str) -> Path:
 
 
 def license_digest(terms: dict) -> str:
-    """许可条款摘要：写进清算台账，事后改条款就对不上号。"""
+    """许可条款摘要：写进成交记录，事后改条款就对不上号。"""
     return hmac.new(b"dsai-license", _canonical(terms or {}),
                     hashlib.sha256).hexdigest()[:32]

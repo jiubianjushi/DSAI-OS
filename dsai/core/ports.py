@@ -94,22 +94,23 @@ class EgressPort:
         self.purpose = purpose
 
     def judge(self, ref: str, action: str, cap=None,
-              needs_reshare: bool = False, purpose: str = None) -> dict:
+              needs_reshare: bool = False, purpose: str = None,
+              consume: bool = True) -> dict:
         return self.gate.judge(
             action, ref=ref, target_type=self.target_type,
             target_id=self.target_id, purpose=purpose or self.purpose, cap=cap,
-            needs_reshare=needs_reshare,
+            needs_reshare=needs_reshare, consume=consume,
         )
 
     def fetch(self, ref: str, action: str, cap=None, purpose: str = None,
-              needs_reshare: bool = False) -> tuple:
+              needs_reshare: bool = False, consume: bool = True) -> tuple:
         """判定 → 通过才解密，返回 ``(data, decision)``。
 
         返回判定结果是为了让调用方能**记一条成功审计**：闸门只记拒绝的话，
         日志里就只剩「没出去的那些」，而真正该被追问的恰恰是出去的那些。
         """
         decision = self.judge(ref, action, cap=cap, purpose=purpose,
-                              needs_reshare=needs_reshare)
+                              needs_reshare=needs_reshare, consume=consume)
         if not decision["allowed"]:
             self.gate.record(action, decision, ref=ref,
                              target_id=self.target_id,
@@ -193,13 +194,19 @@ class IngressPort:
             if not proof:
                 raise IngressRejected(
                     "条目缺少脱敏证明", str(it.get("name") or it.get("ref8") or "?"))
-            # 真正的威胁是「打码了但能还原」：检出过 PII 却仍声称可还原，
-            # 说明用的是可逆替换表，等于没脱敏。「没检出 PII」时副本就是原文，
-            # 这时 ``reversible=True`` 只是诚实的风险标注，不构成拒收理由。
-            if proof.get("reversible") is True and proof.get("pii_types"):
+            # 真正的威胁是「打码了但能还原」与「根本没脱敏」：
+            # - reversible=true 且检出 PII → 打码了却仍可还原，等于没脱敏；
+            # - reversible=true 且未检出 PII → 视图等于原文，即交付了原始条目
+            #   字节（协议 §7.2 收紧后的硬规则）。
+            # 两种都拒收。
+            if proof.get("reversible") is True:
+                if proof.get("pii_types"):
+                    raise IngressRejected(
+                        "交付物是可逆脱敏",
+                        f"检出 {', '.join(proof.get('pii_types') or [])} 却仍可还原")
                 raise IngressRejected(
-                    "交付物是可逆脱敏",
-                    f"检出 {', '.join(proof.get('pii_types') or [])} 却仍可还原")
+                    "交付物等于原文",
+                    "reversible=true 且未检出 PII：视图等于原文，视为交付原始条目字节")
             if (proof.get("risk_level") or "").lower() == "critical":
                 raise IngressRejected("重标识风险过高", "risk_level=critical")
         return {"source_did": source, "recipient_did": recipient,

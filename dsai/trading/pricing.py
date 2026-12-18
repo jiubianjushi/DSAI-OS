@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """
-DSAI-OS 交易期 — AI 定价辅助
+DSAI-OS 交易期 — 数据价值评估（不是定价）
 
-决策 #6（已拍板）：定价由 **AI 辅助 + 用户拍板**——AI 做数据价值评估
-（稀有度、完整度、时效性、敏感度）并给出建议价，**最终价格由用户拍板**。
-AI 只报价不成交，契合「AI 是代理人非决策者」。
+**本产品不设货币，因此没有「定价」这件事。** 本模块回答的是：
+「这条数据在哪些用途上有价值、稀缺度多高、授权出去的风险多大」——
+用于决定是否授权、设什么条件（用途/期限/次数），**不是算一个售价**。
+AI 只评估不决策，契合「AI 是代理人非决策者」。
 
 价值评估为确定性规则（可复现、可审计），天然不依赖神经网络；可选注入
-本地 LLM 以生成更自然的解释文本（仍只解释，不改价格）。建议价以平台
-虚拟货币「钻」（1 钻 = 1 元）计价，仅作参考，最终成交价由用户决定。
+本地 LLM 以生成更自然的解释文本（仍只解释，不改评估）。
+
+原 `suggest_price`（建议价）已作废 → `value_band`（价值档）；
+原 `finalize`（用户拍板成交价）已删除——没有价格可拍板。
 """
 
 import datetime
 from typing import Any, Dict, Optional
 
-from dsai.trading.constants import CURRENCY
-
-# 分类 → 敏感度（高敏数据价值更高，但也需更严格的脱敏）
+# 分类 → 敏感度（高敏数据价值更高，但披露规格也必须更严）
 _CLASS_SENSITIVITY = {
     "critical": 1.0,
     "sensitive": 0.8,
@@ -32,22 +33,21 @@ _WEIGHTS = {
     "sensitivity": 0.25,
 }
 
-# 价格档位（钻）：value_score → (下限, 上限)
-_PRICE_BRACKETS = [
-    (0.0, 0.2, 1, 5),
-    (0.2, 0.4, 5, 20),
-    (0.4, 0.6, 20, 50),
-    (0.6, 0.8, 50, 100),
-    (0.8, 1.01, 100, 500),
+# 价值档：value_score → (下限, 上限, 机器名, 中文标签)
+_VALUE_BANDS = [
+    (0.0, 0.2, "low", "低"),
+    (0.2, 0.5, "medium", "中"),
+    (0.5, 0.8, "high", "较高"),
+    (0.8, 1.01, "very_high", "高"),
 ]
 
 
 class PricingAssistant:
-    """AI 定价辅助：价值评估 + 建议价 + 可解释，用户拍板成交。
+    """数据价值评估器：价值因子 + 价值档 + 可解释（无售价）。
 
     Args:
-        vault: 数据保险箱（可选，用于计算稀有度/完整性，基于库内统计）。
-        llm: 本地 LLM（可选，仅用于解释文本的自然语言润色，不改价）。
+        vault: 数据保险箱（可选，用于计算稀有度/完整度，基于库内统计）。
+        llm: 本地 LLM（可选，仅用于解释文本的自然语言润色，不改评估）。
     """
 
     def __init__(self, vault=None, llm=None):
@@ -130,35 +130,28 @@ class PricingAssistant:
 
     @staticmethod
     def _sensitivity(meta: Dict[str, Any]) -> float:
-        """敏感度（价值代理）：高敏数据价值更高（也更需脱敏）。"""
+        """敏感度（价值代理）：高敏数据价值更高，但披露规格也必须更严。"""
         return _CLASS_SENSITIVITY.get(meta.get("classification"), 0.4)
 
     # ------------------------------------------------------------------
-    # 2. 建议价
+    # 2. 价值档
     # ------------------------------------------------------------------
     @staticmethod
-    def suggest_price(factors: Dict[str, Any]) -> Dict[str, Any]:
-        """由价值得分给出建议价（钻）+ 价格档位。
+    def value_band(factors: Dict[str, Any]) -> Dict[str, Any]:
+        """由价值得分给出价值档（无售价、无货币）。
 
         得分定义域为 [0, 1]，先钳制再查档，防越界值落入默认最低档。
         """
         score = factors.get("value_score", 0.0)
         score = max(0.0, min(1.0, float(score)))
-        bracket = None
-        for low, high, p_low, p_high in _PRICE_BRACKETS:
+        band, label = "low", "低"
+        for low, high, key, text in _VALUE_BANDS:
             if low <= score < high:
-                # 档内线性插值
-                span = (high - low) or 1.0
-                ratio = (score - low) / span
-                suggested = round(p_low + ratio * (p_high - p_low))
-                bracket = f"{p_low}~{p_high}"
+                band, label = key, text
                 break
-        if bracket is None:
-            suggested, bracket = 1, "1~5"
         return {
-            "suggested": suggested,
-            "currency": CURRENCY,
-            "bracket": bracket,
+            "band": band,
+            "band_label": label,
             "value_score": round(score, 4),
         }
 
@@ -167,28 +160,14 @@ class PricingAssistant:
     # ------------------------------------------------------------------
     def explain(self, factors: Dict[str, Any]) -> str:
         """生成人类可读的价值解释（中文）。"""
-        price = self.suggest_price(factors)
+        band = self.value_band(factors)
         lines = [
-            f"价值得分 {factors['value_score']}（0~1），建议价 {price['suggested']} 钻"
-            f"（档位 {price['bracket']}）。",
+            f"价值档 {band['band_label']}（价值得分 {band['value_score']}，0~1）"
+            "——只用于决定是否授权与设什么条件，不是售价（本产品不设货币）。",
             f"· 稀有度 {factors['rarity']:.2f}：库内同类数据越少越稀有。",
             f"· 完整度 {factors['completeness']:.2f}：摘要/标签/数据量越全越高。",
             f"· 时效性 {factors['timeliness']:.2f}：越新越高（90 天半衰期衰减）。",
-            f"· 敏感度 {factors['sensitivity']:.2f}：高敏数据价值更高，但须脱敏后交付。",
+            f"· 敏感度 {factors['sensitivity']:.2f}：高敏数据越不应放细粒度——"
+            "sensitive 只出聚合/模型更新。",
         ]
         return "\n".join(lines)
-
-    # ------------------------------------------------------------------
-    # 4. 用户拍板
-    # ------------------------------------------------------------------
-    def finalize(self, suggested_price: int, user_price: int,
-                 ref: str = "") -> Dict[str, Any]:
-        """记录用户拍板价（AI 建议仅参考，最终以用户为准）。"""
-        return {
-            "ref": ref,
-            "suggested": suggested_price,
-            "final": user_price,
-            "currency": CURRENCY,
-            "decided_by": "user",
-            "note": "AI 仅提供建议价，最终价格由用户拍板。",
-        }

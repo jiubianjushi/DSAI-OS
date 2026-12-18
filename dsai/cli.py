@@ -4,6 +4,7 @@ DSAI-OS 成长期 — 命令行入口
 """
 
 import io
+import json
 import os
 import sys
 import getpass
@@ -46,12 +47,42 @@ from dsai.core.capability import (
     RevocationRegistry,
     UsageTracker,
 )
-from dsai.trading.lease import LeaseManager, PURPOSES
+from dsai.trading.lease import (
+    LeaseManager,
+    PURPOSES,
+    CHANNELS,
+    CHANNEL_ONLINE,
+    CHANNEL_OFFLINE,
+    validate_terms,
+    lease_view,
+    lease_channel,
+    lease_purpose,
+    lease_necessity,
+    necessity_digest,
+)
 from dsai.trading.anonymize import Anonymizer
 from dsai.trading.pricing import PricingAssistant
 from dsai.trading.compliance import ComplianceReviewer
-from dsai.trading.market import Order, MarketPlatform
-from dsai.trading.federated import LinearModel, FedClient, FedServer
+from dsai.trading.disclosure import view_digest
+from dsai.trading.audit import AUDIT_LEASE, record_event
+from dsai.trading.market import (
+    Listing,
+    Order,
+    Match,
+    MarketPlatform,
+    STATUS_OPEN,
+)
+from dsai.trading.federated import (
+    LinearModel,
+    FedClient,
+    FedServer,
+    DisclosureThresholdError,
+    FederationClient,
+    FederationRequestError,
+    FederationService,
+    FederationServer,
+    FederationUnreachable,
+)
 from dsai.trading.broker import TradeBroker
 from dsai.extinction import (
     LifecycleStage,
@@ -848,7 +879,7 @@ class DSAIOS:
   sync push/pull/status        网络双活（密文托管，合并同步：rev/墓碑判胜负，先 pull 再 push）
   sync conflicts/gc            并发元数据冲突副本 / 清理已墓碑的本地密文
   heal check/run/log/rollback  自愈（一致性自检/规则化自主执行/留痕/回滚）
-  trade price/review/lease/anonymize/revoke/leases  交易（授权凭证/脱敏副本/定价/合规审查）
+  trade price/review/lease/anonymize/revoke/leases  交易（价值评估/合规审查/授权/披露/撤销）
   oblivion scan/mark/destroy/tombstones  消亡（冷数据识别/不可逆销毁/删除审计，遗忘权）
   model update/status/list   本地模型管理（随版本更新下发，随数据量解锁）
   model export <名称...> --out <zip|目录> [--force]   打离线包（不出站）
@@ -4112,18 +4143,18 @@ heal 用法（自愈期 — 规则化自主执行，中低风险自动、高风�
             print(f"      {r['description']}")
 
     def _cmd_trade(self, cmd):
-        """交易期：授权凭证 / 脱敏副本 / 定价 / 合规审查"""
+        """交易期：授权（lease）/ 价值评估 / 合规审查 / 撮合（全部子命令可 --json）"""
         if self.vault is None:
             print("❌ 请先登录")
-            return
+            return None
         if len(cmd) < 2:
             self._trade_help()
-            return
+            return None
         sub = cmd[1].lower()
         if sub == "price":
-            self._trade_price(cmd[2:])
+            return self._trade_price(cmd[2:])
         elif sub == "review":
-            self._trade_review(cmd[2:])
+            return self._trade_review(cmd[2:])
         elif sub == "lease":
             return self._trade_lease(cmd[2:])
         elif sub in ("export-bundle", "bundle-export"):
@@ -4133,122 +4164,291 @@ heal 用法（自愈期 — 规则化自主执行，中低风险自动、高风�
         elif sub in ("inspect-bundle", "bundle-inspect"):
             return self._trade_inspect_bundle(cmd[2:])
         elif sub == "anonymize":
-            self._trade_anonymize(cmd[2:])
+            return self._trade_anonymize(cmd[2:])
+        elif sub == "serve":
+            return self._trade_serve(cmd[2:])
+        elif sub == "fetch":
+            return self._trade_fetch(cmd[2:])
+        elif sub == "envelope":
+            return self._trade_envelope(cmd[2:])
+        elif sub == "directory":
+            return self._trade_directory(cmd[2:])
         elif sub == "revoke":
-            self._trade_revoke(cmd[2:])
+            return self._trade_revoke(cmd[2:])
         elif sub == "leases":
-            self._trade_leases()
+            return self._trade_leases()
         elif sub == "market":
-            self._trade_market(cmd[2:])
+            return self._trade_market(cmd[2:])
         elif sub == "broker":
-            self._trade_broker_demo(cmd[2:])
+            return self._trade_broker_demo(cmd[2:])
         elif sub == "fed":
-            self._trade_fed(cmd[2:])
+            return self._trade_fed(cmd[2:])
         else:
             self._trade_help()
+            return None
 
     def _trade_help(self):
         print("""
-trade 用法（交易期 — 数据价值变现，明文永不离开主权内核）：
-  trade price <引用>                      AI 定价建议（价值评估 + 建议价，用户拍板）
-  trade review <引用> --type lease|copy   交易前合规审查（不合规拦截）
-     [--purpose 用途] [--anonymized]
+trade 用法（交易期 — 只做授权，不设货币、不提供副本交易；明文永不离开主权内核）：
+  trade price <引用>                      数据价值评估（价值档，不是售价）
+  trade review <引用> --type lease        授权前合规审查（不合规退出 6）
+     [--purpose 用途] [--ttl 小时] [--limit 次数] [--view JSON]
   trade lease <引用> --to <DID> --purpose <用途>
-     [--ttl 小时] [--limit 次数] [--amount 钻]   签发使用权凭证（lease）
-  trade anonymize <引用>                  生成脱敏副本（附可逆性证明报告）
+     [--ttl 小时] [--limit 次数] [--terms 条款] [--view JSON] [--channel online|offline]
+     [--necessity JSON] [--save 凭证文件]
+                                          签发授权凭证（lease；用途非法退出 2）
+     条款：reciprocal（对等回授）/ attribution（署名）/ grant（无偿）/ none（不设条件）
+     --view 披露规格 JSON（ViewSpec；sensitive 必填：aggregate 或 model_update）
+     --channel online（默认，在线点对点交付）/ offline（离线受限视图 bundle）
+  trade serve [--host H] [--port P] [--lan] [--ttl 秒] [--once]
+                                          临时开交付端点（默认仅回环 127.0.0.1；
+                                          --lan 才绑 0.0.0.0；仅局域网，无 NAT/中继）
+  trade fetch <URL> --cap <凭证文件> [--view JSON] [--out 结果文件] [--timeout 秒]
+                                          买方持凭证向端点请求一次交付（被拒退出 6；
+                                          端点不可达退出 1；断网/撤销即失效）
+  trade envelope export listing|demand <ID> --to <DID> [--out 文件]
+  trade envelope export match <挂牌ID> <需求ID> --to <DID> [--out 文件]
+                                          导出交易信封（listing/demand/match，签名）
+  trade envelope import <文件>            验签并导入交易信封（收件人比对 + 落盘）
+  trade envelope peek <文件>              只验签查看信封（不导入、不改状态）
+  trade directory serve [--host H] [--port P] [--lan] [--ttl 秒] [--once] [--store 文件]
+                                          启动授权撮合目录（首个服务端组件；只收元数据与
+                                          披露摘要，只做条件引荐，不定价、不托管资金、不见明文；
+                                          默认仅回环 127.0.0.1，--lan 才绑 0.0.0.0）
+  trade directory status --url <URL>      目录状态（协议/开放数/无价格无资金声明）
+  trade directory publish listing|demand <ID> --url <URL>
+                                          用本机签名信封登记挂牌/需求元数据（信封不入正文）
+  trade directory browse --url <URL> [--purpose P] [--schema S] [--domain D]
+     [--classification C] [--demands]
+                                          浏览目录挂牌（或需求）元数据
+  trade directory refer --url <URL> (--demand <需求ID> | --listing <挂牌ID>)
+                                          条件引荐（复用 R1–R7，返回全部相容项，不排序）
+  trade directory deal <挂牌ID> <需求ID> --credential <凭证ID> --url <URL>
+                                          登记成交事件（只记条款与凭证 ID，无金额）
+  trade directory deals --url <URL>       目录成交事件列表
+  trade anonymize <引用>                  生成脱敏结果 + 重标识风险报告（披露控制）
   trade export-bundle <引用...> --to <DID> --purpose <用途> --cap <凭证文件>
      [--out 目录] [--uses N] [--expires ISO] [--no-reshare] [--note 说明]
-                                          打包脱敏副本 bundle（先过闸门，再脱敏加密）
+                                          按凭证披露规格导出受限视图 bundle
+                                          （只装视图 + 凭证引用；须 channel=offline）
   trade inspect-bundle <目录>             只读校验 bundle（清单摘要 + 条目数，不解密）
   trade import-bundle <目录>              验包→解密→入站复核→隔离落库（/ingress/<did8>）
-  trade revoke <凭证ID>                   撤销使用权凭证
-  trade leases                            查看活跃 lease
-  trade market demo                       数据市场撮合演示（零知识托管，走 TradeBroker 闭环）
-  trade broker demo [--type lease|copy]   交易编排器演示（合规→挂牌→撮合→清算→交付全闭环）
-     [--purpose 用途] [--ttl 小时] [--limit 次数]
+  trade revoke <凭证ID>                   撤销授权凭证（本机无此凭证 → E_NO_VALID_LEASE / 6）
+  trade leases                            查看活跃授权
+  trade market offer <引用> --purpose <用途> [--ttl H] [--limit N] [--terms 条款]
+     [--view JSON] [--desc 说明] [--domain 领域] [--claim 分类]
+                                          挂牌授权（预检→审查→挂牌→落盘）
+  trade market offers                     我的挂牌（落盘，进程重启不丢）
+  trade market withdraw <挂牌ID>          撤回未成交挂牌（不存在 → E_NO_SUCH_LISTING / 6）
+  trade market demand --to <DID> --purpose <用途> [--schema S] [--ttl H] [--uses N]
+     [--listing 挂牌ID] [--domain 领域] [--view JSON]
+     [--accept-attribution] [--accept-reciprocal] [--necessity JSON]
+                                          登记需求（条件匹配，无价格）
+  trade market demands                    需求列表（收到的 Demand；无价格、无金额）
+  trade market match                      条件相容匹配（返回全部，不排序）
+  trade market accept <挂牌ID> <需求ID> [--ttl H] [--limit N] [--terms 条款]
+     [--view JSON] [--channel online|offline] [--save 凭证文件]
+                                          选定匹配→成交前复审→签发凭证→成交记录
+  trade market deals                      成交记录（只含凭证/条款/时间戳，无明文）
+  trade market demo                       授权撮合演示（零知识托管，条件匹配）
+  trade broker demo [--type lease] [--purpose 用途] [--ttl H] [--limit N] [--view JSON]
+                                          交易编排器演示（预检→审查→挂牌→匹配→凭证→成交）
   trade fed demo                          联邦学习演示（FedAvg + 联合建模授权校验）
+  trade fed serve --data <JSON> [--host H] [--port P] [--lan] [--ttl 秒] [--once]
+                                          跨设备联邦端点（默认仅回环；只返回权重与
+                                          样本数，原始 X/y 不出本机；--lan 仅局域网）
+  trade fed fetch <URL> --cap <凭证文件> [--steps N] [--lr X] [--round R]
+     [--out 更新文件] [--timeout 秒]
+                                          持 modeling/training lease 取回一方本地更新
+  trade fed aggregate <更新文件...> [--min-group N] [--dp-epsilon E] [--seed S]
+     [--out 模型文件]
+                                          聚合多方更新（披露阈值内建，样本数不足拒绝输出）
 用途（--purpose）：analysis（分析）/ modeling（建模）/ training（训练）
     """)
+
+    # ---- trade 契约辅助 ----
+    @staticmethod
+    def _parse_view_arg(raw):
+        """解析 ``--view``：JSON 字符串或 ``@文件`` → ViewSpec dict。"""
+        if raw in (None, ""):
+            return None
+        txt = str(raw)
+        if txt.startswith("@"):
+            p = Path(txt[1:])
+            if not p.is_file():
+                raise usage_error(f"--view 文件不存在: {txt[1:]}")
+            txt = p.read_text("utf-8")
+        try:
+            obj = json.loads(txt)
+        except json.JSONDecodeError as exc:
+            raise usage_error(f"--view 须为 JSON 对象: {exc}")
+        if not isinstance(obj, dict):
+            raise usage_error("--view 须为 JSON 对象（ViewSpec）")
+        return obj
+
+    @staticmethod
+    def _opt_val(args, key, default=None):
+        """从参数列表中取 ``--flag value`` 的值；缺值即参数错误（退出码 2）。"""
+        if key not in args:
+            return default
+        idx = args.index(key)
+        if idx + 1 >= len(args):
+            raise usage_error(f"{key} 缺少取值")
+        return args[idx + 1]
+
+    @staticmethod
+    def _opt_int(opts, key, default=None):
+        """取整数值：``opts`` 可为参数字典或 ``--flag value`` 列表。"""
+        if isinstance(opts, dict):
+            if key not in opts:
+                return default
+            raw = opts[key]
+        else:
+            if key not in opts:
+                return default
+            idx = opts.index(key)
+            if idx + 1 >= len(opts):
+                raise usage_error(f"{key} 缺少取值")
+            raw = opts[idx + 1]
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            raise usage_error(f"{key} 须为整数（收到 {raw!r}）")
 
     def _trade_price(self, args):
         ref = args[0] if args else ""
         if not ref:
-            print("用法: trade price <引用>")
-            return
+            raise usage_error("用法: trade price <引用>")
         meta = self.vault.get_meta(ref)
         if meta is None:
-            print("❌ 数据不存在")
-            return
+            raise not_found(f"数据不存在: {ref}")
         pa = PricingAssistant(self.vault, llm=self.ai)
         factors = pa.assess_value(meta)
-        price = pa.suggest_price(factors)
-        print("\n💎 AI 定价建议（最终价格由用户拍板）")
+        band = pa.value_band(factors)
+        explanation = pa.explain(factors)
+        print("\n💎 数据价值评估（只用于决定是否授权与设什么条件，不是售价）")
         print(f"   引用: {ref[:16]}…  [schema={meta.get('schema')}]")
-        print(f"   建议价: {price['suggested']} 钻（档位 {price['bracket']}）")
-        print(f"   {pa.explain(factors).replace(chr(10), chr(10) + '   ')}")
+        print(f"   价值档: {band['band_label']}（{band['band']}，得分 {band['value_score']}）")
+        print(f"   {explanation.replace(chr(10), chr(10) + '   ')}")
+        return {"ref": ref, "schema": meta.get("schema"), **band,
+                "explanation": explanation}
 
     def _trade_review(self, args):
         if not args or "--type" not in args:
-            print("用法: trade review <引用> --type lease|copy [--purpose X] [--anonymized]")
-            return
-        ref = args[0]
-        trade_type = args[args.index("--type") + 1]
-        purpose = None
-        anonymized = "--anonymized" in args
-        if "--purpose" in args:
-            purpose = args[args.index("--purpose") + 1]
-
-        # --anonymized 时真正生成脱敏副本，用其可逆性证明闭环审查
-        # （而非空口声明已脱敏，杜绝谎报绕过）
-        proof = None
-        if anonymized:
-            data = self.vault.get(ref)
-            if data is None:
-                print("❌ 数据不存在")
-                return
-            copy = Anonymizer().sanitize_text(
-                data.decode("utf-8", errors="ignore"), source_ref=ref
+            raise usage_error(
+                "用法: trade review <引用> --type lease [--purpose X] [--ttl H] "
+                "[--limit N] [--view JSON]"
             )
-            proof = copy.proof
-            print(f"   🧼 脱敏证明：打码 {copy.proof['pii_masked']} 处，"
-                  f"风险={copy.risk_level}（可逆={copy.is_reversible}）")
+        if "--anonymized" in args:
+            raise usage_error(
+                "--anonymized 已移除：副本交易不提供，授权交付的是按规格生成的受限视图"
+            )
+        ref = self._resolve_ref(args[0]) or args[0]
+        trade_type = self._opt_val(args, "--type")
+        if trade_type == "copy":
+            raise CliError(
+                "副本交易不提供：个人数据不可交易，只做授权使用（lease）",
+                code="E_TRADE_FORBIDDEN",
+            )
+        if trade_type != "lease" and trade_type not in ("plaintext",):
+            raise usage_error(
+                f"交易类型非法: {trade_type!r}（仅支持 lease）"
+            )
+        purpose = self._opt_val(args, "--purpose")
+        ttl = self._opt_int(args, "--ttl") if "--ttl" in args else None
+        limit = self._opt_int(args, "--limit") if "--limit" in args else None
+        view_spec = self._parse_view_arg(self._opt_val(args, "--view"))
 
         reviewer = ComplianceReviewer(self.vault)
         r = reviewer.review(ref, trade_type, purpose=purpose,
-                            anonymized=anonymized, proof=proof)
+                            ttl_hours=ttl, limit=limit, view_spec=view_spec)
         print(f"\n🔍 合规审查 [{trade_type}]")
         for f in r["findings"]:
             print(f"   · {f}")
-        if r["passed"]:
-            print("   ✅ 通过：可交易")
-        else:
-            print("   ❌ 拦截：")
-            for b in r["blocks"]:
-                print(f"      {b}")
         for w in r["warnings"]:
             print(f"   ⚠️  {w}")
+        if not r["passed"]:
+            raise CliError(
+                "合规审查拦截: " + "；".join(r["blocks"]),
+                code="E_TRADE_BLOCKED",
+                details={"passed": False, "blocks": list(r["blocks"]),
+                         "warnings": list(r["warnings"]),
+                         "findings": list(r["findings"])},
+            )
+        print("   ✅ 通过：可授权")
+        return {"passed": True, "findings": r["findings"],
+                "warnings": r["warnings"], "blocks": []}
 
     def _trade_lease(self, args):
         if not args or "--to" not in args or "--purpose" not in args:
-            print("用法: trade lease <引用> --to <DID> --purpose <用途> "
-                  "[--ttl H] [--limit N] [--amount 钻] [--save 凭证文件]")
-            return
+            raise usage_error(
+                "用法: trade lease <引用> --to <DID> --purpose <用途> "
+                "[--ttl H] [--limit N] [--terms 条款] [--view JSON] [--save 凭证文件]"
+            )
+        if "--amount" in args:
+            raise usage_error(
+                "--amount 已移除：本产品不设货币，对价只是条款（"
+                "--terms reciprocal|attribution|grant|none）"
+            )
         ref = self._resolve_ref(args[0]) or args[0]
-        buyer = args[args.index("--to") + 1]
-        purpose = args[args.index("--purpose") + 1]
-        ttl = int(args[args.index("--ttl") + 1]) if "--ttl" in args else None
-        limit = int(args[args.index("--limit") + 1]) if "--limit" in args else None
-        amount = int(args[args.index("--amount") + 1]) if "--amount" in args else None
-        save = args[args.index("--save") + 1] if "--save" in args else None
+        buyer = self._opt_val(args, "--to")
+        purpose = self._opt_val(args, "--purpose")
+        if purpose not in PURPOSES:
+            # T2 契约：参数/输入问题走 2，不是策略拒绝（6）
+            raise usage_error(
+                f"用途非法: {purpose!r}（可选: {', '.join(PURPOSES)}）")
+        ttl = self._opt_int(args, "--ttl") if "--ttl" in args else None
+        limit = self._opt_int(args, "--limit") if "--limit" in args else None
+        if ttl is not None and ttl <= 0:
+            raise usage_error("--ttl 须为正整数（单位：小时）")
+        if limit is not None and limit <= 0:
+            raise usage_error("--limit 须为正整数")
+        basis = self._opt_val(args, "--terms", "none")
+        note = self._opt_val(args, "--note")
+        save = self._opt_val(args, "--save")
+        view_spec = self._parse_view_arg(self._opt_val(args, "--view"))
+        channel = self._opt_val(args, "--channel", CHANNEL_ONLINE)
+        if channel not in CHANNELS:
+            raise usage_error(
+                f"--channel 非法: {channel!r}（可选: {', '.join(CHANNELS)}）")
+        necessity = None
+        raw_necd = self._opt_val(args, "--necessity")
+        if raw_necd:
+            txt = str(raw_necd)
+            if txt.startswith("@"):
+                p = Path(txt[1:])
+                if not p.is_file():
+                    raise usage_error(f"--necessity 文件不存在: {txt[1:]}")
+                txt = p.read_text("utf-8")
+            try:
+                necessity = json.loads(txt)
+            except json.JSONDecodeError as exc:
+                raise usage_error(f"--necessity 须为 JSON 对象: {exc}")
+            if not isinstance(necessity, dict):
+                raise usage_error("--necessity 须为 JSON 对象")
+        terms = {"basis": basis}
+        if note:
+            terms["note"] = note
+        try:
+            validate_terms(terms)
+        except ValueError as e:
+            raise usage_error(f"条款非法: {e}")
 
-        # 合规审查先行：使用权交易须限定用途
+        if self.vault.get_meta(ref) is None:
+            raise not_found(f"数据不存在: {ref}")
+
+        # 合规审查先行：copy 一律拒、sensitive 从严档缺一即拒（含披露规格）
         reviewer = ComplianceReviewer(self.vault)
-        r = reviewer.review(ref, "lease", purpose=purpose)
+        r = reviewer.review(ref, "lease", purpose=purpose,
+                            ttl_hours=ttl, limit=limit, view_spec=view_spec)
         if not r["passed"]:
-            print("❌ 合规审查拦截，无法签发：")
-            for b in r["blocks"]:
-                print(f"   {b}")
-            return
+            raise CliError(
+                "合规审查拦截，无法签发: " + "；".join(r["blocks"]),
+                code="E_TRADE_BLOCKED",
+                details={"passed": False, "blocks": list(r["blocks"]),
+                         "warnings": list(r["warnings"]),
+                         "findings": list(r["findings"])},
+            )
 
         lm = LeaseManager(
             self.identity,
@@ -4256,30 +4456,52 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
             usage_path=self.identity.data_dir / ".meta" / "usage.json",
             ledger_path=self.identity.data_dir / ".meta" / "leases.json",
         )
-        consideration = {"amount": amount, "currency": "credits"} if amount else None
         try:
             cred = lm.issue(buyer, ref, purpose=purpose, ttl_hours=ttl,
-                            limit=limit, consideration=consideration)
+                            limit=limit, terms=terms, view_spec=view_spec,
+                            channel=channel, necessity=necessity)
         except ValueError as e:
-            print(f"❌ 签发失败: {e}")
-            return
-        print("\n✅ 使用权凭证已签发（lease）")
+            raise usage_error(f"签发失败: {e}")
+        necd = (necessity_digest(necessity)
+                if necessity is not None else None)
+        record_event(self.vault, ref, AUDIT_LEASE, {
+            "event": "issue", "credential_id": cred.id(), "aud": buyer,
+            "purpose": purpose, "terms_basis": basis, "limit": limit,
+            "ttl_hours": ttl, "exp": cred.exp, "channel": channel,
+            "necessity_digest": necd,
+            "view_kind": ((view_spec or {}).get("kind")
+                          if isinstance(view_spec, dict) else None),
+            "view_digest": (view_digest(view_spec)
+                            if isinstance(view_spec, dict) else None),
+        })
+        print("\n✅ 授权凭证已签发（lease）")
         print(f"   凭证 ID: {cred.id()}")
-        print(f"   买方 DID: {buyer[:24]}…")
+        print(f"   被授权方 DID: {buyer[:24]}…")
         print(f"   用途限定: {purpose}")
+        print(f"   交付通道: {channel}"
+              + ("（在线点对点：撤销立即生效）" if channel == CHANNEL_ONLINE
+                 else "（离线受限视图 bundle：落地即不可召回，撤销只约束后续）"))
         print(f"   有效期:   {ttl} 小时" if ttl else "   有效期:   不限时")
-        print(f"   次数上限: {limit} 次" if limit else "   次数上限: 不限次")
-        if amount:
-            print(f"   交易对价: {amount} 钻")
+        print(f"   次数上限: {limit} 次（上限不是承诺，可随时撤销）" if limit else "   次数上限: 不限次")
+        print(f"   授权条款: {basis}")
+        if view_spec is not None:
+            print(f"   披露规格: {view_spec.get('kind')}")
+        if note:
+            print(f"   条款说明: {note}")
+        if necd:
+            print(f"   必要性声明: 摘要 {necd[:24]}…（正文只留本机台账）")
         if save:
             # 凭证要交给对方（或自己留着打包用），只打印 ID 就没法交付
             p = Path(save)
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(cred.to_json(), encoding="utf-8")
-            print(f"   已保存:   {p}（交给对方，或 export-bundle --cap 指定）")
-        print(f"   （买家凭凭证经 UDI.read_with 受控读取，全程审计、可撤销）")
+            print(f"   已保存:   {p}（交给对方，或用 trade fetch / export-bundle）")
+        print("   （受权方凭凭证请求按规格生成的视图/结果，全程审计、可撤销）")
         return {"cap_id": cred.id(), "aud": buyer, "res": ref,
                 "purpose": purpose, "exp": cred.exp, "limit": limit,
+                "terms": terms, "channel": channel,
+                "necessity_digest": necd,
+                "view_kind": (view_spec or {}).get("kind"),
                 "path": str(save) if save else None}
 
     # ---------------------------------------------------------------- bundle
@@ -4311,10 +4533,13 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
         return pos, opts
 
     def _trade_export_bundle(self, args):
-        """把脱敏副本打成 bundle。
+        """按凭证披露规格导出受限视图 bundle（F48：只装受限视图 + 凭证引用）。
 
-        顺序不能动：**先过闸门，再读明文，再脱敏，最后加密**。
-        先脱敏后过闸门看起来更省事，但那意味着被拒绝时明文已经进了内存。
+        顺序不能动：**先过闸门（不扣次数）→ 按规格本地执行视图 → 核销并写
+        delivered 回执 → 加密打包**。视图执行失败时额度不扣；原始条目字节
+        不出本机，包内 items 是视图 JSON（带 view_kind + view_digest）。
+        离线 bundle 只接受 channel=offline 的凭证（在线凭证撤销立即生效，
+        但包落地后无法召回，通道语义不能混）。
         """
         refs_in, opts = self._split_flags(
             args, valued=("--to", "--purpose", "--cap", "--out", "--uses",
@@ -4328,7 +4553,7 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
                 "--cap <凭证文件> [--out 目录] [--uses N] [--expires ISO] "
                 "[--no-reshare]",
                 hint="凭证用 `trade lease <引用> --to <DID> --purpose <用途> "
-                     "--save cap.json` 签发",
+                     "--channel offline --view JSON --save cap.json` 签发",
             )
         if purpose not in PURPOSES:
             raise usage_error(
@@ -4344,55 +4569,120 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
         if cap.aud != to_did:
             raise usage_error(
                 f"凭证收件方是 {cap.aud[:24]}…，与 --to {to_did[:24]}… 不一致")
+        if cap.iss != self.identity.did:
+            raise CliError(
+                "凭证签发方非本机：离线 bundle 只能由授权方本人签发并导出",
+                code="E_TRADE_BLOCKED")
+        channel = lease_channel(cap) or CHANNEL_ONLINE
+        if channel != CHANNEL_OFFLINE:
+            raise CliError(
+                "离线 bundle 只接受 channel=offline 的授权凭证：在线凭证的语义是"
+                "「撤销立即生效」，而包落地后不可召回",
+                code="E_TRADE_BLOCKED",
+                hint="改用 `trade lease <引用> --to <DID> --purpose <用途> "
+                     "--channel offline --view JSON --save cap.json` 重新签发；"
+                     "或走在线路径 `trade serve` + `trade fetch`")
+        view_spec = lease_view(cap)
+        if not isinstance(view_spec, dict):
+            raise CliError(
+                "凭证缺少披露规格（无规格不交付，不能默认全给）",
+                code="E_TRADE_BLOCKED",
+                hint="重新签发凭证并带 --view JSON（ViewSpec）")
+        cap_purpose = lease_purpose(cap)
+        if cap_purpose != purpose:
+            raise CliError(
+                f"凭证用途为 {cap_purpose!r}，与 --purpose {purpose!r} 不一致",
+                code="E_TRADE_BLOCKED")
 
         no_reshare = bool(opts.get("--no-reshare"))
         out_dir = opts.get("--out") or f"bundle-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-        anon = Anonymizer()
         from dsai.core.ports import EgressPort, EgressDenied
         from dsai.core.egress import ACTION_BUNDLE_EXPORT, TARGET_TRADE
         from dsai.trading.bundle import export_bundle
+        from dsai.trading.delivery import ViewRejected, execute_view_for_ref
 
+        lm = LeaseManager(
+            self.identity,
+            revocation_path=self.identity.data_dir / ".meta" / "revocations.json",
+            usage_path=self.identity.data_dir / ".meta" / "usage.json",
+            ledger_path=self.identity.data_dir / ".meta" / "leases.json",
+        )
         port = EgressPort(self.udi, self.gate, target_type=TARGET_TRADE,
                           target_id=to_did, purpose=purpose)
+        vd = view_digest(view_spec)
         packed = []
         for token in refs_in:
             ref = self._resolve_ref(token)
             if ref is None:
                 raise not_found(f"数据不存在: {token}")
             meta = self.vault.get_meta(ref) or {}
-            try:
-                raw, decision = port.fetch(ref, ACTION_BUNDLE_EXPORT, cap=cap,
-                                           purpose=purpose,
-                                           needs_reshare=not no_reshare)
-            except EgressDenied as exc:
-                raise self._deny(exc.decision, ACTION_BUNDLE_EXPORT,
+            # 判定先行（consume=False）：视图执行失败时不该先扣一次额度
+            decision = port.judge(ref, ACTION_BUNDLE_EXPORT, cap=cap,
+                                  purpose=purpose,
+                                  needs_reshare=not no_reshare,
+                                  consume=False)
+            if not decision["allowed"]:
+                try:
+                    lm.record_refusal(
+                        cap, reason=decision.get("polreason")
+                        or decision.get("reason_code") or "出站被拒",
+                        channel=channel, view_digest_value=vd)
+                    record_event(self.vault, ref, AUDIT_LEASE, {
+                        "event": "refused", "credential_id": cap.id(),
+                        "channel": channel,
+                        "reason_code": decision.get("reason_code"),
+                    })
+                except Exception:
+                    pass
+                raise self._deny(decision, ACTION_BUNDLE_EXPORT,
                                  target=to_did)
 
-            mime = (meta.get("mime") or "application/octet-stream")
-            if mime.startswith("text/") or mime in ("application/json",
-                                                    "application/xml"):
-                copy = anon.sanitize_text(raw.decode("utf-8", errors="ignore"),
-                                          source_ref=ref)
-                data, proof = copy.data, dict(copy.proof)
-            else:
-                data = raw
-                proof = {"mode": "binary", "pii_masked": 0, "pii_types": [],
-                         "reversible": True, "risk_level": "medium",
-                         "note": "二进制未做字段级脱敏，交付前请自行确认内容"}
+            try:
+                executed = execute_view_for_ref(
+                    self.vault, ref, view_spec, purpose=purpose)
+            except ViewRejected as exc:
+                raise CliError(
+                    f"披露规格执行被拒: {exc}", code="E_TRADE_BLOCKED",
+                    details={"passed": False, "blocks": [str(exc)],
+                             "warnings": [], "findings": []})
 
-            # 逐条留痕：整包一条会让「到底哪条出去了」查不出来
+            # 核销在返回前：写 delivered 回执（含 seq / view_digest /
+            # result_digest / rows / bytes），再加密打包
+            receipt = lm.consume(
+                cap, channel=channel, view_digest_value=executed["view_digest"],
+                result_digest=executed["result_digest"],
+                rows=executed["rows"], bytes_=len(executed["data"]))
             port.record_done(ACTION_BUNDLE_EXPORT, decision, ref=ref,
-                             size=len(data))
+                             size=len(executed["data"]))
+            record_event(self.vault, ref, AUDIT_LEASE, {
+                "event": "deliver",
+                "credential_id": cap.id(),
+                "receipt_id": receipt["receipt_id"],
+                "seq": receipt["seq"],
+                "channel": channel,
+                "aud": to_did,
+                "purpose": purpose,
+                "rows": executed["rows"],
+                "bytes": len(executed["data"]),
+                "view_kind": executed["view_kind"],
+                "view_digest": executed["view_digest"],
+                "result_digest": executed["result_digest"],
+            })
             packed.append({
-                "ref8": ref[:8], "name": meta.get("name") or f"{ref[:8]}.bin",
-                "mime": mime, "path": meta.get("path") or "/",
-                "summary": meta.get("summary") or "", "data": data,
-                "proof": proof,
+                "ref8": ref[:8], "name": meta.get("name") or f"{ref[:8]}.json",
+                "mime": "application/json",
+                "path": meta.get("path") or "/",
+                "summary": meta.get("summary") or "",
+                "data": executed["data"],
+                "proof": executed["proof"],
+                "view_kind": executed["view_kind"],
+                "view_digest": executed["view_digest"],
             })
 
         license_terms = {
             "purpose": purpose,
             "no_reshare": no_reshare,
+            "channel": channel,
             "issued_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         if opts.get("--uses"):
@@ -4410,15 +4700,609 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
             overwrite=bool(opts.get("--overwrite")),
         )
 
-        print("\n📦 bundle 已生成")
+        print("\n📦 受限视图 bundle 已生成（只装视图 + 凭证引用，不含原条目密文）")
         print(f"   目录:     {result['path']}")
-        print(f"   条目:     {result['items']} 条（脱敏后共 {result['bytes']} 字节）")
+        print(f"   视图:     {result['items']} 条（共 {result['bytes']} 字节）")
         print(f"   收件人:   {to_did[:24]}…")
-        print(f"   用途:     {purpose}   再分发: {'禁止' if no_reshare else '允许'}")
+        print(f"   用途:     {purpose}   通道: {channel}   "
+              f"再分发: {'禁止' if no_reshare else '允许'}")
         print(f"   清单摘要: 见 {out_dir}/MANIFEST.sha256（`sha256sum -c` 可独立复核）")
-        print(f"   交付前请确认 {out_dir}/items/*.enc 只含脱敏副本")
+        print("   提示: 离线包落地即不可召回，撤销只约束后续；需真正可撤销请走在线交付")
         result["cap_id"] = cap.id()
+        result["view_kind"] = packed[0]["view_kind"]
+        result["view_digest"] = packed[0]["view_digest"]
+        result["channel"] = channel
         return result
+
+    def _trade_serve(self, args):
+        """临时开交付端点（F69：仅局域网/回环临时监听，无 NAT 穿透、无中继）。"""
+        _pos, opts = self._split_flags(args, valued=("--host", "--port", "--ttl"))
+        lan = bool(opts.get("--lan"))
+        host = str(opts.get("--host") or ("0.0.0.0" if lan else "127.0.0.1"))
+        port = self._opt_int(opts, "--port", 0) if "--port" in opts else 0
+        ttl = self._opt_int(opts, "--ttl", 600) if "--ttl" in opts else 600
+        if port < 0 or port > 65535:
+            raise usage_error("--port 须在 0..65535")
+        if ttl <= 0:
+            raise usage_error("--ttl 须为正整数（单位：秒）")
+        once = bool(opts.get("--once"))
+
+        from dsai.trading.delivery import DeliveryService, DeliveryServer
+
+        service = DeliveryService(self.vault, self.identity)
+        server = DeliveryServer(service, host=host, port=port,
+                                ttl_seconds=ttl, once=once)
+        server.start_background()
+        display_host = "127.0.0.1" if host == "0.0.0.0" else host
+        print("\n🌐 在线授权交付端点已开启（临时监听）")
+        print(f"   地址:   http://{host}:{server.port}/delivery")
+        if host == "0.0.0.0":
+            print(f"   局域网: 对方用 http://<本机局域网IP>:{server.port}/delivery 访问")
+            print("   注意:  --lan 监听所有网卡——仅在你信任当前局域网时使用")
+        else:
+            print(f"   回环:   仅本机可访问；要让对方连入请显式加 --lan（仅局域网）")
+        print(f"   身份:   {self.identity.did[:24]}…")
+        print(f"   期限:   {ttl} 秒" + ("（处理一次请求后自动关闭）" if once else ""))
+        print("   可达性: 仅局域网/回环临时监听（不做 NAT 穿透、不做中继）")
+        print("   说明:   凭证在此实时校验；撤销后下一次请求立即被拒并写 refused 回执")
+        try:
+            served = server.serve_forever()
+        except KeyboardInterrupt:
+            server.stop()
+            served = server.served
+        print(f"\n🌐 交付端点已关闭（共处理 {served} 个请求）")
+        return {"served": served, "host": host, "port": server.port,
+                "url": f"http://{display_host}:{server.port}/delivery",
+                "did": self.identity.did, "channel": "lan" if lan else "loopback"}
+
+    def _trade_fetch(self, args):
+        """买方持凭证向卖方端点请求一次在线交付（断网/撤销即失效）。"""
+        pos, opts = self._split_flags(
+            args, valued=("--cap", "--view", "--out", "--timeout"))
+        if not pos or "--cap" not in opts:
+            raise usage_error(
+                "用法: trade fetch <端点URL> --cap <凭证文件> "
+                "[--view JSON] [--out 结果文件] [--timeout 秒]")
+        url = pos[0]
+        cap_path = opts["--cap"]
+        try:
+            cap = Capability.from_json(Path(cap_path).read_text("utf-8"))
+        except FileNotFoundError:
+            raise not_found(f"凭证文件不存在: {cap_path}")
+        except Exception as exc:
+            raise usage_error(f"凭证文件无法解析: {exc}")
+        view_spec = self._parse_view_arg(opts.get("--view"))
+        timeout = float(self._opt_int(opts, "--timeout", 15)) \
+            if "--timeout" in opts else 15.0
+        if timeout <= 0:
+            raise usage_error("--timeout 须为正数（秒）")
+
+        from dsai.trading.delivery import DeliveryClient, DeliveryUnreachable
+
+        client = DeliveryClient(self.identity)
+        try:
+            res = client.fetch(url, cap, view_spec=view_spec, timeout=timeout)
+        except DeliveryUnreachable as exc:
+            raise CliError(
+                f"交付端点不可达（断网/未启动/端口已关闭）: {exc}",
+                code="E_DELIVERY_UNREACHABLE",
+                hint="在线交付要求端点可达；离线降级需另签 channel=offline 凭证走 bundle")
+        if res.get("decision") != "delivered":
+            receipt = res.get("receipt") or {}
+            reason = res.get("reason") or receipt.get("reason") or "被拒绝"
+            print("\n❌ 交付被拒（已写 refused 回执，不消耗次数）")
+            print(f"   原因:   {reason}")
+            print(f"   回执:   {receipt.get('receipt_id')}")
+            raise CliError(
+                f"交付被拒: {reason}", code="E_DELIVERY_REFUSED",
+                details={"decision": "refused", "reason": reason,
+                         "receipt": receipt})
+
+        receipt = res["receipt"]
+        out_path = opts.get("--out")
+        if out_path:
+            p = Path(out_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(res["result_bytes"])
+        print("\n✅ 在线交付完成（结果已端到端加密，明文未上链路）")
+        print(f"   回执:   {receipt.get('receipt_id')}  seq={receipt.get('seq')}")
+        print(f"   披露:   {receipt.get('view_digest')}")
+        print(f"   结果:   {receipt.get('rows')} 行 / {receipt.get('bytes')} 字节"
+              f"  digest={str(receipt.get('result_digest'))[:23]}…")
+        if receipt.get("remaining") is not None:
+            print(f"   剩余:   {receipt.get('remaining')} 次")
+        if out_path:
+            print(f"   已保存: {out_path}")
+        return {"decision": "delivered", "receipt": receipt,
+                "result": res.get("result"),
+                "path": str(out_path) if out_path else None}
+
+    def _trade_envelope(self, args):
+        """交易信封：listing / demand / match 跨端交换（先文件，HTTP 可选）。"""
+        if not args:
+            raise usage_error(
+                "用法: trade envelope export listing|demand|match ... | "
+                "trade envelope import <文件> | trade envelope peek <文件>")
+        sub = str(args[0]).lower()
+        rest = args[1:]
+        from dsai.trading.envelope import (
+            EnvelopeInvalid, build_envelope, read_envelope, verify_envelope,
+            write_envelope,
+        )
+
+        if sub == "export":
+            pos, opts = self._split_flags(rest, valued=("--to", "--out"))
+            if not pos:
+                raise usage_error(
+                    "用法: trade envelope export listing|demand <ID> --to <DID> "
+                    "[--out 文件] | trade envelope export match <挂牌ID> <需求ID> "
+                    "--to <DID> [--out 文件]")
+            kind = str(pos[0]).lower()
+            to_did = opts.get("--to") or None
+            out = opts.get("--out") or f"envelope-{kind}.json"
+            platform = self._market_platform()
+            if kind == "listing":
+                if len(pos) < 2:
+                    raise usage_error("用法: trade envelope export listing <挂牌ID> "
+                                      "--to <DID> [--out 文件]")
+                listing = platform.get_listing(pos[1])
+                if listing is None:
+                    raise CliError(f"挂牌不存在: {pos[1]}",
+                                   code="E_NO_SUCH_LISTING")
+                if listing.seller_did != self.identity.did:
+                    raise CliError(
+                        "只能导出本机挂牌的信封（导入的挂牌属于对方）",
+                        code="E_TRADE_BLOCKED")
+                payload = listing.to_dict()
+                eid = listing.listing_id
+            elif kind == "demand":
+                if len(pos) < 2:
+                    raise usage_error("用法: trade envelope export demand <需求ID> "
+                                      "--to <DID> [--out 文件]")
+                order = platform.get_order(pos[1])
+                if order is None:
+                    raise not_found(f"需求不存在: {pos[1]}")
+                if order.buyer_did != self.identity.did:
+                    raise CliError(
+                        "只能导出本机登记的需求信封（导入的需求属于对方）",
+                        code="E_TRADE_BLOCKED")
+                payload = order.to_dict()
+                eid = order.order_id
+            elif kind == "match":
+                if len(pos) < 3:
+                    raise usage_error(
+                        "用法: trade envelope export match <挂牌ID> <需求ID> "
+                        "--to <DID> [--out 文件]")
+                try:
+                    preview = platform.check_pair(pos[1], pos[2])
+                except KeyError as e:
+                    msg = str(e).strip("'")
+                    if "挂牌" in msg:
+                        raise CliError(msg, code="E_NO_SUCH_LISTING")
+                    raise not_found(msg)
+                if not preview["ok"] or not preview["match"]:
+                    raise CliError(
+                        "条件不相容，不能导出匹配信封: "
+                        + "；".join(u["detail"] for u in preview["unsatisfied"]),
+                        code="E_TRADE_BLOCKED")
+                match = preview["match"]
+                if self.identity.did not in (match.get("seller_did"),
+                                             match.get("buyer_did")):
+                    raise CliError("匹配信封只能由当事一方导出",
+                                   code="E_TRADE_BLOCKED")
+                payload = match
+                eid = f"{match['listing_id']}->{match['order_id']}"
+            else:
+                raise usage_error(
+                    f"未知信封类型: {kind!r}（可选: listing / demand / match）")
+            try:
+                env = build_envelope(kind, payload, identity=self.identity,
+                                     recipient_did=to_did)
+            except EnvelopeInvalid as exc:
+                raise CliError(f"信封构造失败: {exc}", code="E_ENVELOPE_INVALID")
+            p = write_envelope(out, env)
+            print(f"\n✉️  交易信封已导出（{kind}，已签名）")
+            print(f"   标识:   {eid}")
+            print(f"   来源:   {self.identity.did[:24]}…")
+            print(f"   收件人: {(to_did or '不限')[:24]}…")
+            print(f"   文件:   {p}")
+            return {"kind": kind, "id": eid, "path": str(p),
+                    "sender_did": env["sender_did"],
+                    "recipient_did": env.get("recipient_did"),
+                    "envelope_id": env.get("envelope_id")}
+
+        if sub in ("import", "peek"):
+            if not rest:
+                raise usage_error(f"用法: trade envelope {sub} <文件>")
+            path = rest[0]
+            try:
+                env = read_envelope(path)
+                info = verify_envelope(env)
+            except FileNotFoundError as exc:
+                raise not_found(str(exc))
+            except EnvelopeInvalid as exc:
+                raise CliError(f"信封校验失败: {exc}", code="E_ENVELOPE_INVALID")
+            if sub == "peek":
+                print(f"\n✉️  信封校验通过（{info['kind']}）")
+                print(f"   来源:   {info['sender_did'][:24]}…")
+                print(f"   收件人: {(info['recipient_did'] or '不限')[:24]}…")
+                print(f"   时间:   {info['created']}")
+                return {"kind": info["kind"],
+                        "envelope_id": info["envelope_id"],
+                        "sender_did": info["sender_did"],
+                        "recipient_did": info["recipient_did"],
+                        "created": info["created"]}
+            platform = self._market_platform()
+            try:
+                result = platform.import_envelope(
+                    env, local_did=self.identity.did)
+            except (EnvelopeInvalid, ValueError) as exc:
+                raise CliError(f"信封导入被拒: {exc}", code="E_ENVELOPE_INVALID")
+            state = "已导入" if result.get("imported") else "已存在（跳过重复）"
+            print(f"\n✉️  交易信封 {state}（{result['kind']}）")
+            print(f"   标识:   {result['id']}")
+            print(f"   来源:   {result['sender_did'][:24]}…")
+            return result
+
+        raise usage_error(
+            f"未知 envelope 子命令: {sub!r}（可选: export / import / peek）")
+
+    # ---- 交易期 T5：授权撮合目录（首个服务端组件，只收元数据/摘要） ----
+    def _trade_directory(self, args):
+        """授权撮合目录：条件引荐 + 元数据登记；不定价、不托管资金、不见明文。"""
+        if not args:
+            raise usage_error(
+                "用法: trade directory serve|status|publish|browse|refer|deal|deals ...")
+        sub = str(args[0]).lower()
+        rest = args[1:]
+        if sub == "serve":
+            return self._trade_directory_serve(rest)
+        if sub == "status":
+            return self._trade_directory_status(rest)
+        if sub == "publish":
+            return self._trade_directory_publish(rest)
+        if sub == "browse":
+            return self._trade_directory_browse(rest)
+        if sub == "refer":
+            return self._trade_directory_refer(rest)
+        if sub == "deal":
+            return self._trade_directory_deal(rest)
+        if sub == "deals":
+            return self._trade_directory_deals(rest)
+        raise usage_error(
+            f"未知 directory 子命令: {sub!r}"
+            "（可选: serve / status / publish / browse / refer / deal / deals）")
+
+    @staticmethod
+    def _directory_client(url, timeout=15.0):
+        from dsai.trading.directory import DirectoryClient, DirectoryUnreachable
+        try:
+            return DirectoryClient(url, timeout=timeout)
+        except DirectoryUnreachable as exc:
+            raise CliError(
+                f"目录地址非法: {exc}", code="E_DIRECTORY_UNREACHABLE",
+                hint="用法: --url http://127.0.0.1:<端口>")
+
+    @staticmethod
+    def _directory_error(exc):
+        from dsai.trading.directory import (
+            DirectoryRejected, DirectoryUnreachable,
+        )
+        if isinstance(exc, DirectoryUnreachable):
+            return CliError(
+                f"目录不可达（未启动/端口已关闭/地址错误）: {exc}",
+                code="E_DIRECTORY_UNREACHABLE",
+                hint="先在目录主机启动: dsai trade directory serve --port <端口>")
+        status = getattr(exc, "status", 400)
+        code = "E_NOT_FOUND" if status == 404 else "E_DIRECTORY_REJECTED"
+        return CliError(f"目录拒绝: {exc}", code=code)
+
+    @staticmethod
+    def _directory_timeout(opts):
+        timeout = float(DSAIOS._opt_int(opts, "--timeout", 15)) \
+            if "--timeout" in opts else 15.0
+        if timeout <= 0:
+            raise usage_error("--timeout 须为正数（秒）")
+        return timeout
+
+    def _trade_directory_serve(self, args):
+        """启动授权撮合目录服务（默认仅回环；无价格/余额/充值/提现/托管路由）。"""
+        _pos, opts = self._split_flags(
+            args, valued=("--host", "--port", "--ttl", "--store"))
+        lan = bool(opts.get("--lan"))
+        host = str(opts.get("--host") or ("0.0.0.0" if lan else "127.0.0.1"))
+        port = self._opt_int(opts, "--port", 0) if "--port" in opts else 0
+        ttl = self._opt_int(opts, "--ttl", 0) if "--ttl" in opts else 0
+        if port < 0 or port > 65535:
+            raise usage_error("--port 须在 0..65535")
+        if ttl < 0:
+            raise usage_error("--ttl 须为非负整数（单位：秒；0 表示不自动关闭）")
+        once = bool(opts.get("--once"))
+        store = str(opts.get("--store")
+                    or (self.identity.data_dir / ".meta" / "directory.json"))
+
+        from dsai.trading.directory import DirectoryService, DirectoryServer
+
+        service = DirectoryService(store)
+        server = DirectoryServer(service, host=host, port=port,
+                                 ttl_seconds=ttl, once=once)
+        server.start_background()
+        display_host = "127.0.0.1" if host == "0.0.0.0" else host
+        print("\n🗂️  授权撮合目录已开启（首个服务端组件）")
+        print(f"   地址:   http://{host}:{server.port}")
+        if host == "0.0.0.0":
+            print(f"   局域网: 对方用 http://<本机局域网IP>:{server.port} 访问")
+            print("   注意:  --lan 监听所有网卡——仅在你信任当前局域网时使用")
+        else:
+            print("   回环:   仅本机可访问；要跨机请显式加 --lan（仅局域网）")
+        print(f"   存储:   {store}")
+        print(f"   期限:   {'不自动关闭（Ctrl-C 停止）' if not ttl else str(ttl) + ' 秒'}"
+              + ("（处理一次请求后自动关闭）" if once else ""))
+        print("   边界:   只收元数据与披露摘要；不定价、不托管资金、不见明文")
+        print("   路由:   GET /health /listings /demands /refer /deals；"
+              "POST /listings /demands /deals（无价格/余额入口）")
+        try:
+            served = server.serve_forever()
+        except KeyboardInterrupt:
+            server.stop()
+            served = server.served
+        print(f"\n🗂️  目录已关闭（共处理 {served} 个请求）")
+        return {"served": served, "host": host, "port": server.port,
+                "url": f"http://{display_host}:{server.port}",
+                "store": store, "listings": len(service.listings),
+                "demands": len(service.demands), "deals": len(service.deals),
+                "channel": "lan" if lan else "loopback"}
+
+    def _trade_directory_status(self, args):
+        _pos, opts = self._split_flags(args, valued=("--url", "--timeout"))
+        if "--url" not in opts:
+            raise usage_error("用法: trade directory status --url <目录URL>")
+        from dsai.trading.directory import (
+            DirectoryRejected, DirectoryUnreachable,
+        )
+        client = self._directory_client(opts["--url"],
+                                        self._directory_timeout(opts))
+        try:
+            res = client.health()
+        except (DirectoryRejected, DirectoryUnreachable) as exc:
+            raise self._directory_error(exc)
+        print("\n🗂️  目录状态")
+        print(f"   协议:   {res.get('service')}")
+        print(f"   开放:   挂牌 {res.get('listings')} 条 / 需求 {res.get('demands')} 条"
+              f" / 成交事件 {res.get('deals')} 条")
+        print(f"   定价:   {'有（异常）' if res.get('pricing') else '无（目录不定价）'}"
+              f"   资金托管: {'有（异常）' if res.get('custody') else '无（不托管资金）'}")
+        return res
+
+    def _trade_directory_publish(self, args):
+        pos, opts = self._split_flags(args, valued=("--url", "--timeout"))
+        if len(pos) < 2 or "--url" not in opts:
+            raise usage_error(
+                "用法: trade directory publish listing <挂牌ID> --url <目录URL> | "
+                "trade directory publish demand <需求ID> --url <目录URL>")
+        kind = str(pos[0]).lower()
+        ident = pos[1]
+        from dsai.trading.directory import (
+            DirectoryRejected, DirectoryUnreachable,
+        )
+        from dsai.trading.envelope import EnvelopeInvalid, build_envelope
+
+        platform = self._market_platform()
+        client = self._directory_client(opts["--url"],
+                                        self._directory_timeout(opts))
+        if kind == "listing":
+            listing = platform.get_listing(ident)
+            if listing is None:
+                raise CliError(f"挂牌不存在: {ident}", code="E_NO_SUCH_LISTING")
+            if listing.seller_did != self.identity.did:
+                raise CliError(
+                    "只能发布本机挂牌到目录（导入的挂牌属于对方）",
+                    code="E_TRADE_BLOCKED")
+            if listing.status not in ("open", "withdrawn"):
+                raise CliError(
+                    f"目录只登记 open 状态的挂牌（当前 {listing.status}）",
+                    code="E_TRADE_BLOCKED")
+            payload = listing.to_dict()
+            try:
+                env = build_envelope("listing", payload, identity=self.identity)
+                res = client.publish_listing(env)
+            except EnvelopeInvalid as exc:
+                raise CliError(f"信封构造失败: {exc}", code="E_ENVELOPE_INVALID")
+            except (DirectoryRejected, DirectoryUnreachable) as exc:
+                raise self._directory_error(exc)
+            state = ("已撤回" if res.get("withdrawn")
+                     else "已登记" if res.get("registered")
+                     else "已存在（跳过重复）")
+            print(f"\n🗂️  挂牌元数据{state}（无正文、无价格）")
+            print(f"   挂牌:     {res.get('id')}")
+            print(f"   引用摘要: {res.get('ref8')}（只存前 8 位，不存完整引用）")
+            print(f"   披露摘要: {res.get('disclosure_digest')}")
+            return {**res, "url": opts["--url"],
+                    "envelope_id": env.get("envelope_id")}
+
+        if kind == "demand":
+            order = platform.get_order(ident)
+            if order is None:
+                raise not_found(f"需求不存在: {ident}")
+            if order.buyer_did != self.identity.did:
+                raise CliError(
+                    "只能发布本机登记的需求到目录（导入的需求属于对方）",
+                    code="E_TRADE_BLOCKED")
+            if order.status not in ("open", "withdrawn"):
+                raise CliError(
+                    f"目录只登记 open 状态的需求（当前 {order.status}）",
+                    code="E_TRADE_BLOCKED")
+            payload = order.to_dict()
+            try:
+                env = build_envelope("demand", payload, identity=self.identity)
+                res = client.publish_demand(env)
+            except EnvelopeInvalid as exc:
+                raise CliError(f"信封构造失败: {exc}", code="E_ENVELOPE_INVALID")
+            except (DirectoryRejected, DirectoryUnreachable) as exc:
+                raise self._directory_error(exc)
+            state = ("已撤回" if res.get("withdrawn")
+                     else "已登记" if res.get("registered")
+                     else "已存在（跳过重复）")
+            print(f"\n🗂️  需求元数据{state}（无正文、无价格；necessity 不入目录）")
+            print(f"   需求:     {res.get('id')}")
+            print(f"   披露摘要: {res.get('wanted_view_digest')}")
+            return {**res, "url": opts["--url"],
+                    "envelope_id": env.get("envelope_id")}
+
+        raise usage_error(f"未知发布类型: {kind!r}（可选: listing / demand）")
+
+    def _trade_directory_browse(self, args):
+        _pos, opts = self._split_flags(
+            args, valued=("--url", "--purpose", "--schema", "--domain",
+                          "--classification", "--timeout"))
+        if "--url" not in opts:
+            raise usage_error(
+                "用法: trade directory browse --url <目录URL> [--purpose 用途] "
+                "[--schema S] [--domain 领域] [--classification 分类] [--demands]")
+        if "--purpose" in opts and opts["--purpose"] not in PURPOSES:
+            raise usage_error(
+                f"用途非法: {opts['--purpose']!r}（可选: {', '.join(PURPOSES)}）")
+        from dsai.trading.directory import (
+            DirectoryRejected, DirectoryUnreachable,
+        )
+        client = self._directory_client(opts["--url"],
+                                        self._directory_timeout(opts))
+        try:
+            if "--demands" in opts:
+                res = client.browse_demands(
+                    purpose=opts.get("--purpose"),
+                    schema=opts.get("--schema"),
+                    domain=opts.get("--domain"))
+                rows = res.get("demands") or []
+                print(f"\n🗂️  目录需求元数据（{len(rows)} 条；无正文、无价格）")
+                for d in rows:
+                    print(f"   {d['order_id']}  purpose={d.get('purpose')}  "
+                          f"ttl={d.get('ttl_hours') or '不限'}  "
+                          f"uses={d.get('uses') or '不限'}  "
+                          f"domain={d.get('domain') or '-'}")
+                return res
+            res = client.browse_listings(
+                purpose=opts.get("--purpose"),
+                schema=opts.get("--schema"),
+                domain=opts.get("--domain"),
+                classification=opts.get("--classification"))
+            rows = res.get("listings") or []
+            print(f"\n🗂️  目录挂牌元数据（{len(rows)} 条；无正文、无价格）")
+            for l in rows:
+                print(f"   {l['listing_id']}  [{l.get('status')}]  "
+                      f"class={l.get('classification')}  purpose={l.get('purpose')}  "
+                      f"terms={(l.get('terms') or {}).get('basis')}  "
+                      f"domain={l.get('domain') or '-'}  ref8={l.get('ref8')}")
+            return res
+        except (DirectoryRejected, DirectoryUnreachable) as exc:
+            raise self._directory_error(exc)
+
+    def _trade_directory_refer(self, args):
+        _pos, opts = self._split_flags(
+            args, valued=("--url", "--demand", "--listing", "--timeout"))
+        if "--url" not in opts or (bool(opts.get("--demand"))
+                                   == bool(opts.get("--listing"))):
+            raise usage_error(
+                "用法: trade directory refer --url <目录URL> "
+                "(--demand <需求ID> | --listing <挂牌ID>)")
+        from dsai.trading.directory import (
+            DirectoryRejected, DirectoryUnreachable,
+        )
+        client = self._directory_client(opts["--url"],
+                                        self._directory_timeout(opts))
+        try:
+            res = client.refer(order_id=opts.get("--demand"),
+                               listing_id=opts.get("--listing"))
+        except (DirectoryRejected, DirectoryUnreachable) as exc:
+            raise self._directory_error(exc)
+        matches = res.get("matches") or []
+        if res.get("for") == "demand":
+            print(f"\n🗂️  条件引荐：需求 {res.get('demand_id')} 的相容挂牌"
+                  f"（{len(matches)} 条；不排序、无价格）")
+            for m in matches:
+                print(f"   {m['listing_id']}  seller={m['seller_did'][:24]}…  "
+                      f"class={m.get('classification')}  purpose={m.get('purpose')}  "
+                      f"domain={m.get('domain') or '-'}  "
+                      f"disclosure={m.get('disclosure_digest')}")
+        else:
+            print(f"\n🗂️  条件引荐：挂牌 {res.get('listing_id')} 的相容需求"
+                  f"（{len(matches)} 条；不排序、无价格）")
+            for m in matches:
+                print(f"   {m['order_id']}  buyer={m['buyer_did'][:24]}…  "
+                      f"purpose={m.get('purpose')}  "
+                      f"ttl={m.get('ttl_hours') or '不限'}  "
+                      f"uses={m.get('uses') or '不限'}")
+        return res
+
+    def _trade_directory_deal(self, args):
+        pos, opts = self._split_flags(
+            args, valued=("--url", "--credential", "--timeout"))
+        if len(pos) < 2 or "--url" not in opts or "--credential" not in opts:
+            raise usage_error(
+                "用法: trade directory deal <挂牌ID> <需求ID> "
+                "--credential <凭证ID> --url <目录URL>")
+        lid, oid = pos[0], pos[1]
+        from dsai.trading.directory import (
+            DirectoryRejected, DirectoryUnreachable,
+        )
+        from dsai.trading.envelope import EnvelopeInvalid, build_envelope
+
+        platform = self._market_platform()
+        if not platform.has_listing(lid):
+            raise CliError(f"挂牌不存在: {lid}", code="E_NO_SUCH_LISTING")
+        if platform.get_order(oid) is None:
+            raise not_found(f"需求不存在: {oid}")
+        try:
+            preview = platform.check_pair(lid, oid)
+        except KeyError as e:
+            raise not_found(str(e).strip("'"))
+        if not preview["ok"] or not preview["match"]:
+            raise CliError(
+                "条件不相容，不能登记成交事件: "
+                + "；".join(u["detail"] for u in preview["unsatisfied"]),
+                code="E_TRADE_BLOCKED")
+        match = dict(preview["match"])
+        if self.identity.did not in (match.get("seller_did"),
+                                     match.get("buyer_did")):
+            raise CliError("成交事件只能由当事一方登记", code="E_TRADE_BLOCKED")
+        match["credential_id"] = opts["--credential"]
+        client = self._directory_client(opts["--url"],
+                                        self._directory_timeout(opts))
+        try:
+            env = build_envelope("match", match, identity=self.identity)
+            res = client.record_deal(env)
+        except EnvelopeInvalid as exc:
+            raise CliError(f"信封构造失败: {exc}", code="E_ENVELOPE_INVALID")
+        except (DirectoryRejected, DirectoryUnreachable) as exc:
+            raise self._directory_error(exc)
+        state = "已登记" if res.get("registered") else "已存在（跳过重复）"
+        print(f"\n🗂️  成交事件{state}（只记条款与凭证 ID，无金额）")
+        print(f"   事件:     {res.get('id')}")
+        print(f"   凭证:     {res.get('credential_id')}")
+        return {**res, "url": opts["--url"],
+                "envelope_id": env.get("envelope_id")}
+
+    def _trade_directory_deals(self, args):
+        _pos, opts = self._split_flags(args, valued=("--url", "--timeout"))
+        if "--url" not in opts:
+            raise usage_error("用法: trade directory deals --url <目录URL>")
+        from dsai.trading.directory import (
+            DirectoryRejected, DirectoryUnreachable,
+        )
+        client = self._directory_client(opts["--url"],
+                                        self._directory_timeout(opts))
+        try:
+            res = client.deals()
+        except (DirectoryRejected, DirectoryUnreachable) as exc:
+            raise self._directory_error(exc)
+        rows = res.get("deals") or []
+        print(f"\n🗂️  目录成交事件（{len(rows)} 条；只含条款与凭证 ID，无金额）")
+        for d in rows:
+            print(f"   {d.get('deal_id')}  {d.get('listing_id')} ↔ "
+                  f"{d.get('order_id')}  cred={d.get('credential_id')}  "
+                  f"purpose={d.get('purpose')}  "
+                  f"terms={(d.get('terms') or {}).get('basis')}")
+        return res
 
     def _trade_inspect_bundle(self, args):
         path = args[0] if args else ""
@@ -4482,35 +5366,44 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
     def _trade_anonymize(self, args):
         ref = args[0] if args else ""
         if not ref:
-            print("用法: trade anonymize <引用>")
-            return
+            raise usage_error("用法: trade anonymize <引用>")
         data = self.vault.get(ref)
         if data is None:
-            print("❌ 数据不存在")
-            return
+            raise not_found(f"数据不存在: {ref}")
         anon = Anonymizer()
         text = data.decode("utf-8", errors="ignore")
         copy = anon.sanitize_text(text, source_ref=ref)
-        print("\n🧼 脱敏副本已生成（附可逆性证明报告）")
+        print("\n🧼 脱敏结果已生成（附重标识风险报告）")
         print(f"   源引用: {ref[:16]}…")
         print(f"   脱敏 PII: {copy.proof['pii_masked']} 处")
         if copy.proof["pii_types"]:
             print(f"   类型: {', '.join(copy.proof['pii_types'])}")
         print(f"   风险级别: {copy.risk_level}（可逆={copy.is_reversible}）")
         print(f"   报告: {copy.proof['note']}")
-        print(f"   （交付物为去标识化副本，原始明文未离开主权内核）")
+        print("   （原文明文未离开主权内核；交付只能是通过披露规格的受限视图）")
+        return {"ref": ref, "pii_masked": copy.proof["pii_masked"],
+                "pii_types": list(copy.proof["pii_types"]),
+                "risk_level": copy.risk_level,
+                "reversible": copy.is_reversible,
+                "note": copy.proof["note"]}
 
     def _trade_revoke(self, args):
         if not args:
-            print("用法: trade revoke <凭证ID>")
-            return
+            raise usage_error("用法: trade revoke <凭证ID>")
         cid = args[0]
         lm = LeaseManager(
             self.identity,
             revocation_path=self.identity.data_dir / ".meta" / "revocations.json",
+            ledger_path=self.identity.data_dir / ".meta" / "leases.json",
         )
+        if not lm.has_credential(cid):
+            raise CliError(
+                f"未找到授权凭证: {cid}（本机台账无记录，无有效授权可撤）",
+                code="E_NO_VALID_LEASE",
+            )
         lm.revoke(cid)
         print(f"\n✅ 已撤销凭证 {cid[:24]}…（立即失效）")
+        return {"revoked": cid}
 
     def _trade_leases(self):
         lm = LeaseManager(
@@ -4521,13 +5414,16 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
         active = lm.list_active()
         if not active:
             print("\n（暂无活跃 lease）")
-            return
-        print(f"\n📜 活跃使用权凭证（{len(active)} 张）")
+            return {"leases": []}
+        print(f"\n📜 活跃授权凭证（{len(active)} 张）")
         for rec in active:
             print(f"   {rec['id'][:16]}… → {rec['aud'][:20]}…")
             print(f"      用途={rec['purpose']}  次数上限={rec['limit']}  到期={rec['exp']}")
-            if rec.get("consideration"):
-                print(f"      对价={rec['consideration']['amount']} 钻")
+            if rec.get("terms"):
+                print(f"      条款={rec['terms'].get('basis')}")
+            if rec.get("view"):
+                print(f"      披露规格={(rec['view'] or {}).get('kind')}")
+        return {"leases": active}
 
     def _broker(self):
         """构造 TradeBroker（lease 凭证持久化到 .meta，与 trade lease/revoke/leases 共享）。"""
@@ -4539,89 +5435,448 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
         )
         return TradeBroker(self.vault, self.identity, lease_manager=lm)
 
-    def _trade_flow(self, trade_type, purpose=None, ttl=None, limit=None):
-        """TradeBroker 全闭环演示：合规审查 → 挂牌 → 撮合 → 清算 → 交付。
+    def _market_platform(self):
+        """持久化撮合市场（.meta/market.json；重启后挂牌/需求/成交仍在）。"""
+        return MarketPlatform(
+            store_path=str(self.identity.data_dir / ".meta" / "market.json"),
+            vault=self.vault,
+        )
 
-        返回 True 表示完成一笔成交；False 表示中途拦截/失败。
+    @staticmethod
+    def _default_view_for(classification, purpose):
+        """演示流程默认披露规格（sensitive 必须给）；非 sensitive 返回 None。"""
+        if classification != "sensitive":
+            return None
+        if purpose == "training":
+            return {"kind": "model_update", "dp": {"epsilon": 1.0}}
+        return {"kind": "aggregate", "group_by": ["group"],
+                "metrics": [{"name": "count"}], "min_group": 20,
+                "dp": {"epsilon": 1.0}}
+
+    def _trade_flow(self, trade_type, purpose=None, ttl=None, limit=None,
+                    view_spec=None):
+        """交易编排器全闭环演示：预检 → 审查 → 挂牌 → 匹配 → 复审 → 凭证 → 成交。
+
+        返回结构化结果（``settled`` 表示是否完成一笔授权成交）。
         """
+        if trade_type == "copy":
+            print("❌ 副本交易不提供：个人数据不可交易，只做授权使用（lease）")
+            return {"settled": False, "reason": "副本交易不提供"}
+        if trade_type != "lease":
+            print("❌ 交易类型非法：仅支持 lease 授权")
+            return {"settled": False, "reason": "交易类型非法"}
         items = list(self.vault.query())
         if not items:
             print("❌ 保险箱为空，请先 put 数据再交易")
-            return False
+            return {"settled": False, "reason": "保险箱为空"}
         ref = items[0]["ref"]
+        meta = self.vault.get_meta(ref) or {}
+        if view_spec is None:
+            view_spec = self._default_view_for(meta.get("classification"), purpose)
 
         broker = self._broker()
-        prep = broker.prepare_listing(ref, trade_type, purpose=purpose)
+        prep = broker.prepare_listing(ref, trade_type, purpose=purpose,
+                                      ttl_hours=ttl, limit=limit,
+                                      view_spec=view_spec)
         if not prep["passed"]:
             print("❌ 合规审查拦截，无法挂牌：")
             for b in prep["review"]["blocks"]:
                 print(f"   {b}")
             for w in prep["review"]["warnings"]:
                 print(f"   ⚠️  {w}")
-            return False
+            return {"settled": False, "reason": "合规审查拦截",
+                    "blocks": prep["review"]["blocks"]}
 
         listing = prep["listing"]
-        platform = MarketPlatform()
+        platform = MarketPlatform(vault=self.vault)
         lid = platform.list(listing)
-        print("\n🔗 交易编排器闭环（TradeBroker：合规 → 挂牌 → 撮合 → 清算 → 交付）")
-        print(f"   ① 合规通过 + 挂牌 {lid[:16]}…")
+        print("\n🔗 交易编排器闭环（TradeBroker：预检 → 审查 → 挂牌 → 匹配 → 复审 → 凭证 → 成交记录）")
+        print(f"   ① 预检通过 + 挂牌 {lid[:16]}…")
         print(f"      schema={listing.schema} 分类={listing.classification} "
-              f"挂牌价={listing.suggested_price} 钻  类型={trade_type}")
+              f"类型={trade_type}  条款={listing.terms.get('basis')}")
 
         buyer = "did:dsai:buyer-demo"
-        offer = listing.suggested_price + max(1, listing.suggested_price // 10)
-        oid = platform.bid(Order(buyer_did=buyer, listing_id=lid,
-                                 offer_price=offer, trade_type=trade_type,
-                                 purpose=purpose))
-        print(f"   ② 买方出价 {oid[:16]}…  出价={offer} 钻")
+        basis = (listing.terms or {}).get("basis", "none")
+        accepts = {"attribution": basis == "attribution",
+                   "reciprocal": basis == "reciprocal"}
+        oid = platform.bid(Order(
+            buyer_did=buyer, listing_id=lid, schema=listing.schema,
+            trade_type=trade_type, purpose=purpose,
+            ttl_hours=ttl, uses=limit, wanted_view=view_spec,
+            accepts=accepts, domain=listing.domain,
+        ))
+        print(f"   ② 需求登记 {oid[:16]}…  用途={listing.purpose}")
 
         matches = platform.match()
         if not matches:
-            print("   ❌ 未撮合（出价低于挂牌价）")
-            return False
-        m = matches[0]
+            print("   ❌ 未撮合（条件不相容）")
+            return {"settled": False, "reason": "未撮合"}
+        try:
+            m = platform.select_pair(lid, oid)
+        except ValueError as exc:
+            print(f"   ❌ 选定匹配被拒绝：{exc}")
+            return {"settled": False, "reason": str(exc)}
+        cred, deal = broker.settle_lease(platform, m, ttl_hours=ttl,
+                                        limit=limit, view_spec=view_spec)
+        print(f"   ③ 条件相容 → 成交前复审 → 签发授权凭证（条款 basis={deal.terms.get('basis')}）")
+        print(f"   ④ 授权凭证 {cred.id()}")
+        print(f"      被授权方 {buyer[:24]}…  用途={m.purpose}  "
+              f"有效期={ttl or '不限'}h  次数={limit or '不限'}")
+        print(f"   ⑤ 成交记录 {deal.deal_id[:16]}…（无明文，只留凭证/条款/时间戳）")
+        print("   （明文全程未离开主权内核，市场仅见 ref+元数据+凭证）")
+        return {"settled": True, "cap_id": cred.id(), "deal_id": deal.deal_id,
+                "offer_id": lid, "demand_id": oid, "terms": deal.terms}
 
-        if trade_type == "lease":
-            cred, trade = broker.settle_lease(platform, m, ttl_hours=ttl, limit=limit)
-            print(f"   ③ 撮合成交 + 签发授权凭证  成交价={trade.price} 钻")
-            print(f"   ④ 授权凭证 {cred.id()}")
-            print(f"      买方 {buyer[:24]}…  用途={m.purpose}  "
-                  f"有效期={ttl or '不限'}h  次数={limit or '不限'}")
-        else:
-            copy, trade = broker.settle_copy(platform, m)
-            print(f"   ③ 撮合成交 + 交付脱敏副本  成交价={trade.price} 钻")
-            print(f"   ④ 脱敏副本已交付  打码 {copy.proof['pii_masked']} 处  "
-                  f"风险={copy.risk_level}")
-        print(f"   ⑤ 成交审计 {trade.trade_id[:16]}…（无明文，只留凭证/对价/时间戳）")
-        print(f"   （明文全程未离开主权内核，平台仅见 ref+元数据+证明摘要）")
-        return True
-
+    # ------------------------------------------------------------------
+    # 授权撮合市场子命令（持久化；全部返回结构化数据）
+    # ------------------------------------------------------------------
     def _trade_market(self, args):
-        """数据市场撮合演示（中心化撮合，零知识托管）——走 TradeBroker 的 copy 闭环。"""
-        self._trade_flow("copy")
+        """授权撮合市场：offer / offers / withdraw / demand / match / accept / deals / demo。"""
+        sub = args[0].lower() if args else "demo"
+        rest = args[1:] if args else []
+        if sub == "demo":
+            return self._trade_flow("lease", purpose="analysis", ttl=24, limit=10)
+        if sub == "offer":
+            return self._trade_market_offer(rest)
+        if sub == "offers":
+            return self._trade_market_offers(rest)
+        if sub == "withdraw":
+            return self._trade_market_withdraw(rest)
+        if sub == "demand":
+            return self._trade_market_demand(rest)
+        if sub == "demands":
+            return self._trade_market_demands(rest)
+        if sub == "match":
+            return self._trade_market_match(rest)
+        if sub == "accept":
+            return self._trade_market_accept(rest)
+        if sub == "deals":
+            return self._trade_market_deals(rest)
+        raise usage_error(
+            f"未知 market 子命令: {sub}（候选: offer/offers/withdraw/demand/"
+            "demands/match/accept/deals/demo）")
+
+    def _trade_market_offer(self, args):
+        pos, opts = self._split_flags(
+            args, valued=("--purpose", "--ttl", "--limit", "--terms",
+                          "--desc", "--view", "--domain", "--claim"))
+        if not pos or "--purpose" not in opts:
+            raise usage_error(
+                "用法: trade market offer <引用> --purpose <用途> "
+                "[--ttl H] [--limit N] [--terms 条款] [--view JSON] "
+                "[--desc 说明] [--domain 领域] [--claim 分类]")
+        ref = self._resolve_ref(pos[0]) or pos[0]
+        if self.vault.get_meta(ref) is None:
+            raise not_found(f"数据不存在: {ref}")
+        purpose = opts["--purpose"]
+        if purpose not in PURPOSES:
+            raise usage_error(
+                f"用途非法: {purpose!r}（可选: {', '.join(PURPOSES)}）")
+        ttl = self._opt_int(opts, "--ttl")
+        limit = self._opt_int(opts, "--limit")
+        if ttl is not None and ttl <= 0:
+            raise usage_error("--ttl 须为正整数（单位：小时）")
+        if limit is not None and limit <= 0:
+            raise usage_error("--limit 须为正整数")
+        terms = {"basis": opts.get("--terms", "none")}
+        try:
+            validate_terms(terms)
+        except ValueError as e:
+            raise usage_error(f"条款非法: {e}")
+        view_spec = self._parse_view_arg(opts.get("--view"))
+
+        broker = self._broker()
+        prep = broker.prepare_listing(
+            ref, "lease", purpose=purpose, ttl_hours=ttl, limit=limit,
+            terms=terms, description=str(opts.get("--desc", "")),
+            claimed_classification=opts.get("--claim"),
+            view_spec=view_spec, domain=str(opts.get("--domain", "")),
+        )
+        if not prep["passed"]:
+            raise CliError(
+                "合规审查拦截，无法挂牌: " + "；".join(prep["review"]["blocks"]),
+                code="E_TRADE_BLOCKED",
+                details={"passed": False,
+                         "blocks": list(prep["review"]["blocks"]),
+                         "warnings": list(prep["review"]["warnings"]),
+                         "findings": list(prep["review"]["findings"])},
+            )
+        platform = self._market_platform()
+        try:
+            lid = platform.list(prep["listing"])
+        except ValueError as e:
+            raise CliError(f"挂牌被拒绝: {e}", code="E_TRADE_BLOCKED")
+        listing = prep["listing"]
+        print("\n🏷️  挂牌成功（Offer：无价格、无明文）")
+        print(f"   挂牌 ID: {lid}")
+        print(f"   分类:    {listing.classification}（由 vault 元数据派生）")
+        print(f"   用途:    {listing.purpose}   条款: {listing.terms.get('basis')}")
+        print(f"   上限:    期限={ttl or '不限'}h  次数={limit or '不限'}")
+        return {
+            "offer_id": lid, "listing_id": lid,
+            "classification": listing.classification,
+            "terms": listing.terms, "disclosure": listing.disclosure,
+            "constraints": listing.constraints,
+            "preflight": prep["preflight"], "review": prep["review"],
+        }
+
+    def _trade_market_offers(self, args):
+        platform = self._market_platform()
+        offers = platform.list_listings()
+        if not offers:
+            print("\n（暂无挂牌）")
+            return {"offers": []}
+        print(f"\n🏷️  挂牌列表（{len(offers)} 条）")
+        for o in offers:
+            print(f"   {o['listing_id']}  [{o['status']}]  "
+                  f"class={o.get('classification')} purpose={o.get('purpose')} "
+                  f"terms={(o.get('terms') or {}).get('basis')}")
+        return {"offers": offers}
+
+    def _trade_market_withdraw(self, args):
+        if not args:
+            raise usage_error("用法: trade market withdraw <挂牌ID>")
+        lid = args[0]
+        platform = self._market_platform()
+        if not platform.has_listing(lid):
+            raise CliError(f"挂牌不存在: {lid}", code="E_NO_SUCH_LISTING")
+        if not platform.cancel_listing(lid):
+            raise CliError(
+                f"挂牌 {lid} 当前状态不可撤回（已成交/已撤回）",
+                code="E_TRADE_BLOCKED")
+        print(f"\n✅ 已撤回挂牌 {lid}（未成交，状态 withdrawn）")
+        return {"withdrawn": lid, "status": "withdrawn"}
+
+    def _trade_market_demand(self, args):
+        pos, opts = self._split_flags(
+            args, valued=("--to", "--schema", "--purpose", "--ttl", "--uses",
+                          "--listing", "--domain", "--view", "--necessity"))
+        if "--to" not in opts or "--purpose" not in opts:
+            raise usage_error(
+                "用法: trade market demand --to <DID> --purpose <用途> "
+                "[--schema S] [--ttl H] [--uses N] [--listing 挂牌ID] "
+                "[--domain 领域] [--view JSON] [--accept-attribution] "
+                "[--accept-reciprocal] [--necessity JSON]")
+        purpose = opts["--purpose"]
+        if purpose not in PURPOSES:
+            raise usage_error(
+                f"用途非法: {purpose!r}（可选: {', '.join(PURPOSES)}）")
+        ttl = self._opt_int(opts, "--ttl")
+        uses = self._opt_int(opts, "--uses")
+        if ttl is not None and ttl <= 0:
+            raise usage_error("--ttl 须为正整数（单位：小时）")
+        if uses is not None and uses <= 0:
+            raise usage_error("--uses 须为正整数")
+        view_spec = self._parse_view_arg(opts.get("--view"))
+        necessity = {}
+        if opts.get("--necessity"):
+            try:
+                necessity = json.loads(str(opts["--necessity"]))
+            except json.JSONDecodeError as exc:
+                raise usage_error(f"--necessity 须为 JSON 对象: {exc}")
+            if not isinstance(necessity, dict):
+                raise usage_error("--necessity 须为 JSON 对象")
+        accepts = {
+            "attribution": "--accept-attribution" in opts,
+            "reciprocal": "--accept-reciprocal" in opts,
+        }
+        order = Order(
+            buyer_did=opts["--to"],
+            listing_id=opts.get("--listing"),
+            schema=str(opts.get("--schema", "")),
+            trade_type="lease", purpose=purpose, ttl_hours=ttl, uses=uses,
+            wanted_view=view_spec, necessity=necessity, accepts=accepts,
+            domain=str(opts.get("--domain", "")),
+        )
+        platform = self._market_platform()
+        try:
+            oid = platform.bid(order)
+        except ValueError as e:
+            raise usage_error(f"需求登记失败: {e}")
+        print("\n📨 需求已登记（Demand：无价格、无金额）")
+        print(f"   需求 ID: {oid}")
+        print(f"   用途:    {purpose}  期限={ttl or '不限'}h  次数={uses or '不限'}")
+        return {"demand_id": oid, "order_id": oid, "purpose": purpose,
+                "ttl_hours": ttl, "uses": uses, "accepts": accepts,
+                "wanted_view_kind": (view_spec or {}).get("kind")}
+
+    def _trade_market_demands(self, args):
+        """需求（Demand）列表——只读，供界面「收到的需求」与终端复查。"""
+        platform = self._market_platform()
+        demands = platform.list_orders()
+        if not demands:
+            print("\n（暂无需求）")
+            return {"demands": []}
+        print(f"\n📨 需求列表（{len(demands)} 条，无价格、无金额）")
+        for o in demands:
+            print(f"   {o['order_id']}  [{o['status']}]  → {o.get('buyer_did', '')[:24]}…  "
+                  f"purpose={o.get('purpose')}  ttl={o.get('ttl_hours') or '不限'}  "
+                  f"uses={o.get('uses') or '不限'}")
+        return {"demands": demands}
+
+    def _trade_market_match(self, args):
+        platform = self._market_platform()
+        matches = platform.match()
+        if not matches:
+            print("\n（暂无相容匹配）")
+            return {"matches": []}
+        print(f"\n🔗 条件相容匹配（{len(matches)} 对，不排序、无价格）")
+        for m in matches:
+            print(f"   {m.listing_id} ↔ {m.order_id}  purpose={m.purpose}  "
+                  f"terms={(m.terms or {}).get('basis')}")
+        return {"matches": [m.to_dict() for m in matches]}
+
+    def _trade_market_accept(self, args):
+        pos, opts = self._split_flags(
+            args, valued=("--ttl", "--limit", "--terms", "--view", "--save",
+                          "--channel"))
+        if len(pos) < 2:
+            raise usage_error(
+                "用法: trade market accept <挂牌ID> <需求ID> [--ttl H] "
+                "[--limit N] [--terms 条款] [--view JSON] "
+                "[--channel online|offline] [--save 凭证文件]")
+        lid, oid = pos[0], pos[1]
+        channel = opts.get("--channel") or CHANNEL_ONLINE
+        if channel not in CHANNELS:
+            raise usage_error(
+                f"--channel 非法: {channel!r}（可选: {', '.join(CHANNELS)}）")
+        platform = self._market_platform()
+        if not platform.has_listing(lid):
+            raise CliError(f"挂牌不存在: {lid}", code="E_NO_SUCH_LISTING")
+        order = platform.get_order(oid)
+        if order is None:
+            raise not_found(f"需求不存在: {oid}")
+        ttl = self._opt_int(opts, "--ttl")
+        limit = self._opt_int(opts, "--limit")
+        if ttl is not None and ttl <= 0:
+            raise usage_error("--ttl 须为正整数（单位：小时）")
+        if limit is not None and limit <= 0:
+            raise usage_error("--limit 须为正整数")
+        terms = None
+        if "--terms" in opts:
+            terms = {"basis": opts["--terms"]}
+            try:
+                validate_terms(terms)
+            except ValueError as e:
+                raise usage_error(f"条款非法: {e}")
+        view_spec = self._parse_view_arg(opts.get("--view"))
+
+        listing = platform.get_listing(lid)
+        # 先用登记信息做一次【成交前复审】（F11）：不合规不推进状态机
+        match_stub = Match(
+            listing_id=listing.listing_id, order_id=order.order_id,
+            seller_did=listing.seller_did, buyer_did=order.buyer_did,
+            data_ref=listing.data_ref, trade_type=listing.trade_type,
+            purpose=listing.purpose or order.purpose,
+            terms=dict(listing.terms or {"basis": "none"}),
+        )
+        broker = self._broker()
+        review, effective_view = broker.precheck_settlement(
+            platform, match_stub, ttl_hours=ttl, limit=limit,
+            view_spec=view_spec)
+        if not review["passed"]:
+            raise CliError(
+                "成交前复审拦截: " + "；".join(review["blocks"]),
+                code="E_TRADE_BLOCKED",
+                details={"passed": False, "blocks": list(review["blocks"]),
+                         "warnings": list(review["warnings"]),
+                         "findings": list(review["findings"])})
+        try:
+            match = platform.select_pair(lid, oid)
+        except KeyError as e:
+            msg = str(e).strip("'")
+            if "挂牌" in msg:
+                raise CliError(msg, code="E_NO_SUCH_LISTING")
+            raise not_found(msg)
+        except ValueError as e:
+            raise CliError(f"撮合选定被拒绝: {e}", code="E_TRADE_BLOCKED")
+        try:
+            cred, deal = broker.settle_lease(
+                platform, match, ttl_hours=ttl, limit=limit, terms=terms,
+                view_spec=effective_view, channel=channel, pre_reviewed=True)
+        except ValueError as e:
+            raise CliError(f"成交被拒绝: {e}", code="E_TRADE_BLOCKED")
+
+        save = opts.get("--save")
+        if save:
+            p = Path(save)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(cred.to_json(), encoding="utf-8")
+        print("\n✅ 成交完成：已签发授权凭证并记录成交（无金额、无明文）")
+        print(f"   凭证 ID: {cred.id()}")
+        print(f"   成交记录: {deal.deal_id}")
+        print(f"   受权方:  {match.buyer_did[:24]}…  用途={match.purpose}")
+        print(f"   条款:    {deal.terms.get('basis')}   通道: {channel}")
+        if save:
+            print(f"   凭证已保存: {p}")
+        return {
+            "cap_id": cred.id(), "deal_id": deal.deal_id,
+            "offer_id": lid, "demand_id": oid,
+            "aud": match.buyer_did, "res": match.data_ref,
+            "purpose": match.purpose, "exp": cred.exp, "limit": limit,
+            "terms": deal.terms, "channel": channel,
+            "view_digest": deal.view_digest,
+            "path": str(save) if save else None,
+        }
+
+    def _trade_market_deals(self, args):
+        platform = self._market_platform()
+        deals = platform.list_deals()
+        if not deals:
+            print("\n（暂无成交记录）")
+            return {"deals": []}
+        print(f"\n🧾 成交记录（{len(deals)} 条，只含凭证/条款/时间戳）")
+        for d in deals:
+            print(f"   {d['deal_id']}  cap={d['credential_id']}  "
+                  f"terms={(d.get('terms') or {}).get('basis')}  "
+                  f"at={d.get('recorded_at')}")
+        return {"deals": deals}
 
     def _trade_broker_demo(self, args):
-        """交易编排器演示：合规审查 → 挂牌 → 撮合 → 清算 → 交付（全闭环）。"""
-        trade_type = "copy"
-        purpose = None
-        ttl = limit = None
-        if "--type" in args:
-            trade_type = args[args.index("--type") + 1]
-        if trade_type not in ("lease", "copy"):
-            print("❌ --type 须为 lease 或 copy")
-            return
-        if "--purpose" in args:
-            purpose = args[args.index("--purpose") + 1]
-        if "--ttl" in args:
-            ttl = int(args[args.index("--ttl") + 1])
-        if "--limit" in args:
-            limit = int(args[args.index("--limit") + 1])
-        if trade_type == "lease" and not purpose:
-            print("❌ lease 交易须指定 --purpose（analysis/modeling/training）")
-            return
-        self._trade_flow(trade_type, purpose=purpose, ttl=ttl, limit=limit)
+        """交易编排器演示：预检 → 审查 → 挂牌 → 匹配 → 复审 → 凭证 → 成交记录。"""
+        pos, opts = self._split_flags(
+            args, valued=("--type", "--purpose", "--ttl", "--limit", "--view"))
+        trade_type = str(opts.get("--type", "lease"))
+        if trade_type == "copy":
+            raise CliError(
+                "副本交易不提供：个人数据不可交易，只做授权使用（lease）",
+                code="E_TRADE_FORBIDDEN",
+            )
+        if trade_type != "lease":
+            raise usage_error(f"--type 仅支持 lease（收到 {trade_type!r}）")
+        purpose = opts.get("--purpose")
+        if not purpose:
+            raise usage_error(
+                "lease 授权须指定 --purpose（analysis/modeling/training）")
+        if purpose not in PURPOSES:
+            raise usage_error(
+                f"用途非法: {purpose!r}（可选: {', '.join(PURPOSES)}）")
+        ttl = self._opt_int(opts, "--ttl")
+        limit = self._opt_int(opts, "--limit")
+        if ttl is not None and ttl <= 0:
+            raise usage_error("--ttl 须为正整数（单位：小时）")
+        if limit is not None and limit <= 0:
+            raise usage_error("--limit 须为正整数")
+        view_spec = self._parse_view_arg(opts.get("--view"))
+        return self._trade_flow("lease", purpose=purpose, ttl=ttl,
+                                limit=limit, view_spec=view_spec)
 
     def _trade_fed(self, args):
+        """隐私计算：联邦演示 / 跨设备端点 / 取本地更新 / 阈值聚合（T6）。"""
+        sub = (args[0].lower() if args else "demo")
+        if sub == "demo":
+            return self._trade_fed_demo(args[1:])
+        if sub == "serve":
+            return self._trade_fed_serve(args[1:])
+        if sub == "fetch":
+            return self._trade_fed_fetch(args[1:])
+        if sub == "aggregate":
+            return self._trade_fed_aggregate(args[1:])
+        raise usage_error(
+            "用法: trade fed demo | serve --data <JSON> ... | "
+            "fetch <URL> --cap <凭证文件> ... | aggregate <更新文件...> ...")
+
+    def _trade_fed_demo(self, args):
         """联邦学习演示（横向 FedAvg，数据不出本地 + 联合建模授权校验）。"""
         import numpy as np
         broker = self._broker()
@@ -4629,20 +5884,31 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
         print("\n🧠 联邦学习演示（横向 FedAvg + 联合建模授权校验）")
         # 授权校验：联合建模须持 modeling/training 用途 lease（federated ↔ lease 整合）
         items = list(self.vault.query())
+        auth = {}
         if items:
             ref = items[0]["ref"]
             modeling_cred = broker.lease_manager.issue(
                 "did:dsai:modeler", ref, purpose="modeling",
-                consideration={"amount": 30, "currency": "credits"})
+                terms={"basis": "grant"})
             analysis_cred = broker.lease_manager.issue(
                 "did:dsai:analyst", ref, purpose="analysis",
-                consideration={"amount": 30, "currency": "credits"})
+                terms={"basis": "grant"})
+            for _c, _p in ((modeling_cred, "modeling"),
+                           (analysis_cred, "analysis")):
+                record_event(self.vault, ref, AUDIT_LEASE, {
+                    "event": "issue", "credential_id": _c.id(),
+                    "aud": _c.aud, "purpose": _p,
+                    "terms_basis": "grant", "source": "fed",
+                })
             r_m = broker.authorize_federation(modeling_cred)
             r_a = broker.authorize_federation(analysis_cred)
+            auth["modeling"] = r_m["authorized"]
+            auth["analysis"] = r_a["authorized"]
             print(f"   [授权] modeling 用途 → {'✅ 通过' if r_m['authorized'] else '❌ 拒绝'}")
             print(f"   [授权] analysis 用途 → {'✅ 通过' if r_a['authorized'] else '❌ 拒绝'}（{r_a['reason']}）")
             broker.lease_manager.revoke(modeling_cred.id())
             r_r = broker.authorize_federation(modeling_cred)
+            auth["modeling_after_revoke"] = r_r["authorized"]
             print(f"   [授权] 撤销后 modeling → {'❌ 拒绝' if not r_r['authorized'] else '✅'}（{r_r['reason']}）")
         else:
             print("   ⚠️  保险箱为空，跳过授权签发演示（不影响 FedAvg 训练演示）")
@@ -4671,6 +5937,211 @@ trade 用法（交易期 — 数据价值变现，明文永不离开主权内核
                 print(f"   第 {round_i} 轮: 平均损失 {last_loss:.4f}")
         print(f"   （初始损失 {before:.4f} → 5 轮聚合后 {last_loss:.4f}，显著下降）")
         print(f"   不变式：各 client 只上传权重/样本数，原始数据 X/y 从未离开本地")
+        return {"authorization": auth, "rounds": 5,
+                "initial_loss": before, "final_loss": last_loss}
+
+    def _trade_fed_serve(self, args):
+        """跨设备联邦端点：本机持本地数据，只返回权重与样本数。"""
+        import numpy as np
+        _pos, opts = self._split_flags(
+            args, valued=("--data", "--host", "--port", "--ttl"))
+        if "--data" not in opts:
+            raise usage_error(
+                "用法: trade fed serve --data <本地训练数据JSON> "
+                "[--host H] [--port P] [--lan] [--ttl 秒] [--once]")
+        data_path = Path(opts["--data"])
+        if not data_path.is_file():
+            raise not_found(f"训练数据文件不存在: {data_path}")
+        try:
+            obj = json.loads(data_path.read_text("utf-8"))
+            X = np.asarray(obj["X"], dtype=np.float64)
+            y = np.asarray(obj["y"], dtype=np.float64)
+            local_client = FedClient(X, y)
+        except Exception as exc:
+            raise usage_error(
+                f"训练数据文件无法解析（需为含 X / y 的 JSON）: {exc}")
+        lan = bool(opts.get("--lan"))
+        host = str(opts.get("--host") or ("0.0.0.0" if lan else "127.0.0.1"))
+        port = self._opt_int(opts, "--port", 0) if "--port" in opts else 0
+        ttl = self._opt_int(opts, "--ttl", 600) if "--ttl" in opts else 600
+        if port < 0 or port > 65535:
+            raise usage_error("--port 须在 0..65535")
+        if ttl <= 0:
+            raise usage_error("--ttl 须为正整数（单位：秒）")
+        once = bool(opts.get("--once"))
+
+        service = FederationService(self.identity, local_client,
+                                    broker=self._broker(), vault=self.vault)
+        server = FederationServer(service, host=host, port=port,
+                                  ttl_seconds=ttl, once=once)
+        server.start_background()
+        display_host = "127.0.0.1" if host == "0.0.0.0" else host
+        print("\n🧠 联邦学习端点已开启（跨设备握手，只返回权重与样本数）")
+        print(f"   地址:   http://{host}:{server.port}/federation")
+        if host == "0.0.0.0":
+            print(f"   局域网: 对方用 http://<本机局域网IP>:{server.port}/federation 访问")
+            print("   注意:  --lan 监听所有网卡——仅在你信任当前局域网时使用")
+        else:
+            print("   回环:   仅本机可访问；要让对方连入请显式加 --lan（仅局域网）")
+        print(f"   身份:   {self.identity.did[:24]}…")
+        print("   数据:   本地训练数据仅在本机参与计算，原始 X/y 不出本机")
+        print("   鉴权:   每次请求须持本机签发的 modeling/training lease（channel=online）")
+        print(f"   期限:   {ttl} 秒" + ("（处理一次请求后自动关闭）" if once else ""))
+        print("   可达性: 仅局域网/回环临时监听（不做 NAT 穿透、不做中继）")
+        try:
+            served = server.serve_forever()
+        except KeyboardInterrupt:
+            server.stop()
+            served = server.served
+        print(f"\n🧠 联邦端点已关闭（共处理 {served} 个请求）")
+        return {"served": served, "host": host, "port": server.port,
+                "url": f"http://{display_host}:{server.port}/federation",
+                "did": self.identity.did,
+                "channel": "lan" if lan else "loopback"}
+
+    def _trade_fed_fetch(self, args):
+        """持 lease 向联邦端点取回一方本地更新（只含权重与样本数）。"""
+        pos, opts = self._split_flags(
+            args, valued=("--cap", "--steps", "--lr", "--round", "--out",
+                          "--timeout"))
+        if not pos or "--cap" not in opts:
+            raise usage_error(
+                "用法: trade fed fetch <联邦端点URL> --cap <凭证文件> "
+                "[--steps N] [--lr X] [--round R] [--out 更新文件] [--timeout 秒]")
+        url = pos[0]
+        cap_path = opts["--cap"]
+        try:
+            cred = Capability.from_json(Path(cap_path).read_text("utf-8"))
+        except FileNotFoundError:
+            raise not_found(f"凭证文件不存在: {cap_path}")
+        except Exception as exc:
+            raise usage_error(f"凭证文件无法解析: {exc}")
+        steps = self._opt_int(opts, "--steps", 1) if "--steps" in opts else 1
+        if steps < 0:
+            raise usage_error("--steps 须为非负整数")
+        lr = 0.1
+        if "--lr" in opts:
+            try:
+                lr = float(opts["--lr"])
+            except (TypeError, ValueError):
+                raise usage_error("--lr 须为正数")
+            if not (lr > 0):
+                raise usage_error("--lr 须为正数")
+        round_id = opts.get("--round")
+        if "--round" in opts:
+            try:
+                round_id = int(round_id)
+            except (TypeError, ValueError):
+                pass
+        timeout = float(self._opt_int(opts, "--timeout", 15)) \
+            if "--timeout" in opts else 15.0
+        if timeout <= 0:
+            raise usage_error("--timeout 须为正数（秒）")
+
+        client = FederationClient(self.identity)
+        try:
+            res = client.fetch(url, cred, steps=steps, lr=lr,
+                               round_id=round_id, timeout=timeout)
+        except FederationUnreachable as exc:
+            raise CliError(
+                f"联邦端点不可达（断网/未启动/端口关闭）: {exc}",
+                code="E_FEDERATION_UNREACHABLE",
+                hint="请先在对端启动: dsai trade fed serve --data <本地数据JSON>")
+        if res.get("decision") != "updated":
+            receipt = res.get("receipt") or {}
+            reason = res.get("reason") or receipt.get("reason") or "被拒绝"
+            print("\n❌ 联邦握手被拒（已写 refused 回执，不消耗次数）")
+            print(f"   原因:   {reason}")
+            print(f"   回执:   {receipt.get('receipt_id')}")
+            raise CliError(
+                f"联邦握手被拒: {reason}", code="E_FEDERATION_REFUSED",
+                details={"decision": "refused", "reason": reason,
+                         "receipt": receipt})
+        receipt = res["receipt"]
+        update = res["update"]
+        out_path = opts.get("--out")
+        if out_path:
+            p = Path(out_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(update, ensure_ascii=False, indent=2),
+                         encoding="utf-8")
+        print("\n✅ 联邦本地更新已取回（只含权重与样本数，原始 X/y 未出本机）")
+        print(f"   回执:   {receipt.get('receipt_id')}  seq={receipt.get('seq')}")
+        print(f"   样本数: {update.get('n')}  维度: {len(update.get('weights') or [])}")
+        if receipt.get("remaining") is not None:
+            print(f"   剩余:   {receipt.get('remaining')} 次")
+        if out_path:
+            print(f"   已保存: {out_path}")
+        return {"decision": "updated", "receipt": receipt, "update": update,
+                "path": str(out_path) if out_path else None}
+
+    def _trade_fed_aggregate(self, args):
+        """聚合多方本地更新（FedAvg + 披露阈值 + 可选 DP 种子可复现）。"""
+        pos, opts = self._split_flags(
+            args, valued=("--min-group", "--dp-epsilon", "--seed", "--out"))
+        if not pos:
+            raise usage_error(
+                "用法: trade fed aggregate <更新文件...> [--min-group N] "
+                "[--dp-epsilon E] [--seed S] [--out 模型文件]")
+        min_group = (self._opt_int(opts, "--min-group", 20)
+                     if "--min-group" in opts else 20)
+        if min_group < 20:
+            raise usage_error("--min-group 须为 ≥ 20 的整数（披露阈值下限）")
+        dp_epsilon = None
+        if "--dp-epsilon" in opts:
+            try:
+                dp_epsilon = float(opts["--dp-epsilon"])
+            except (TypeError, ValueError):
+                raise usage_error("--dp-epsilon 须为正数")
+            if not (dp_epsilon > 0):
+                raise usage_error("--dp-epsilon 须为正数")
+        seed = self._opt_int(opts, "--seed") if "--seed" in opts else None
+        updates = []
+        for p in pos:
+            path = Path(p)
+            if not path.is_file():
+                raise not_found(f"更新文件不存在: {p}")
+            try:
+                obj = json.loads(path.read_text("utf-8"))
+            except Exception as exc:
+                raise usage_error(f"更新文件无法解析（{p}）: {exc}")
+            if isinstance(obj, dict) and isinstance(obj.get("update"), dict):
+                obj = obj["update"]
+            try:
+                updates.append(FederationClient.validate_update(obj))
+            except FederationRequestError as exc:
+                raise usage_error(f"更新文件非法（{p}）: {exc}")
+        try:
+            result = FederationClient().aggregate(
+                updates, min_group=min_group, dp_epsilon=dp_epsilon,
+                seed=seed)
+        except DisclosureThresholdError as exc:
+            print("\n❌ 聚合被拒：样本数低于披露阈值")
+            print(f"   原因:   {exc}")
+            raise CliError(
+                str(exc), code="E_DISCLOSURE_THRESHOLD",
+                details={"min_group": min_group,
+                         "samples": sum(u["n"] for u in updates)})
+        weights = [float(w) for w in result["weights"]]
+        out_obj = {"weights": weights, "bias": float(result["bias"]),
+                   "n": int(result["n"])}
+        out_path = opts.get("--out")
+        if out_path:
+            p = Path(out_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(out_obj, ensure_ascii=False, indent=2),
+                         encoding="utf-8")
+        print("\n✅ 联邦聚合完成（FedAvg 按样本数加权"
+              + ("，DP 噪声已叠加" if dp_epsilon is not None else "") + "）")
+        print(f"   参与方: {len(updates)} 方 / 聚合样本数 {out_obj['n']}"
+              f"（披露阈值 {min_group}）")
+        print(f"   维度:   {len(weights)}  偏置 {out_obj['bias']:.6f}")
+        if out_path:
+            print(f"   已保存: {out_path}")
+        return {"weights": weights, "bias": out_obj["bias"], "n": out_obj["n"],
+                "participants": len(updates), "min_group": min_group,
+                "dp_epsilon": dp_epsilon, "seed": seed,
+                "path": str(out_path) if out_path else None}
 
     def _cmd_oblivion(self, cmd):
         """消亡期：冷数据识别 + 不可逆销毁（遗忘权）"""

@@ -1,25 +1,37 @@
-"""DSAI-OS 交易期 — 数据价值变现层测试
+"""DSAI-OS 交易期 — 授权层测试（T1 语义矫正后的新语义）
 
-覆盖四模块：授权凭证（lease）、脱敏副本+可逆性证明（anonymize）、
-AI 定价辅助（pricing）、合规审查（compliance）。
+覆盖四模块：授权凭证（lease：用途/期限/次数/非货币条款/能力）、脱敏披露
+（anonymize）、价值评估（pricing：价值档，无售价）、合规审查（compliance：
+copy 一律拒、sensitive 从严档）。
+
+本文件按 T1 的新语义重写：旧断言守护的是「脱敏后可卖副本」「对价=钻」
+这些已被推翻的前提。
 """
 
 import pytest
 
 from dsai.core.identity import SovereignIdentity
 from dsai.core.vault import DataVault
-from dsai.core.udi import UDI, UDIPacket
 from dsai.core.capability import Capability
 
 from dsai.trading.lease import (
     LeaseManager,
     PURPOSES,
+    TERMS_BASIS,
+    validate_terms,
     lease_purpose,
-    lease_consideration,
+    lease_terms,
+    lease_view,
 )
+
+AGG_VIEW = {
+    "kind": "aggregate", "group_by": ["age_band"],
+    "metrics": [{"name": "count"}], "min_group": 20, "dp": {"epsilon": 1.0},
+}
+MU_VIEW = {"kind": "model_update", "dp": {"epsilon": 1.0}}
 from dsai.trading.anonymize import Anonymizer, SanitizedCopy
 from dsai.trading.pricing import PricingAssistant
-from dsai.trading.compliance import ComplianceReviewer, TRADE_LEASE, TRADE_COPY
+from dsai.trading.compliance import ComplianceReviewer, TRADE_LEASE
 
 
 # ----------------------------------------------------------------------
@@ -33,26 +45,48 @@ def _identity(tmp_path, sub="a", pw="pw-a"):
 
 def _vault(tmp_path, sub="vault"):
     d = tmp_path / sub
-    d.mkdir(exist_ok=True)
+    d.mkdir(parents=True, exist_ok=True)
     return DataVault(d, b"0" * 32)
 
 
 # ----------------------------------------------------------------------
-# 1. 授权凭证（lease）
+# 1. 授权凭证（Grant / lease）
 # ----------------------------------------------------------------------
 class TestLease:
     def test_issue_valid_lease(self, tmp_path):
         seller = _identity(tmp_path, "seller", "pw-s")
         buyer_did = "did:dsai:buyer"
         lm = LeaseManager(seller)
+        terms = {"basis": "reciprocal", "note": "回授同等聚合结果"}
         cred = lm.issue(buyer_did, "ref123", purpose="analysis",
-                        ttl_hours=24, limit=10,
-                        consideration={"amount": 30, "currency": "credits"})
+                        ttl_hours=24, limit=10, terms=terms)
         assert lm.verify(cred) is True
         assert lease_purpose(cred) == "analysis"
-        assert lease_consideration(cred) == {"amount": 30, "currency": "credits"}
+        assert lease_terms(cred) == terms
         assert cred.aud == buyer_did
-        assert cred.cap == ["read"]
+        # 交易凭证的能力是 compute（算一个视图），不是 read（读条目）
+        assert cred.cap == ["compute"]
+
+    def test_terms_are_non_monetary(self, tmp_path):
+        """条款只允许四种 basis + 可选 note；不接受金额/货币。"""
+        seller = _identity(tmp_path, "seller", "pw-s")
+        lm = LeaseManager(seller)
+        for basis in TERMS_BASIS:
+            cred = lm.issue("did:dsai:buyer", "ref", purpose="analysis",
+                            terms={"basis": basis})
+            assert lease_terms(cred) == {"basis": basis}
+        with pytest.raises(ValueError, match="货币"):
+            lm.issue("did:dsai:buyer", "ref", purpose="analysis",
+                     terms={"amount": 30, "currency": "credits"})
+        with pytest.raises(ValueError, match="条款"):
+            lm.issue("did:dsai:buyer", "ref", purpose="analysis",
+                     terms={"basis": "barter"})
+        with pytest.raises(ValueError, match="条款"):
+            validate_terms("none")
+        with pytest.raises(ValueError, match="条款"):
+            validate_terms({"basis": "grant", "extra": 1})
+        with pytest.raises(ValueError, match="条款"):
+            validate_terms({"basis": "grant", "note": "x" * 201})
 
     def test_invalid_purpose_raises(self, tmp_path):
         seller = _identity(tmp_path, "seller", "pw-s")
@@ -65,9 +99,29 @@ class TestLease:
         seller = _identity(tmp_path, "seller", "pw-s")
         lm = LeaseManager(seller)
         cred = lm.issue("did:dsai:buyer", "ref", purpose="analysis")
-        # 买家试图把用途改成 training（越权扩大）
-        cred.cav = [{"op": "purpose", "value": "training"}]
+        # 受权方试图把用途改成 modeling（越权扩大）
+        cred.cav = [{"op": "purpose", "value": "modeling"}]
         assert lm.verify(cred) is False
+
+    def test_terms_are_signed_and_tamper_proof(self, tmp_path):
+        seller = _identity(tmp_path, "seller", "pw-s")
+        lm = LeaseManager(seller)
+        cred = lm.issue("did:dsai:buyer", "ref", purpose="analysis",
+                        terms={"basis": "attribution"})
+        cred.cav = [c for c in cred.cav if c.get("op") != "terms"]
+        assert lm.verify(cred) is False
+
+    def test_verifier_requires_compute_capability(self, tmp_path):
+        """只验签不验能力的校验器会放过 cap=["mutate"]；必须要求 compute。"""
+        seller = _identity(tmp_path, "seller", "pw-s")
+        lm = LeaseManager(seller)
+        mutate = Capability(iss=seller.did, aud="did:dsai:buyer", res="ref",
+                            cap=["mutate"],
+                            cav=[{"op": "purpose", "value": "analysis"}])
+        mutate.sign(seller)
+        assert lm.verify(mutate) is False
+        # 校验器本身没坏：明确要求 mutate 时它可以通过
+        assert lm.verify(mutate, require_cap="mutate") is True
 
     def test_revoke_invalidates(self, tmp_path):
         seller = _identity(tmp_path, "seller", "pw-s")
@@ -92,30 +146,53 @@ class TestLease:
         seller = _identity(tmp_path, "seller", "pw-s")
         lm = LeaseManager(seller, ledger_path=str(tmp_path / "leases.json"))
         c1 = lm.issue("did:dsai:b1", "r1", purpose="analysis", ttl_hours=24)
-        c2 = lm.issue("did:dsai:b2", "r2", purpose="modeling", ttl_hours=24)
+        c2 = lm.issue("did:dsai:b2", "r2", purpose="modeling", ttl_hours=24,
+                      terms={"basis": "grant"})
         lm.revoke(c1.id())
         active = lm.list_active()
         ids = {r["id"] for r in active}
         assert c2.id() in ids
         assert c1.id() not in ids
+        # 台账记的是条款，不是金额/对价
+        rec = next(r for r in active if r["id"] == c2.id())
+        assert rec["terms"] == {"basis": "grant"}
+        assert "consideration" not in rec
 
-    def test_invalid_consideration_raises(self, tmp_path):
-        """交易对价须为合法对象，非法则拒绝签发（写入签名 cav，不可篡改）。"""
+    def test_purposes_fixed(self):
+        assert set(PURPOSES) == {"analysis", "modeling", "training"}
+
+    def test_view_spec_written_into_signed_cav(self, tmp_path):
         seller = _identity(tmp_path, "seller", "pw-s")
         lm = LeaseManager(seller)
-        with pytest.raises(ValueError, match="对价"):
+        cred = lm.issue("did:dsai:buyer", "ref", purpose="analysis",
+                        ttl_hours=24, limit=5, view_spec=AGG_VIEW)
+        assert lease_view(cred) == AGG_VIEW
+        assert lm.verify(cred) is True
+        # 篡改披露规格（试图放宽）→ 验签失败
+        cred.cav = [c if c.get("op") != "view"
+                    else {"op": "view", "value": {"kind": "record_view"}}
+                    for c in cred.cav]
+        assert lm.verify(cred) is False
+
+    def test_view_spec_unknown_kind_rejected(self, tmp_path):
+        seller = _identity(tmp_path, "seller", "pw-s")
+        lm = LeaseManager(seller)
+        with pytest.raises(ValueError, match="未知披露类型"):
             lm.issue("did:dsai:buyer", "ref", purpose="analysis",
-                     consideration={"amount": -5, "currency": "credits"})
-        with pytest.raises(ValueError, match="对价"):
-            lm.issue("did:dsai:buyer", "ref", purpose="analysis",
-                     consideration={"amount": 5})  # 缺 currency
-        with pytest.raises(ValueError, match="对价"):
-            lm.issue("did:dsai:buyer", "ref", purpose="analysis",
-                     consideration="30 credits")  # 非对象
+                     ttl_hours=24, limit=5, view_spec={"kind": "raw_dump"})
+
+    def test_zero_ttl_or_limit_rejected(self, tmp_path):
+        """ttl=0 / limit=0 等同不授权，直接拒签而不是签一张废凭证。"""
+        seller = _identity(tmp_path, "seller", "pw-s")
+        lm = LeaseManager(seller)
+        with pytest.raises(ValueError, match="有效期"):
+            lm.issue("did:dsai:buyer", "ref", purpose="analysis", ttl_hours=0)
+        with pytest.raises(ValueError, match="次数上限"):
+            lm.issue("did:dsai:buyer", "ref", purpose="analysis", limit=0)
 
 
 # ----------------------------------------------------------------------
-# 2. 脱敏副本 + 可逆性证明
+# 2. 脱敏披露 + 重标识风险报告
 # ----------------------------------------------------------------------
 class TestAnonymize:
     def test_mask_text_pii(self):
@@ -216,7 +293,7 @@ class TestAnonymize:
 
 
 # ----------------------------------------------------------------------
-# 3. AI 定价辅助
+# 3. 数据价值评估（不是定价）
 # ----------------------------------------------------------------------
 class TestPricing:
     def test_assess_value_factors_present(self, tmp_path):
@@ -243,28 +320,37 @@ class TestPricing:
         public = pa.assess_value({**base, "classification": "public"})
         assert sensitive["value_score"] > public["value_score"]
 
-    def test_suggest_price_bracket(self):
+    def test_value_band_has_no_price_or_currency(self):
         pa = PricingAssistant()
-        low = pa.suggest_price({"value_score": 0.1})
-        high = pa.suggest_price({"value_score": 0.9})
-        assert low["suggested"] < high["suggested"]
-        assert low["currency"] == "credits"
+        low = pa.value_band({"value_score": 0.1})
+        high = pa.value_band({"value_score": 0.9})
+        assert low["band"] == "low" and high["band"] == "very_high"
+        for r in (low, high):
+            for forbidden in ("suggested", "price", "currency", "bracket"):
+                assert forbidden not in r
+        assert set(low) == {"band", "band_label", "value_score"}
 
-    def test_finalize_user_decides(self):
-        pa = PricingAssistant()
-        r = pa.finalize(50, 80, ref="ref1")
-        assert r["decided_by"] == "user"
-        assert r["final"] == 80
-        assert r["suggested"] == 50
-
-    def test_suggest_price_clamps_out_of_range(self):
+    def test_value_band_clamps_out_of_range(self):
         """越界得分钳制到 [0,1]，不落入默认最低档。"""
         pa = PricingAssistant()
-        hi = pa.suggest_price({"value_score": 1.5})
-        lo = pa.suggest_price({"value_score": -0.5})
-        assert hi["bracket"] == "100~500"  # 越界高值钳到最高档
-        assert lo["bracket"] == "1~5"
-        assert lo["suggested"] == 1
+        hi = pa.value_band({"value_score": 1.5})
+        lo = pa.value_band({"value_score": -0.5})
+        assert hi["band"] == "very_high"
+        assert lo["band"] == "low"
+        assert lo["value_score"] == 0.0
+
+    def test_no_price_api_left(self):
+        """定价接口已删：没有 suggest_price，也没有 finalize。"""
+        assert not hasattr(PricingAssistant, "suggest_price")
+        assert not hasattr(PricingAssistant, "finalize")
+
+    def test_explain_says_not_a_sale_price(self):
+        pa = PricingAssistant()
+        f = pa.assess_value({"schema": "note", "classification": "personal",
+                             "tags": [], "summary": "", "size": 1})
+        text = pa.explain(f)
+        assert "不是售价" in text
+        assert "钻" not in text
 
 
 # ----------------------------------------------------------------------
@@ -288,20 +374,13 @@ class TestCompliance:
         r = reviewer.review(ref, "sell")
         assert r["passed"] is False
 
-    def test_block_sensitive_copy_without_anonymization(self, tmp_path):
-        reviewer, ref = self._mk(tmp_path, classification="sensitive")
-        r = reviewer.review(ref, TRADE_COPY)
-        assert r["passed"] is False
-        # 脱敏后通过
-        r2 = reviewer.review(ref, TRADE_COPY, anonymized=True)
-        assert r2["passed"] is True
-
-    def test_block_copy_with_pii_without_anonymization(self, tmp_path):
-        reviewer, ref = self._mk(tmp_path, pii=["MOBILE"])
-        r = reviewer.review(ref, TRADE_COPY)
-        assert r["passed"] is False
-        r2 = reviewer.review(ref, TRADE_COPY, anonymized=True)
-        assert r2["passed"] is True
+    def test_copy_is_always_blocked(self, tmp_path):
+        """副本交易一律拒——不是「脱敏后可」；public 也不例外。"""
+        for cls in ("public", "personal", "sensitive"):
+            reviewer, ref = self._mk(tmp_path / cls, classification=cls)
+            r = reviewer.review(ref, "copy")
+            assert r["passed"] is False, cls
+            assert any("副本交易不提供" in b for b in r["blocks"]), cls
 
     def test_block_lease_without_purpose(self, tmp_path):
         reviewer, ref = self._mk(tmp_path)
@@ -318,18 +397,112 @@ class TestCompliance:
         r = reviewer.review(ref, TRADE_LEASE, purpose="analysis")
         assert r["passed"] is False
 
-    def test_copy_anonymized_requires_valid_proof(self, tmp_path):
-        """「已脱敏」须有可逆性证明支撑，空口自报仅告警，可逆 proof 则拦截。"""
-        reviewer, ref = self._mk(tmp_path, classification="sensitive")
-        # 无 proof → 仅告警，通过（向后兼容简单路径）
-        r = reviewer.review(ref, TRADE_COPY, anonymized=True)
+    def test_personal_warns_on_pii(self, tmp_path):
+        reviewer, ref = self._mk(tmp_path, pii=["MOBILE"])
+        r = reviewer.review(ref, TRADE_LEASE, purpose="analysis")
         assert r["passed"] is True
-        assert any("证明" in w for w in r["warnings"])
-        # 可逆 proof → 拦截
-        r2 = reviewer.review(ref, TRADE_COPY, anonymized=True,
-                             proof={"reversible": True, "risk_level": "high"})
+        assert any("PII" in w for w in r["warnings"])
+
+
+class TestSensitiveStrict:
+    """sensitive 从严档：limit ≤ 10 + ttl ≤ 720h + analysis/training 逐次确认
+    + 不出逐条视图（须给出合法披露规格，DP 强制）。"""
+
+    def _mk(self, tmp_path):
+        v = _vault(tmp_path)
+        ref = v.put("note", b"hello world", classification="sensitive")
+        return ComplianceReviewer(v), ref
+
+    def test_missing_limit_and_ttl_blocked(self, tmp_path):
+        reviewer, ref = self._mk(tmp_path)
+        r = reviewer.review(ref, TRADE_LEASE, purpose="analysis",
+                            view_spec=AGG_VIEW)
+        assert r["passed"] is False
+        joined = " ".join(r["blocks"])
+        assert "次数上限" in joined and "有效期" in joined
+
+    def test_valid_strict_lease_passes(self, tmp_path):
+        reviewer, ref = self._mk(tmp_path)
+        r = reviewer.review(ref, TRADE_LEASE, purpose="analysis",
+                            ttl_hours=720, limit=10, view_spec=AGG_VIEW)
+        assert r["passed"] is True
+
+    def test_over_ceiling_blocked(self, tmp_path):
+        reviewer, ref = self._mk(tmp_path)
+        r1 = reviewer.review(ref, TRADE_LEASE, purpose="analysis",
+                             ttl_hours=720, limit=11, view_spec=AGG_VIEW)
+        assert r1["passed"] is False and any("次数上限" in b for b in r1["blocks"])
+        r2 = reviewer.review(ref, TRADE_LEASE, purpose="analysis",
+                             ttl_hours=721, limit=1, view_spec=AGG_VIEW)
+        assert r2["passed"] is False and any("有效期" in b for b in r2["blocks"])
+        r3 = reviewer.review(ref, TRADE_LEASE, purpose="analysis",
+                             ttl_hours=0, limit=0, view_spec=AGG_VIEW)
+        assert r3["passed"] is False
+
+    def test_modeling_forbidden(self, tmp_path):
+        reviewer, ref = self._mk(tmp_path)
+        r = reviewer.review(ref, TRADE_LEASE, purpose="modeling",
+                            ttl_hours=24, limit=1, view_spec=AGG_VIEW)
+        assert r["passed"] is False
+        assert any("modeling" in b for b in r["blocks"])
+
+    def test_training_needs_limit_one_and_model_update(self, tmp_path):
+        """training 须逐次确认（limit=1）且只出 model_update。"""
+        reviewer, ref = self._mk(tmp_path)
+        r_many = reviewer.review(ref, TRADE_LEASE, purpose="training",
+                                 ttl_hours=24, limit=3, view_spec=MU_VIEW)
+        assert r_many["passed"] is False
+        assert any("逐次确认" in b for b in r_many["blocks"])
+        r_one = reviewer.review(ref, TRADE_LEASE, purpose="training",
+                                ttl_hours=24, limit=1, view_spec=MU_VIEW)
+        assert r_one["passed"] is True
+        r_agg = reviewer.review(ref, TRADE_LEASE, purpose="training",
+                                ttl_hours=24, limit=1, view_spec=AGG_VIEW)
+        assert r_agg["passed"] is False
+        assert any("披露规格不合规" in b for b in r_agg["blocks"])
+
+    def test_missing_view_spec_blocked(self, tmp_path):
+        """第四项硬条件：sensitive 不出逐条视图，无披露规格即拒。"""
+        reviewer, ref = self._mk(tmp_path)
+        r = reviewer.review(ref, TRADE_LEASE, purpose="analysis",
+                            ttl_hours=24, limit=5)
+        assert r["passed"] is False
+        assert any("披露规格" in b for b in r["blocks"])
+
+    def test_record_view_blocked(self, tmp_path):
+        reviewer, ref = self._mk(tmp_path)
+        bad = {"kind": "record_view",
+               "fields": [{"name": "age_band", "transform": "band10"}]}
+        r = reviewer.review(ref, TRADE_LEASE, purpose="analysis",
+                            ttl_hours=24, limit=5, view_spec=bad)
+        assert r["passed"] is False
+        assert any("披露规格不合规" in b for b in r["blocks"])
+
+    def test_aggregate_needs_dp_epsilon_floor(self, tmp_path):
+        reviewer, ref = self._mk(tmp_path)
+        no_dp = {"kind": "aggregate", "group_by": ["age_band"],
+                 "metrics": [{"name": "count"}], "min_group": 20}
+        r = reviewer.review(ref, TRADE_LEASE, purpose="analysis",
+                            ttl_hours=24, limit=5, view_spec=no_dp)
+        assert r["passed"] is False
+        assert any("DP" in b for b in r["blocks"])
+        small_group = dict(AGG_VIEW, min_group=10)
+        r2 = reviewer.review(ref, TRADE_LEASE, purpose="analysis",
+                             ttl_hours=24, limit=5, view_spec=small_group)
         assert r2["passed"] is False
-        # 不可逆 + 低风险 proof → 通过
-        r3 = reviewer.review(ref, TRADE_COPY, anonymized=True,
-                             proof={"reversible": False, "risk_level": "low"})
-        assert r3["passed"] is True
+        assert any("min_group" in b for b in r2["blocks"])
+
+    def test_can_trade_helper(self, tmp_path):
+        reviewer, ref = self._mk(tmp_path)
+        assert reviewer.can_trade(ref, TRADE_LEASE, purpose="analysis") is False
+        assert reviewer.can_trade(
+            ref, TRADE_LEASE, purpose="analysis", ttl_hours=1, limit=1,
+            view_spec=AGG_VIEW) is True
+
+    def test_review_writes_audit_event(self, tmp_path):
+        reviewer, ref = self._mk(tmp_path)
+        reviewer.review(ref, TRADE_LEASE, purpose="analysis",
+                        ttl_hours=24, limit=5, view_spec=AGG_VIEW)
+        logs = reviewer.vault.audit_log(limit=10, action="REVIEW", ref=ref)
+        assert len(logs) == 1
+        assert '"passed": true' in logs[0]["details"]

@@ -53,8 +53,8 @@
 | `read-grant` | 交互 | read | 授权读取，不复制 |
 | `derive-grant` | 衍生 | read + derive | 可算不可看（隐私计算） |
 | `mutate-grant` | 变异 | read + mutate | 协作修改，版本分支 |
-| `lease` | 交易·使用权 | read + derive | 强时效 + limit，用完即撤 |
-| `copy-grant` | 交易·副本 | read（一次性） | 脱敏后交付，一次性买断 |
+| `lease` | 交易·使用权 | **compute**（+ derive，若走隐私计算） | 强时效 + limit，用完即撤。**不给 `read`**：`read` 在语义上允许读条目，而授权只允许「按 ViewSpec 算一个视图」；`lease.issue` 默认 `cap=["compute"]`，`LeaseManager.verify()` 默认 `require_cap="compute"`（T1 已矫正，`trade-model.md` §3.4） |
+| ~~`copy-grant`~~ | — | — | ❌ **不提供**（2026-12-11 决策：个人数据不可交易，副本买断路线作废；见 `trading-delivery-plan.md` §1.2） |
 
 ---
 

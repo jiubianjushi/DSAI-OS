@@ -62,7 +62,7 @@ def _cap(seller, buyer_did, ref, **kw):
         iss=seller.did,
         aud=kw.pop("aud", buyer_did),
         res=kw.pop("res", ref),
-        cap=kw.pop("cap", ["read"]),
+        cap=kw.pop("cap", ["compute"]),
         exp=kw.pop("exp", _iso(now + timedelta(hours=1))),
         limit=kw.pop("limit", None),
         inherit=kw.pop("inherit", {}),
@@ -131,8 +131,9 @@ class TestCapRejections:
                               target_id=env["buyer"].did, cap=cap)
         assert not d["allowed"] and d["reason_code"] == "E_CAP_SCOPE"
 
-    def test_cap_without_read_is_scope_error(self, env):
-        cap = _cap(env["seller"], env["buyer"].did, env["ref"], cap=["compute"])
+    def test_cap_without_compute_is_scope_error(self, env):
+        """bundle 交付要求 compute 能力；只有 read 的凭证不放行（T1 #2 矫正）。"""
+        cap = _cap(env["seller"], env["buyer"].did, env["ref"], cap=["read"])
         d = env["gate"].judge(ACTION_BUNDLE_EXPORT, ref=env["ref"],
                               target_type=TARGET_TRADE,
                               target_id=env["buyer"].did, cap=cap)

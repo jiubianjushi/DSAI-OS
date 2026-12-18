@@ -256,6 +256,10 @@ class CredentialVerifier:
     委托链回溯（prf）：对每条上级凭证引用，通过 chain_resolver 解析出
     上级凭证，递归验证，并校验衰减（attenuates）。撤销 root 凭证时，
     链上任何依赖它的凭证都会因父链校验失败而整链失效。
+
+    ``require_cap``：本次操作要求的能力。**不校验它等于只验签不验权**——
+    ``cap=["mutate"]`` 的凭证照样通过。调用方须显式传入本次操作要求的能力
+    （交易交付要求 ``compute``）。
     """
 
     def __init__(
@@ -265,6 +269,7 @@ class CredentialVerifier:
         usage_tracker: Optional[UsageTracker] = None,
         chain_resolver: Optional[Callable[[str], Optional[Capability]]] = None,
         now: Optional[datetime] = None,
+        require_cap: Optional[str] = None,
     ):
         # 默认 resolver 直接从新版 DID 解析 base58 公钥；
         # 旧格式 DID 需调用方注入 resolver 映射。
@@ -273,6 +278,7 @@ class CredentialVerifier:
         self._usage = usage_tracker
         self._chain_resolver = chain_resolver
         self._now = now or datetime.now(timezone.utc)
+        self._require_cap = require_cap
 
     def verify(self, cred: Capability) -> bool:
         if not self._verify_single(cred):
@@ -321,8 +327,10 @@ class CredentialVerifier:
             except ValueError:
                 return False
 
-        # 4. 查约束（cap 合法 + privacy 在 0–5 范围）
+        # 4. 查约束（cap 合法 + 本次操作要求的能力 + privacy 在 0–5 范围）
         if not cred.cap or not set(cred.cap) <= CAPABILITIES:
+            return False
+        if self._require_cap is not None and self._require_cap not in cred.cap:
             return False
         if cred.privacy not in PRIVACY_LEVELS:
             return False

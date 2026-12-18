@@ -46,7 +46,8 @@ def _items(text=PII_TEXT, ref8="abcd1234"):
     return [{
         "ref8": ref8, "name": "合同.txt", "mime": "text/plain", "path": "/",
         "summary": "摘要", "data": text.encode("utf-8"),
-        "proof": {"mode": "text", "pii_masked": 1, "pii_types": ["MOBILE"],
+        "view_kind": "record_view", "view_digest": "sha256:" + "a" * 64,
+        "proof": {"mode": "view", "pii_masked": 1, "pii_types": ["MOBILE"],
                   "reversible": False, "risk_level": "low"},
     }]
 
@@ -92,7 +93,7 @@ class TestRoundTrip:
 
     def test_license_and_cap_are_carried(self, pair):
         cap = Capability(iss=pair["a"].did, aud=pair["b"].did, res="abcd1234",
-                         cap=["read"],
+                         cap=["compute"],
                          exp=(datetime.now(timezone.utc)
                               + timedelta(hours=2)).isoformat())
         cap.sign(pair["a"])
@@ -208,7 +209,7 @@ class TestTwoIdentityChain:
                                      classification="personal", name="合同.txt"))
 
         cap = Capability(iss=pair["a"].did, aud=pair["b"].did, res=ref,
-                         cap=["read"],
+                         cap=["compute"],
                          exp=(datetime.now(timezone.utc)
                               + timedelta(hours=1)).isoformat(),
                          inherit={"no_reshare": True})
@@ -227,7 +228,9 @@ class TestTwoIdentityChain:
             [{"ref8": ref[:8], "name": "合同.txt", "mime": "text/plain",
               "path": "/", "summary": "",
               "data": PII_TEXT.encode(),
-              "proof": {"mode": "text", "pii_masked": 1,
+              "view_kind": "record_view",
+              "view_digest": "sha256:" + "b" * 64,
+              "proof": {"mode": "view", "pii_masked": 1,
                         "pii_types": ["MOBILE"], "reversible": False,
                         "risk_level": "low"}}],
             sender_did=pair["a"].did, recipient_did=pair["b"].did,

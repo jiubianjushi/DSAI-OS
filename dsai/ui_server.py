@@ -78,6 +78,12 @@ _STATUS = {
     "E_CAP_EXPIRED": 403,
     "E_CAP_REVOKED": 403,
     "E_USES_EXCEEDED": 403,
+    # T3 交易界面：合规拦截/作废交易类型是策略拒绝（403）；找不到挂牌或授权
+    # 凭证是 404——都不该让前端当 5xx 去重试。
+    "E_TRADE_BLOCKED": 403,
+    "E_TRADE_FORBIDDEN": 403,
+    "E_NO_VALID_LEASE": 404,
+    "E_NO_SUCH_LISTING": 404,
 }
 
 # 上传限制：与命令层 UDI 的 100MB 上限对齐，稍留余量由命令层做最终裁决
@@ -558,6 +564,20 @@ class UiServer:
         if path == "/api/write/cap/revoke":
             return self._revoke_cap(obj.get("cap_id"), obj.get("confirm_id"))
 
+        # ---- T3 交易界面（全部走命令层或同一判定模块；不新开业务逻辑）----
+        if path == "/api/write/trade/review":
+            return self._trade_review(obj)
+        if path == "/api/write/trade/offer":
+            return self._trade_offer(obj)
+        if path == "/api/write/trade/withdraw":
+            return self._trade_withdraw(obj)
+        if path == "/api/write/trade/demand":
+            return self._trade_demand(obj)
+        if path == "/api/write/trade/accept":
+            return self._trade_accept(obj)
+        if path == "/api/write/trade/cap/revoke":
+            return self._trade_cap_revoke(obj)
+
         raise ApiError(404, "E_NOT_FOUND", f"未知写接口: {path}")
 
     # ---- 档案、设置与会话（v3 P1 / P2）----
@@ -1023,6 +1043,376 @@ class UiServer:
             ],
         }
 
+    # ---- T3 交易界面 ----
+
+    @staticmethod
+    def _body_view(obj):
+        raw = obj.get("view")
+        if raw in (None, ""):
+            return None
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                raise ApiError(400, "E_USAGE", "view 须为 JSON 对象（ViewSpec）")
+            if isinstance(parsed, dict):
+                return parsed
+        raise ApiError(400, "E_USAGE", "view 须为 JSON 对象（ViewSpec）")
+
+    @staticmethod
+    def _body_int(obj, key, label=None):
+        raw = obj.get(key)
+        if raw in (None, ""):
+            return None
+        name = label or key
+        if isinstance(raw, bool) or isinstance(raw, float):
+            raise ApiError(400, "E_USAGE", f"{name} 须为整数")
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            raise ApiError(400, "E_USAGE", f"{name} 须为整数（收到 {raw!r}）")
+
+    def _trade_snapshot(self) -> dict:
+        """交易视图快照（只出证明与摘要，不出明文与视图内容）。
+
+        - ``tradable_items``：预检通过、可挂牌的条目（含预检结论与价值档）
+        - ``blocked_items``：不可挂牌的条目与原因（never / 缺 media_meta / 已销毁…）
+        - ``listings`` / ``demands`` / ``matches`` / ``deals``：挂牌、需求、相容对、成交
+        - ``credentials``：授权凭证（剩余次数 / 到期 / 是否撤销；只给 kind + digest）
+        - ``ledger``：台账四类事件时间线（issued / delivered / refused / revoked）
+        """
+        from datetime import datetime, timezone
+        from dsai.trading.compliance import ComplianceReviewer
+        from dsai.trading.pricing import PricingAssistant
+        from dsai.trading.disclosure import view_digest
+
+        vault = self._vault()
+        reviewer = ComplianceReviewer(vault)
+        pricer = PricingAssistant(vault)
+
+        def _value_band(meta):
+            try:
+                return pricer.value_band(pricer.assess_value(meta))
+            except Exception:
+                return {"band": "", "band_label": "", "value_score": 0.0}
+
+        def _clean_event(ev):
+            out = dict(ev)
+            view = out.pop("view", None)
+            if isinstance(view, dict):
+                out["view_kind"] = view.get("kind")
+                out["view_digest"] = view_digest(view)
+            return out
+
+        with self._lock:
+            tradable, blocked = [], []
+            for meta in vault.query():
+                ref = meta.get("ref")
+                try:
+                    pre = reviewer.preflight(ref)
+                except Exception:
+                    pre = {"tradable": False,
+                           "classification": meta.get("classification") or "",
+                           "blocks": ["预检失败（元数据不可读）"]}
+                band = _value_band(meta)
+                row = {
+                    "ref": ref,
+                    "name": meta.get("name") or "",
+                    "path": meta.get("path") or "/",
+                    "schema": meta.get("schema") or "",
+                    "size": meta.get("size") or 0,
+                    "classification": (pre.get("classification")
+                                       or meta.get("classification") or ""),
+                    "egress_policy": meta.get("egress_policy") or "gated",
+                    "tags": meta.get("tags") or [],
+                    "tradable": bool(pre.get("tradable")),
+                    "blocks": list(pre.get("blocks") or []),
+                    "value_band": band.get("band"),
+                    "value_label": band.get("band_label"),
+                    "value_score": band.get("value_score"),
+                }
+                (tradable if row["tradable"] else blocked).append(row)
+
+            platform = self.app._market_platform()
+            listings = []
+            for raw in platform.list_listings():
+                item = dict(raw)
+                disc = item.pop("disclosure", None) or {}
+                item["disclosure_report"] = {
+                    "kinds": list(disc.get("kinds") or []),
+                    "min_group": disc.get("min_group"),
+                    "dp": disc.get("dp") or {},
+                }
+                listings.append(item)
+
+            demands = []
+            for raw in platform.list_orders():
+                order = dict(raw)
+                wv = order.pop("wanted_view", None)
+                order["wanted_view_kind"] = (wv.get("kind")
+                                             if isinstance(wv, dict) else None)
+                order["wanted_view_digest"] = (view_digest(wv)
+                                               if isinstance(wv, dict) else None)
+                demands.append(order)
+
+            matches = [m.to_dict() for m in platform.match()]
+            deals = list(platform.list_deals())
+
+            lm = self.app._broker().lease_manager
+            events = lm.list_events()
+            revoked_ids = set(lm.list_revoked())
+            revoked_ids |= {e.get("id") for e in events
+                            if e.get("event") == "revoked" and e.get("id")}
+            now = datetime.now(timezone.utc)
+            issued, seen = [], set()
+            for ev in events:
+                if ev.get("event") != "issued":
+                    continue
+                cid = ev.get("id")
+                if not cid or cid in seen:
+                    continue
+                seen.add(cid)
+                cls_view = ev.get("view")
+                exp = ev.get("exp")
+                expired = False
+                if exp:
+                    try:
+                        exp_dt = datetime.fromisoformat(
+                            str(exp).replace("Z", "+00:00"))
+                        expired = now >= exp_dt
+                    except ValueError:
+                        expired = False
+                revoked = cid in revoked_ids
+                try:
+                    delivered = int(lm.usage.used(cid))
+                except Exception:
+                    delivered = 0
+                limit = ev.get("limit")
+                issued.append({
+                    "cap_id": cid,
+                    "aud": ev.get("aud") or "",
+                    "res": ev.get("res") or "",
+                    "purpose": ev.get("purpose"),
+                    "terms": ev.get("terms") or {},
+                    "channel": ev.get("channel") or "online",
+                    "limit": limit,
+                    "delivered": delivered,
+                    "remaining": (max(0, limit - delivered)
+                                  if limit is not None else None),
+                    "exp": exp,
+                    "issued_at": ev.get("issued_at") or ev.get("at"),
+                    "revoked": revoked,
+                    "expired": expired,
+                    "active": (not revoked) and (not expired),
+                    "view_kind": (cls_view.get("kind")
+                                  if isinstance(cls_view, dict) else None),
+                    "view_digest": (view_digest(cls_view)
+                                    if isinstance(cls_view, dict) else None),
+                    "refusals": sum(
+                        1 for e in events
+                        if e.get("event") == "refused"
+                        and e.get("id") == cid),
+                })
+
+            ledger = [_clean_event(e) for e in events[-100:]]
+
+        return {
+            "did": getattr(getattr(self.app, "identity", None), "did", "") or "",
+            "tradable_items": tradable,
+            "blocked_items": blocked,
+            "listings": listings,
+            "demands": demands,
+            "matches": matches,
+            "deals": deals,
+            "credentials": issued,
+            "revoked": sorted(revoked_ids),
+            "ledger": ledger,
+            "counts": {
+                "tradable": len(tradable),
+                "blocked": len(blocked),
+                "listings": len(listings),
+                "demands": len(demands),
+                "matches": len(matches),
+                "deals": len(deals),
+                "credentials": len(issued),
+                "active_credentials": sum(1 for c in issued if c["active"]),
+            },
+        }
+
+    def _trade_review(self, obj: dict) -> dict:
+        """「看合规」：与 CLI 同一个 ComplianceReviewer（写 REVIEW 审计）。"""
+        from dsai.trading.compliance import ComplianceReviewer
+        from dsai.trading.lease import PURPOSES
+
+        ref = str(obj.get("ref") or "").strip()
+        if not ref:
+            raise ApiError(400, "E_USAGE", "缺少 ref")
+        purpose = obj.get("purpose")
+        if purpose in (None, ""):
+            purpose = None
+        elif purpose not in PURPOSES:
+            raise ApiError(400, "E_USAGE",
+                           f"用途非法: {purpose!r}（可选: {', '.join(PURPOSES)}）")
+        ttl = self._body_int(obj, "ttl", "--ttl")
+        limit = self._body_int(obj, "limit", "--limit")
+        if ttl is not None and ttl <= 0:
+            raise ApiError(400, "E_USAGE", "ttl 须为正整数（单位：小时）")
+        if limit is not None and limit <= 0:
+            raise ApiError(400, "E_USAGE", "limit 须为正整数")
+        view = self._body_view(obj)
+        claim = obj.get("claim") or None
+        with self._lock:
+            return ComplianceReviewer(self._vault()).review(
+                ref, "lease", purpose=purpose, ttl_hours=ttl,
+                limit=limit, view_spec=view,
+                claimed_classification=claim)
+
+    def _trade_offer(self, obj: dict) -> dict:
+        """挂牌（复用命令层 `trade market offer`：预检→审查→LIST 审计→落盘）。"""
+        from dsai.trading.lease import PURPOSES, TERMS_BASIS
+
+        ref = str(obj.get("ref") or "").strip()
+        if not ref:
+            raise ApiError(400, "E_USAGE", "缺少 ref")
+        purpose = str(obj.get("purpose") or "").strip()
+        if purpose not in PURPOSES:
+            raise ApiError(400, "E_USAGE",
+                           f"用途非法: {purpose!r}（可选: {', '.join(PURPOSES)}）")
+        ttl = self._body_int(obj, "ttl", "--ttl")
+        limit = self._body_int(obj, "limit", "--limit")
+        if ttl is not None and ttl <= 0:
+            raise ApiError(400, "E_USAGE", "ttl 须为正整数（单位：小时）")
+        if limit is not None and limit <= 0:
+            raise ApiError(400, "E_USAGE", "limit 须为正整数")
+        terms = str(obj.get("terms") or "none").strip() or "none"
+        if terms not in TERMS_BASIS:
+            raise ApiError(400, "E_USAGE",
+                           f"条款非法: {terms!r}（可选: {', '.join(TERMS_BASIS)}）")
+        view = self._body_view(obj)
+        args = ["trade", "market", "offer", ref, "--purpose", purpose,
+                "--terms", terms]
+        if ttl is not None:
+            args += ["--ttl", str(ttl)]
+        if limit is not None:
+            args += ["--limit", str(limit)]
+        if obj.get("desc"):
+            args += ["--desc", str(obj["desc"])]
+        if obj.get("domain"):
+            args += ["--domain", str(obj["domain"])]
+        if obj.get("claim"):
+            args += ["--claim", str(obj["claim"])]
+        if view is not None:
+            args += ["--view", json.dumps(view, ensure_ascii=False)]
+        return self._cmd(*args)
+
+    def _trade_withdraw(self, obj: dict) -> dict:
+        lid = str(obj.get("listing_id") or obj.get("offer_id") or "").strip()
+        if not lid:
+            raise ApiError(400, "E_USAGE", "缺少 listing_id")
+        return self._cmd("trade", "market", "withdraw", lid)
+
+    def _trade_demand(self, obj: dict) -> dict:
+        """登记需求（复用命令层 `trade market demand`）。"""
+        from dsai.trading.lease import PURPOSES
+
+        to_did = str(obj.get("to") or obj.get("buyer_did") or "").strip()
+        if not to_did:
+            raise ApiError(400, "E_USAGE", "缺少 to（受权方 DID）")
+        purpose = str(obj.get("purpose") or "").strip()
+        if purpose not in PURPOSES:
+            raise ApiError(400, "E_USAGE",
+                           f"用途非法: {purpose!r}（可选: {', '.join(PURPOSES)}）")
+        ttl = self._body_int(obj, "ttl", "--ttl")
+        uses = self._body_int(obj, "uses", "--uses")
+        if ttl is not None and ttl <= 0:
+            raise ApiError(400, "E_USAGE", "ttl 须为正整数（单位：小时）")
+        if uses is not None and uses <= 0:
+            raise ApiError(400, "E_USAGE", "uses 须为正整数")
+        accepts = obj.get("accepts") or {}
+        if not isinstance(accepts, dict):
+            raise ApiError(400, "E_USAGE", "accepts 须为对象")
+        necessity = obj.get("necessity") or {}
+        if not isinstance(necessity, dict):
+            raise ApiError(400, "E_USAGE", "necessity 须为对象")
+        view = self._body_view(obj)
+        args = ["trade", "market", "demand", "--to", to_did,
+                "--purpose", purpose]
+        if obj.get("schema"):
+            args += ["--schema", str(obj["schema"])]
+        if obj.get("listing_id") or obj.get("listing"):
+            args += ["--listing",
+                     str(obj.get("listing_id") or obj.get("listing")).strip()]
+        if obj.get("domain"):
+            args += ["--domain", str(obj["domain"])]
+        if ttl is not None:
+            args += ["--ttl", str(ttl)]
+        if uses is not None:
+            args += ["--uses", str(uses)]
+        if accepts.get("attribution"):
+            args += ["--accept-attribution"]
+        if accepts.get("reciprocal"):
+            args += ["--accept-reciprocal"]
+        if necessity:
+            args += ["--necessity", json.dumps(necessity, ensure_ascii=False)]
+        if view is not None:
+            args += ["--view", json.dumps(view, ensure_ascii=False)]
+        return self._cmd(*args)
+
+    def _trade_accept(self, obj: dict) -> dict:
+        """受理需求并完成成交（复用 `trade market accept`：复审→签发→成交记录）。"""
+        lid = str(obj.get("listing_id") or obj.get("offer_id") or "").strip()
+        oid = str(obj.get("demand_id") or obj.get("order_id") or "").strip()
+        if not lid or not oid:
+            raise ApiError(400, "E_USAGE", "缺少 listing_id 或 demand_id")
+        if obj.get("confirm") is not True:
+            raise ApiError(
+                400, "E_CONFIRM_REQUIRED",
+                "受理需求会签发授权凭证并记录成交，必须显式确认")
+        ttl = self._body_int(obj, "ttl", "--ttl")
+        limit = self._body_int(obj, "limit", "--limit")
+        if ttl is not None and ttl <= 0:
+            raise ApiError(400, "E_USAGE", "ttl 须为正整数（单位：小时）")
+        if limit is not None and limit <= 0:
+            raise ApiError(400, "E_USAGE", "limit 须为正整数")
+        view = self._body_view(obj)
+        # 界面交付走离线受限视图 bundle：凭证通道固定 offline（在线点对点
+        # 交付在终端 `trade serve` + `trade fetch`，界面不签发在线通道）
+        args = ["trade", "market", "accept", lid, oid, "--channel", "offline"]
+        if ttl is not None:
+            args += ["--ttl", str(ttl)]
+        if limit is not None:
+            args += ["--limit", str(limit)]
+        if view is not None:
+            args += ["--view", json.dumps(view, ensure_ascii=False)]
+        return self._cmd(*args)
+
+    def _trade_cap_revoke(self, obj: dict) -> dict:
+        """撤销授权凭证（界面只撤销不签发；未知 ID 必须 404，不假装成功）。"""
+        cid = str(obj.get("cap_id") or "").strip()
+        if not cid:
+            raise ApiError(400, "E_USAGE", "缺少 cap_id")
+        typed = str(obj.get("confirm_id") or "").strip()
+        if not typed:
+            raise ApiError(400, "E_CONFIRM_REQUIRED",
+                           "撤销会让下一次使用被拒，请再输一次凭证 ID 前 8 位确认")
+        with self._lock:
+            lm = self.app._broker().lease_manager
+            known = [e.get("id") for e in lm.list_events()
+                     if e.get("event") == "issued" and e.get("id")]
+        exact = [k for k in known if k == cid]
+        if not exact:
+            prefixed = [k for k in known if k.startswith(cid)]
+            if len(prefixed) != 1:
+                raise ApiError(
+                    404, "E_NOT_FOUND", "本机台账里没有这张授权凭证",
+                    hint="凭证只在签发它的设备上可撤销；请到签发设备上操作")
+            cid = prefixed[0]
+        if not (cid.startswith(typed) or typed.startswith(cid[:16])):
+            raise ApiError(400, "E_CONFIRM_REQUIRED", "确认串与凭证 ID 不匹配")
+        return self._cmd("trade", "revoke", cid)
+
     def _media(self, h, ref: str, head_only: bool = False) -> None:
         """本机播放：把条目原始字节流回浏览器，支持单段 Range。
 
@@ -1395,6 +1785,8 @@ class UiServer:
             return self._cmd("egress", "cap", "list")
         if path == "/api/interconnect":
             return self._interconnect()
+        if path == "/api/trade":
+            return self._trade_snapshot()
         if path == "/api/egress-log":
             return self._cmd("egress", "log", str(self._int(qs, "limit", 50, 1, 200)))
         if path == "/api/audit":
@@ -1573,7 +1965,8 @@ class UiServer:
                 data = self.app._dispatch(list(args), capture=True)
             except CliError as exc:
                 raise ApiError(_STATUS.get(exc.code, 500), exc.code,
-                               exc.message, exc.hint)
+                               exc.message, exc.hint,
+                               details=getattr(exc, "details", None))
         if data is None:
             return {}
         return data

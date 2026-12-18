@@ -71,7 +71,7 @@ def _make_bundle(tmp_path, recipient_did, *, ref8="abcd1234", no_reshare=True,
     sender = SovereignIdentity(str(root / ".dsai"))
     sender.register(PW_A)
     cap = Capability(iss=sender.did, aud=recipient_did, res=ref8,
-                     res_type="schema", cap=["read"],
+                     res_type="schema", cap=["compute"],
                      exp=(datetime.now(timezone.utc) + timedelta(hours=3)).isoformat())
     cap.sign(sender)
     out = root / "bundle"
@@ -79,7 +79,8 @@ def _make_bundle(tmp_path, recipient_did, *, ref8="abcd1234", no_reshare=True,
         out,
         [{"ref8": ref8, "name": "合同.txt", "mime": "text/plain", "path": "/",
           "summary": "摘要", "data": text.encode("utf-8"),
-          "proof": {"mode": "text", "pii_masked": 1, "pii_types": ["MOBILE"],
+          "view_kind": "record_view", "view_digest": "sha256:" + "c" * 64,
+          "proof": {"mode": "view", "pii_masked": 1, "pii_types": ["MOBILE"],
                     "reversible": False, "risk_level": "low"}}],
         sender_did=sender.did, recipient_did=recipient_did,
         master_key=sender.get_master_key(),
@@ -296,7 +297,16 @@ def test_stage_requires_one_path_per_file(server, tmp_path):
 
 
 def _sender_cap(app, aud_did, ref):
-    cap = Capability(iss=app.identity.did, aud=aud_did, res=ref, cap=["read"])
+    """离线 bundle 授权凭证：cap=compute + 披露规格 + channel=offline。"""
+    cap = Capability(
+        iss=app.identity.did, aud=aud_did, res=ref, cap=["compute"],
+        cav=[
+            {"op": "purpose", "value": "analysis"},
+            {"op": "view", "value": {
+                "kind": "record_view",
+                "fields": [{"name": "text", "transform": "mask"}]}},
+            {"op": "channel", "value": ["offline"]},
+        ])
     cap.sign(app.identity)
     return cap
 

@@ -594,7 +594,12 @@ dsai> egress cap revoke <凭证ID>           # 撤销后下一次出站即 E_CAP
 > 审计表只存 `HMAC(master_key, ref)` 摘要而不是明文 ref：本机能反查，日志本身泄露不出
 > 条目身份。历史日志里的 `enforced=0` 保留原样——那是「当时确实没拦」的证据。
 
-### 10.1 脱敏副本 bundle（两个身份之间的交付）
+### 10.1 授权交付 bundle（两个身份之间的交付）
+
+> **边界提醒（2026-12-11）**：本节的 bundle 目前装的仍是「脱敏副本」。按已定的产品边界，
+> 它应当只装**按凭证裁剪的受限视图**（不含原始条目字节），改造在 v1.2.0 之后（见
+> `docs/trading-delivery-plan.md` T4）。在此之前**不要用它交付真正敏感的数据**——
+> 离线包一旦落地就无法召回，撤销只能约束后续。
 
 同步是**同一身份**的多设备一致；交付是**两个不同身份**之间的事。两者不混用。
 
@@ -1091,10 +1096,14 @@ AI 会话（会话即条目）
   heal rollback <id>       回滚某次自动执行（据快照恢复）
   heal rules               列出内置规则（风险/可回滚）
 
-交易（数据价值变现，明文永不离开主权内核）
-  trade price <引用>       AI 定价建议（价值评估 + 建议价，用户拍板）
-  trade review <引用> --type lease|copy [--purpose X] [--anonymized]  合规审查（不合规拦截）
-  trade lease <引用> --to <DID> --purpose <用途> [--ttl H] [--limit N] [--amount 钻]  签发使用权凭证
+交易（授权使用，明文永不离开主权内核）
+  ⚠ 本组命令描述的是 **v1.1.0 的实际行为**，与 2026-12-11 已定的产品边界有两处冲突：
+    ① 不设货币（`--amount 钻` 将删除，对价改为条款）；
+    ② 个人数据不可交易（`--type copy` 将作废，只保留 `lease`）。
+    改造计划见 `docs/trading-delivery-plan.md` T1；在此之前不要把 `copy` 用于真实敏感数据。
+  trade price <引用>       AI 价值评估（价值因子 + 价值档，不代表售价——本产品无货币）
+  trade review <引用> --type lease|copy [--purpose X] [--anonymized]  合规审查（不合规拦截；copy 待作废）
+  trade lease <引用> --to <DID> --purpose <用途> [--ttl H] [--limit N] [--amount 钻]  签发使用权凭证（--amount 待删除）
   trade anonymize <引用>   生成脱敏副本（附可逆性证明报告）
   trade revoke <凭证ID>    撤销使用权凭证
   trade leases             查看活跃 lease

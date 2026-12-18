@@ -191,13 +191,26 @@ def main():
         run("自愈期", "heal log 日志", app._cmd_heal, ["heal", "log"])
 
         # ============ 交易期 ============
-        run("交易期", "trade price 定价", app._cmd_trade, ["trade", "price", ref])
-        run("交易期", "trade review 合规", app._cmd_trade, ["trade", "review", ref, "--type", "copy", "--anonymized"])
-        run("交易期", "trade anonymize 脱敏", app._cmd_trade, ["trade", "anonymize", ref])
-        run("交易期", "trade lease 授权", app._cmd_trade, ["trade", "lease", ref, "--to", "did:dsai:bob", "--purpose", "analysis", "--amount", "10"])
+        # T2：sensitive 样例须给披露规格（仅 aggregate / model_update；无逐条视图）
+        trade_view = ('{"kind":"aggregate","group_by":["group"],"metrics":'
+                      '[{"name":"count"}],"min_group":20,"dp":{"epsilon":1.0}}')
+        run("交易期", "trade price 价值评估", app._cmd_trade,
+            ["trade", "price", ref])
+        run("交易期", "trade review 合规", app._cmd_trade,
+            ["trade", "review", ref, "--type", "lease", "--purpose", "analysis",
+             "--ttl", "24", "--limit", "5", "--view", trade_view])
+        run("交易期", "trade anonymize 脱敏", app._cmd_trade,
+            ["trade", "anonymize", ref])
+        run("交易期", "trade lease 授权", app._cmd_trade,
+            ["trade", "lease", ref, "--to", "did:dsai:bob",
+             "--purpose", "analysis", "--ttl", "24", "--limit", "5",
+             "--terms", "grant", "--view", trade_view])
         run("交易期", "trade leases 列表", app._cmd_trade, ["trade", "leases"])
-        run("交易期", "trade market demo", app._cmd_trade, ["trade", "market", "demo"])
-        run("交易期", "trade broker demo", app._cmd_trade, ["trade", "broker", "demo", "--type", "copy"])
+        run("交易期", "trade market demo", app._cmd_trade,
+            ["trade", "market", "demo"])
+        run("交易期", "trade broker demo", app._cmd_trade,
+            ["trade", "broker", "demo", "--type", "lease",
+             "--purpose", "analysis", "--ttl", "24", "--limit", "5"])
         run("交易期", "trade fed demo", app._cmd_trade, ["trade", "fed", "demo"])
 
         # ============ 消亡期 ============
@@ -485,11 +498,18 @@ def main():
             src_meta = app.vault.get_meta(src_ref) or {}
             body = app.vault.get(src_ref)[:800]
             bout = tmp / "smoke-bundle"
+            view_digest_smoke = "sha256:" + "d" * 64
             _exp(bout, [{"ref8": src_ref[:8], "name": src_meta.get("name") or "x.txt",
                          "mime": "text/plain", "path": "/", "summary": "smoke",
                          "data": body,
-                         "proof": {"mode": "text", "pii_masked": 0, "pii_types": [],
-                                   "reversible": True, "risk_level": "medium"}}],
+                         "view_kind": "record_view",
+                         "view_digest": view_digest_smoke,
+                         "proof": {"mode": "view", "view_kind": "record_view",
+                                   "view_digest": view_digest_smoke,
+                                   "pii_masked": 0, "pii_types": [],
+                                   "residual_identifiers": 0,
+                                   "reversible": False, "risk_level": "medium",
+                                   "note": "smoke 受限视图"}}],
                  sender_did=app.identity.did, recipient_did=peer.did,
                  master_key=app.identity.get_master_key(),
                  license_terms={"purpose": "analysis", "no_reshare": True})

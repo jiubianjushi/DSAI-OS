@@ -115,19 +115,22 @@ class Oblivion:
     # 销毁前置依赖清理（决策 #7：原子事务）
     # ------------------------------------------------------------------
     def purge_dependencies(self, ref: str, *, lease_manager=None,
-                           broker=None, platform=None) -> Dict[str, Any]:
+                           platform=None) -> Dict[str, Any]:
         """销毁前清理在途依赖（原子：预检 → 执行）。
 
         清理项：
-            - 撤销该 ref 的所有活跃 lease（决策 #10：撤销即退出聚合）。
+            - 撤销该 ref 的所有活跃授权（决策 #10：撤销即退出聚合）。
             - 下架该 ref 的 open 挂牌（已撮合/已成交不可下架 → 「交易中」拒绝）。
-            - 清除 broker 缓存的脱敏副本。
 
-        若存在 matched/cleared 挂牌（交易进行中），预检失败 → 抛 ``ValueError``，
-        整体拒绝销毁（决策 #6 交易中互斥）。
+        若存在 matched/granted 挂牌（交易进行中），预检失败 → 抛 ``ValueError``，
+        整体拒绝销毁（决策 #6 交易中互斥）。已撤回/已结束（withdrawn/closed）
+        的挂牌不阻塞销毁。
+
+        副本交易已作废（个人数据不可交易），因此不再有「清除待交付脱敏副本」
+        这一步——不存在待交付副本。
 
         Returns:
-            ``{revoked_leases, cancelled_listings, cleared_copies}``。
+            ``{revoked_leases, cancelled_listings}``。
         """
         # ---- 预检：收集待清理项 ----
         to_revoke = []
@@ -141,28 +144,25 @@ class Oblivion:
             for lid, listing in list(platform.listings.items()):
                 if listing.data_ref != ref:
                     continue
-                if listing.status != "open":
+                if listing.status == "open":
+                    to_cancel.append(lid)
+                elif listing.status in ("matched", "granted"):
                     # 交易进行中（已撮合/已成交），不可安全下架 → 交易中互斥
                     raise ValueError(
                         f"数据 {ref[:16]}… 存在交易中挂牌（{listing.status}），"
                         "禁止销毁（交易中互斥守卫）"
                     )
-                to_cancel.append(lid)
+                # withdrawn / closed：交易已结束，不阻塞销毁
 
         # ---- 执行 ----
         for cred_id in to_revoke:
             lease_manager.revoke(cred_id)
         for lid in to_cancel:
             platform.cancel_listing(lid)
-        cleared = False
-        if broker is not None and ref in broker._prepared:
-            del broker._prepared[ref]
-            cleared = True
 
         return {
             "revoked_leases": to_revoke,
             "cancelled_listings": to_cancel,
-            "cleared_copies": cleared,
         }
 
     # ------------------------------------------------------------------
@@ -170,7 +170,7 @@ class Oblivion:
     # ------------------------------------------------------------------
     def obliterate(self, ref: str, *, reason: str = "",
                    authorized: bool = False, lease_manager=None,
-                   broker=None, platform=None) -> Dict[str, Any]:
+                   platform=None) -> Dict[str, Any]:
         """端到端不可逆遗忘：清理依赖 → 分流销毁。
 
         按当前状态分流：
@@ -189,7 +189,7 @@ class Oblivion:
 
         # 1. 前置依赖清理（决策 #7，交易中互斥在此拦截）
         deps = self.purge_dependencies(
-            ref, lease_manager=lease_manager, broker=broker, platform=platform,
+            ref, lease_manager=lease_manager, platform=platform,
         )
 
         # 2. 分流销毁：已归档走归档包销毁，其余走密文覆写销毁。
