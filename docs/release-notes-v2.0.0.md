@@ -156,7 +156,16 @@ sha256sum -c --ignore-missing SHA256SUMS
 
 ## 附：资产哈希
 
-（待发版后由 GitHub 服务端 asset digest 与本地构建产物哈希双向量化回填）
+`SHA256SUMS` 五行取自 GitHub 服务端 asset digest，其中 wheel 与 sdist 另与本地产物哈希逐一核对一致：
 
-- 三平台二进制来自 tag `v2.0.0` 触发的同一次构建（run 号待回填）。
+```text
+756fbe17aa5a2d6d71a99e99213bcc5f1dce5a1f479db8a8cc64cde1c03a983a  dsai-linux-x64
+6d5c9deb7bd4e5a1b27f188974fec179d58277c04bdc04321e46c277d6d08b5b  dsai-macos-arm64
+b9f9610ca251b4a439f24264ebfd528d4d32ac34fc29dff082d5271edaf2b2ea  dsai-windows-x64.exe
+bd1c2f380bf74ad11e3140a40734374ecef0366f475baf74d8ea1dd28861958f  dsai_os-2.0.0-py3-none-any.whl
+34e5474a542bc8ba662e58e402c3203e8d444c17d1af64c6c8820958146d9251  dsai_os-2.0.0.tar.gz
+```
+
+- 三平台二进制来自 **tag 触发的同一次全绿构建** `50362889097`（源码提交 `db5ba55`）。三个矩阵 job 全部 success：`ubuntu-latest` / `macos-15`（arm64）/ `windows-latest`。
 - wheel / sdist 在本地从同一 tag 代码 `python -m build` 构建后上传，`twine check` 双产物 PASSED；干净 venv 安装 wheel 后 `dsai --version` 为 **v2.0.0**。
+- 二进制体积：Linux 48.6 MB / macOS 20.1 MB / Windows 27.5 MB。
